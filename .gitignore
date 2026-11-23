@@ -1,0 +1,4 @@
+work/
+*.bin
+*.dmp
+__pycache__/
