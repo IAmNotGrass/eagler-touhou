@@ -1,6 +1,6 @@
 # th175 東方剛欲異聞 移植 · 交接文档
 
-整理日期：2026-11-24。本文汇总上一个会话的全部结论、工具、踩过的坑和下一步，接手的 agent 读完这一份就能继续。
+整理日期：2026-11-24。**当前方向为网页端适配，Linux 保留为对照。** 已增加 wasm32 / SDL3 / WebGL2 运行时，在 Chromium 执行原始 boot/main、loading 与标题，Z 可进入 STORY MODE、NORMAL 和角色选择，左右切换灵梦/魔理沙，X 返回标题；音频为 Wasm Vorbis 解码 + Web Audio，存档使用 IDBFS/IndexedDB。运行 `python3 -I tools/build_web_probe.py --assets none --work work/web-standalone`、`python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176`，打开 `http://127.0.0.1:8176/`。网页已支持在浏览器内选择三个原版文件并解密导入；shader 已在浏览器内自动转换，无需预转换缓存。最新见第 29 节与 `notes/20-vspace-entity-runtime.md`；前文为阶段记录，战斗与启动器集成继续推进。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ## 3. 本地工作区 `~/Projects/th175-re`
 
-这是本地 git 仓库，**没有设远程，也不要推送**，因为工作过程中会产生原版受版权保护的内容。
+自 2026-11-25 起，按用户要求上传源码到 `https://github.com/IAmNotGrass/th175.git`。仅提交移植源码、工具和技术记录；原版资源、dump、存档、第三方依赖及生成结果仍留在 ignored `work/`，不得上传。
 
 ```
 th175-re/
@@ -43,7 +43,8 @@ th175-re/
 └── work/                   ← 被 ignore（623 MB）
     ├── dump-title-67449/   ← 真正游戏进程在标题画面时的 dump（400 个区域，532 MiB）
     ├── dump-title-67454/   ← 看门狗子进程的 dump（33 个区域，38 MiB）
-    ├── modules-title/      ← 拼回的 21 个 PE：game.exe 加 20 个 .avs 插件
+    ├── modules-title/      ← 旧提取器的 21 个 PE；保留历史结果
+    ├── modules-complete/   ← 修复区域合并遗漏后的 22 个 PE，ImageBase 已修正
     └── launch.log
 ```
 
@@ -94,6 +95,7 @@ python3 -I tools/modules.py work/dump-title-67449 work/modules-title
 | --- | --- | --- | --- |
 | 012f0000 | input.avs | 136K | DINPUT8、XINPUT1_3 |
 | 01320000 | vspace.avs | 512K | 场景空间 |
+| 013a0000 | dynamictexture.avs | 112K | 动态波纹纹理；第 17 节找回的遗漏模块 |
 | 013c0000 | dynamicshape.avs | 112K | 动态形状 |
 | 05db0000 | lang_squirrel3.1.avs | 780K | **Squirrel 3.1 stable**；`AVS::ABI::SquirrelAPI` / `SquirrelUtil` |
 | 07da0000 | font_ft.avs | 768K | FreeType |
@@ -117,16 +119,16 @@ python3 -I tools/modules.py work/dump-title-67449 work/modules-title
 
 ### 5.4 脚本
 
-- 游戏逻辑在 **`.nut` 源文件**里。入口链：`lib/script/boot.nut` → `data/script/main.nut`。
+- **已修正（解包实证）**：游戏逻辑的 `.nut` 保存的是 Squirrel 3.1 序列化字节码，不是源码；另有 `.pnut` 明文常量脚本。入口链：`lib/script/boot.nut` → `data/script/main.nut`。
 - 内存中出现过的路径：`data/script/init/000_const.nut`、`010_lib.nut`、`020_input.nut`、`100_scene.nut`、`200_font.nut`、`200_sound.nut`；`lib/script/component/{asset,gameobject,resource_pool,scene,world,window_manager}.nut`；`data/script/scene/battle_stage.nut`、`data/script/lib/story.nut`、`data/script/init_gameobject.nut`、`init_resource.nut`。还有 bullet_pool、camera、camera_v2、enemy、item、cutin、pause、ending、musicroom、keyconfig、achievement、freebattle 等。
 - 加载日志形如 `boot.nut ...OK`；脚本之间用 `::_exec("lib/script/boot.nut")` 互相引入。
-- 标题画面时内存里**找不到源码文本**，编译后已释放，要拿源码只能解开 cga/cgb。
+- 标题画面时找不到完整源码不等于“源码已释放”：现已证实包里主要存字节码。2,068 份 `.nut` 均可由原版 Squirrel 3.1 的 32 位构建加载；不要求先恢复源码。
 
 ## 6. 推荐的移植路线
 
-**跑原版脚本，重写引擎层**，不去反编译重写全部游戏逻辑：
+**复用原版字节码与 `.pnut` 常量脚本，重写引擎层**，不去反编译重写全部游戏逻辑：
 
-- 把 Squirrel **3.1** 编译成 WASM。它是开源的，版本必须对上。
+- 把 Squirrel **3.1** 编译成 WASM。`SQChar=1`、`SQInteger=4`、`SQFloat=4` 必须与原版序列化头对齐；已经用未经修改的上游 32 位 VM 全量加载通过。
 - 重写各 `.avs` 插件暴露给脚本的原生 API：画面、声音、输入、文件、gameobject、liquid 等。
 - 原版脚本和资源由玩家本地提供，运行时读取。
 - 先照仓库其他作品的 `portable` 目录做 Linux SDL 原型，再上 emscripten。
@@ -136,18 +138,19 @@ python3 -I tools/modules.py work/dump-title-67449 work/modules-title
 ## 7. 下一步
 
 - [x] **第 1 步**：运行时 dump，拿到解密后的引擎模块，摸清插件结构。
-- [ ] **第 2 步**：逆出 cga/cgb 格式。
-  - 装 Ghidra。本机目前只有 objdump，安装要 sudo，由用户执行 `sudo pacman -S ghidra`；上个会话结束时用户还没装。
-  - 用 `analyzeHeadless` 分析 `work/modules-title/00400000_game.exe`。线索：rdata 里引用 `data.cga` / `data.cgb` 的位置，附近有 `file I/O factory not found`；内核导出了 `AVS::ThreadFactory` 这类工厂类。也要看 `fileparser_sq.avs`。
-  - 备用方案：在运行中的进程里找已解密的文件缓冲区，或者对比读文件前后的内存，辅助确认算法。
-  - 产出：`tools/` 下的解包器，解到 `work/extract/`；确认脚本是明文还是另有一层编码，以及图片、动画、音频的格式。
-- [ ] **第 3 步**：在 `lang_squirrel3.1.avs` 和各插件里找原生函数注册（`sq_newclosure` 加 `sq_newslot` / `sq_pushstring` 的调用模式，以及 `AVS::ABI::SquirrelAPI` 的虚表），列出完整的 API 清单。
-- [ ] **第 4 步**：Linux SDL 原型，做到"加载原版脚本 → 显示标题画面"。
+- [x] **第 2 步**：逆出资源包格式并完成解包。
+  - Ghidra 已可用；工程保存在 `work/ghidra/th175.gpr`。
+  - `tools/extract.py` 可以处理 `game.exe` 内嵌包、`data.cga`、`data.cgb`，输出在 `work/extract/`；支持本机 C 加速与纯 Python 回退。
+  - 7,224 个包内文件，6,212 个唯一哈希；文件按包分别保留，根 manifest 提供 cgb 优先覆盖的查找表。
+  - 2,068 份 Squirrel 字节码全部经原版 Squirrel 3.1 32 位 VM 加载通过，未执行脚本。图片/音频结构检查也通过。
+  - 并非所有资源都有可恢复的原始文件名；未命名文件按哈希保留。详见 `notes/02-package-format.md`。
+- [ ] **第 3 步（已部分完成）**：已抽出 269 个注册位置 / 226 名称，列表见 `notes/native-api.tsv`；1,332 份有效脚本的静态键读取已交叉匹配。仍需补常量/实例属性/动态注册与类作用域，不能称完整 API 清单。
+- [ ] **第 4 步（SDL、文本与存档已接入，标题画面待实现）**：支持 Canvas 单帧图片绘制、字符偏移和真实字体纹理；main 106 次加载尝试 / 105 次完成（含目录首项重复）、41 canvas / 41 resources，停在 `200_sound.nut:15` 的 `_audio_create`。游戏音频对象、文字 plot 和帧驱动仍待实现，详见第 21 节。
 - [ ] **第 5 步**：进 eagler-touhou：建 `ports/th175/`，完成三处登记，生成适配表，按清单逐项做。
 
 ## 8. 交接时的状态
 
-- 上个会话启动的游戏**还在运行**：dump.py 的 PID 是 67358，真正的游戏进程是 67449，看门狗是 67454。用户关掉游戏后 dump.py 会自己退出。下次需要 dump 时重新执行 `python3 -I tools/dump.py`。
+- **历史状态，未在本次核实是否仍存活**：上个会话启动的游戏当时还在运行：dump.py 的 PID 是 67358，真正的游戏进程是 67449，看门狗是 67454。用户关掉游戏后 dump.py 会自己退出。下次需要 dump 时重新执行 `python3 -I tools/dump.py`。
 - dump 里的地址只对这次运行有效。插件基址看起来是固定的，但不保证每次都一样，以 `regions.tsv` 为准。
 
 ## 9. 附：同一会话里的另一个问题（eagler-touhou 能否导出原版可播的 Replay）
@@ -159,3 +162,252 @@ python3 -I tools/modules.py work/dump-title-67449 work/modules-title
 - 用了触控（`THMOTION` 等尾部扩展）、th09 开了本地优先（`T9CHARGE/1`），或者多人录像，原版都播不了。th12 的多人录像叫 `th12_mp_NN.rpy`，扩展名是 `.rpy` 但同样不行。
 - th01–th05 的原版本身没有录像功能。
 - 所有作品 `ADAPTATION.md` 里的 REPLAY-02 都是"待核对"，没人记录过"导出的 `.rpy` 放进原版 exe 播完"的测试。
+
+
+## 10. 本次继续工作的结果（2026-11-24）
+
+- 完整格式、函数地址、工具用法和验证记录见 `notes/02-package-format.md`。
+- 本次没有启动游戏，没有改安装目录，没有推送或提交原版内容。
+- 解包工具：`tools/extract.py`、`tools/cga_xor.c`；字节码结构读取：`tools/sqbc.py`；校验：`tools/verify_extract.py`、`tools/check_closures.cpp`；合成测试：`tools/test_extract.py`。
+- Ghidra 辅助脚本：`tools/ghidra/Inspect.java`；本次报告放在 `work/ghidra-reports/`，包含原版反编译文本，不得提交。
+- 上游 Squirrel v3.1 源码和已编译加载校验器位于 `work/vendor/squirrel-3.1/` 与 `work/check_closures`；源码未修改，构建命令见格式笔记。
+- 原始 `game.exe` 内嵌包中的 boot.nut 已解出；`data.cgb` 的 main.nut 是覆盖后的入口。
+- 新路线先跑字节码，暂时不需要做源码反编译器。运行时可以按路径 FNV-1a 查资源，文件名未完全恢复不会阻止继续。
+- 仍未完成：原生 API 注册清单、执行游戏入口、Linux 标题画面、WASM 与前端仓库接入。
+
+
+## 11. Linux 入口探针与 API 清单（2026-11-24，SDL 接入前的阶段记录）
+
+- 详见 `notes/03-native-api-and-entry.md`。可执行：`python3 -I tools/run_entry_probe.py --mode metadata`；进入 main 加 `--main`。
+- boot 元数据模式退出 0；main 当前以 1 退出，缺少 `_audio_set_mastervolume`。这两个结果均已实际运行验证，不是只加载闭包。
+- `tools/entry_probe.cpp` + Python 启动器提供按哈希读取、相对 `_exec`、pnut 编译、环境表、错误调用栈和独立 userdata；metadata 图形对象没有解码、绘制或声音。
+- `tools/native_inventory.py` 输出 266 注册位置、225 不同名称；`tools/script_inventory.py` 覆盖 1,332 脚本/13,258 函数/684,762 指令，匹配 161 个注册名称。完整性和作用域仍需人工补齐。
+- 已修复 `modules.py` 的 PE ImageBase 问题。老 dump 保留于 `work/modules-title/`，修正副本在 `work/modules-relocated/`；不要再次重定位其中的指针。
+- 新 Ghidra 工程：`work/ghidra-runtime/`。API JSON、脚本交叉分析与运行日志都在 work 下。
+- 10 项探针行为测试、2 项 PE/注册提取测试通过；原有解包测试仍通过。
+- 当前不读取或覆盖原版存档。probe 的 `work/entry-probe/userdata/` 中只有本次创建的空 system.dat/save.dat；序列化兼容尚未实现。
+- 下一步：真实音频/显示配置后端、存档恢复、初始化文件枚举与协程帧驱动，再推进标题画面。不要把 metadata 模式的 boot OK 当作标题画面完成。
+
+
+## 12. SDL 与资源目录索引（2026-11-24，CGS 接入前的阶段记录）
+
+- 详见 `notes/04-sdl-filesystem-and-cgs.md`。`python3 -I tools/run_entry_probe.py --mode sdl --main` 在本机 X11 / PipeWire / OpenGL 上运行，配置与目录枚举已通过，现以 1 退出定位 `_cgs_compile_file`。
+- 新增 `tools/probe_sdl.hpp`、`prepare_sdl3.py`：真实设备、PNG 解码/纹理、播放流增益与窗口配置。自测验证了渲染像素与合成 WAV 队列消耗；没有游戏 blit、声音对象、帧循环或标题画面。
+- 文件 IO 只读挂载资源、只写独立 userdata 的 save.dat/system.dat；支持数值 readn/writen。目录枚举读取 `目录/.index`，init 9 项、lib 的 nut 35 项。
+- `tools/recover_index_names.py` 找到 46 个索引，新增 2,425 个包内条目名称；已有名称 5,242/7,224，有效哈希命名 4,351/6,212。只创建经过校验的别名，保留旧文件与补丁覆盖规则。旧清单及恢复报告在 `work/index-recovery/`。
+- SDL 依赖仅解压到 `work/vendor/sdl3-32/`，没有系统安装。包缓存及 SHA-256 在 `work/vendor/sdl3-packages/`；要求本机已有匹配头文件与 32 位 C++ 开发环境。
+- 证据在 `work/entry-probe/sdl-main.log`、`sdl-selftest.log/png`；Ghidra 新增 audio/system/cgs 工程与报告。所有原版资源/反编译文本/依赖包继续留在 ignore 的 work 下。
+- 18 项无 SDL、20 项 SDL 探针行为检查通过；目录恢复 3 项、解包 5 项、分析工具 2 项测试通过；7,224 条资源重新校验无错误，Steam 原版存档哈希未变。
+- 下一步：逆 CGS 编译器及 Squirrel resolver。三个启动期 cgs 是 Shift-JIS 注释的明文运动脚本，接口返回 VM 并在 resolver 上执行；不要用假对象跳过。随后处理 input、字体、资源、声音与游戏对象初始化、协程帧驱动，再推进标题画面。
+
+
+## 13. CGS、GIF 与离屏纹理（2026-11-24，shader 接入前的阶段记录）
+
+- 详见 `notes/05-cgs-and-image-runtime.md`。启动所需的三个 CGS 已可真实编译/执行；保留 double 内部运算、extern 全量读入/统一写回、SQFloat 写回与 integer 精度语义。其他语法明确拒绝，不是完整 CGS VM。
+- 从旧 dump 提取了原版三个已编译 CGS 程序共 46 条指令；独立解释对照 384 组输入、11,520 次执行，结果 binary32 精确一致。原版指令仅存于 work/cgs。
+- 新增 GIFLIB 全帧解码与 SDL 纹理：1,828 文件 / 5,069 帧全量通过；3 组合成处置/透明/交错测试通过。源码与许可仅留在 work/vendor，`tools/prepare_giflib.py` 可准备依赖。
+- RenderTarget 定义已创建真实 SDL 目标纹理；main 46 次尝试、44 次完成，当前在 input_guide.nut:3 缺少 `_composition_create_pixelshader`，不是 GIF 解码错误。
+- 入口用的两个 .fx 是明文 HLSL，分别来自 cga/cgb；`tools/probe_shaders.py` 已转成 SPIR-V 并经 spirv-val 校验。尚未接入 shader API、GLSL ES 或实际着色器绘制。
+- 无 SDL 30 项、SDL 35 项行为检查通过；原有测试和 7,224 条资源校验继续通过，原版存档哈希未变。最新真实设备日志 work/entry-probe/cgs-main.log。
+- 下一步：pixelshader 对象/常量布局、OpenGL/WebGL 着色器实际执行，再处理 textbox/字体、canvas 绘制队列和帧驱动，推进标题画面。不要把 HLSL 编译通过当成已渲染。
+
+
+## 14. 像素着色器执行（2026-11-24，字体接入前的阶段记录）
+
+- 详见 `notes/06-pixelshader-runtime.md`。已实现 pixelshader 对象、clearconst/pushconst 及带下划线别名；整数按原版转 float 追加四字节。失败明确报错。
+- `tools/probe_shaders.py` 已准备 GLSL 330 / ESSL 300、反射、校验及内容指纹缓存；`prepare_spirv_cross.py` 仅解压项目内固定版本转换器，未安装系统包。启动器 SDL main 自动准备两个入口 shader。
+- 新 `tools/probe_gl.hpp` 在 SDL 的桌面 OpenGL context 中执行 shader，使用私有绘制对象并恢复 SDL GL 状态。最低 GL 3.3；当前支持颜色/UV、一个 2D sampler、一个浮点常量块。RenderTarget 改用原生 RGBA32 避免 SDL 包装纹理失去 GL 句柄。
+- 两个原版 shader 的四组 GPU 输出与独立 CPU 公式比较：464,896 像素 / 1,859,584 通道，实测最大误差 1/255；之后 SDL 矩形像素检查通过。不是原版 DX11 截图对照，也没有浏览器 WebGL2 实测。
+- `python3 -I tools/run_shader_checks.py` 已通过像素检查与 9 项接口检查；shader 缓存/失效/非法接口 3 项测试通过。无 SDL 30 项、SDL 35 项与 CGS 11,520 帧回归继续通过，存档哈希未变。
+- 当前 main 在 input_guide.nut:5 缺少 `_composition_create_textbox`，46 次尝试/44 次完成。日志 work/entry-probe/shader-main.log；GPU 结果及 PNG 在 work/shader-tests/。canvas 绘制与游戏帧驱动仍未实现，标题画面未显示。
+- 下一步：textbox 创建 0f386530、settext 0f38b3f0、属性与 font_ft 字体资源/字形/布局，再接 canvas 绘制队列。不要以空字体对象冒充非空文本的渲染成功。
+
+
+## 15. 字体、文本框与画布目标（2026-11-24，存档接入前的阶段记录）
+
+- 详见 `notes/07-text-runtime.md`。新增 `probe_text.hpp`、字体注册和 textbox 实例/属性/settext；9 个包内字体均可真实加载，非空日文与按钮文字已栅格化并上传 SDL。没有使用空对象绕过字体。
+- 原版 font_ft 自动载入 `data/font/default.fnt` 为 `_default`，未知别名回退；成功注册别名仍返回负 HRESULT 的原版行为已核对并保留。包内默认字体能解释 200_font 之前的六个非空按钮文本。
+- 默认 gamma/量化映射与旧 dump 的 256 项逐项一致；6 组原版按钮宽高/逻辑小数对齐位置精确一致。初始空文本维持 -1 宽高，已生成文本清空后为 0。
+- 字形 atlas 覆盖值在红色通道，本次以 R8 兼容 RGBA 纹理表示。四组真实文字经 OpenGL SDL 回读共 58,303 像素完全一致；原版 font_border shader 在实际字形上执行通过，测试预览 `work/text-tests/japanese-preview.png` 已查看。这不是原版截图或标题画面。
+- `canvas.setrendertarget(resource)` / `(0, resource)` 保存真实离屏纹理的共享引用；没有立即绘制。游戏 plot/publish 与帧驱动仍未实现。
+- `python3 -I tools/run_text_checks.py` 可复现，21 项新接口检查通过；无 SDL 30 项、SDL 35 项、shader 的 9 项接口及像素对照、CGS 11,520 帧精确对照均继续通过。原版存档哈希未变。
+- 依赖本机已有 32 位 FreeType 2.14.3 与头文件，没有系统安装。非 UTF-8 codepage、非默认 quality、自动换行、CR/tab、富文本/ruby 均明确拒绝。普通文本合成纹理尚未重建原版逐字资源缓存；重叠字形和样式缓存等仍需绘制路径验证。
+- 当前入口在真实 X11/PipeWire/OpenGL 上为 53 次尝试 / 51 次完成，`input_guide.nut` 已完成，现停在 `savedata.nut:148` 缺少 `_restore`；日志 `work/entry-probe/text-main.log`。新 Ghidra 工程 `work/ghidra-runtime/font.gpr`，原版反编译报告留在 `work/ghidra-reports/text-*.txt`。
+- 下一步：`lang_squirrel3.1.avs` 的 `_restore` **05dee760** 与配套序列化格式。继续使用独立 userdata，不用空结果伪装成功。之后推进剩余 init、canvas 绘制和帧驱动，再进标题画面。
+
+
+## 16. 存档编解码与默认 shader（2026-11-24，启动 shader 扩展前的阶段记录）
+
+- 详见 `notes/08-save-runtime.md`。新增 `tools/probe_save.hpp`、`save_codec.py` 与 `test_save_runtime.py`；`_restore` 真实解密、校验并恢复表/数组，`_dump` 按原版格式编码。文件缺失/校验失败返回 null，让原脚本建立默认表。
+- 保存格式来自 SquirrelUtil：root table 无 tag，字符串 key + 完整 SQ tag + payload，容器以零字节结束，补齐 LE32；文件头 XOR checksum，密钥按 checksum XOR 字节偏移做一次 Park–Miller。有符号种子语义已与独立模运算形式交叉验证。
+- 支持 string/integer/float/bool/table/array；原型拒绝 NULL、闭包/实例等未支持类型、空/非字符串 key、循环与超限。失败不覆盖旧文件。只写独立 userdata 的 save.dat/system.dat，采用同目录临时文件+fsync+rename，拒绝 symlink；不会修改硬链接的外部文件。
+- 40 项行为检查、266 组随机/边界/真实副本往返通过。原版副本 1,644 字节 / 3 槽 / 82 表（含根）/10 integer/1 bool，所有字段恢复后与独立 Python 参考一致。原版 exe 未启动，未做原版运行时写回验证，不能称完整存档/Replay 兼容。
+- 空 userdata 与真实副本均推进到 57 次尝试 / 55 次完成；日志 `work/entry-probe/save-main.log` 与 `work/save-tests/main-original.log`。后者仅用 `work/save-tests/userdata-main/`。原版与测试原件副本的 save.dat 哈希仍为 f020d93c…ff75f，原版 system.dat 哈希也未变。
+- 默认缓存新增 clear.frag.fx；`_composition_set_shader(0/1/2, instance)` 保存真实 GL program 共享引用，null 不解绑；销毁顺序保证在 SDL context 释放前清理。它只保存默认选择状态，没有游戏 plot/publish。
+- 额外准备 screen 引用的 44 个 shader，现有转换器成功 30 个 / 失败 14 个，报告 `work/entry-probe/shaders-screen/report.json`；其中混合 int/float UBO、UV 属性名字与 HLSL float switch 需要处理。不会把未转换 shader 当作已实现。
+- 宿主 30 项、SDL 35 项、shader 13 项接口与 1,859,584 通道 GPU 对照通过，像素最大误差 1/255。Ghidra 报告仅存 work/ghidra-reports/save-*.txt。没有提交、推送或修改原版资源。
+- 下一步：先处理 **wavelet.fx 的混合 int/float 常量块**；核对原版 pushconst 字节布局，采用显式 UBO 或正确位转换，不能把 int 直接替换为 float 数值。之后处理 shader UV 语义、其他编译差异及 canvas 绘制队列，继续推进 init 与帧驱动。
+
+
+## 17. 启动 shader、UBO 与遗漏模块（2026-11-24，ripple 接入前的阶段记录）
+
+- 详见 `notes/09-startup-shaders-and-modules.md`。启动器从有效 screen 字节码读取 .fx 引用，自动准备 44 个 shader；全部完成 SPIR-V 校验、GLSL 330 / ESSL 300 转换和实际 OpenGL 链接。
+- 取消 flatten-ubo，采用 std140 UBO 原样上传 binary32 字节。回编译 GLSL 并比较 HLSL 反射的成员类型、偏移、数组/矩阵步长，布局不一致则拒绝缓存；整数不会错误地做数值转换。
+- 通过 SPIR-V UserSemantic 连接 COLOR0 / TEXCOORD0，支持任意字段名和输入顺序；未知语义拒绝。retro_crt 的 integral pixel remainder switch 只对已验证 SHA-256 的派生编译输入增加显式 int cast，不改原版文件。
+- 11 组实际 GPU 对照共 2,431,820 通道，最大误差 1/255；包含混合 int/uint/bool/float、数组/行主序矩阵、清空补零、wavelet 和 CRT。UBO indexed range/base/generic binding 恢复、之后 SDL 绘制均通过；19 项 shader API、8 项转换管线检查通过。
+- `_plang_set_pixelshader(0, shader)` 保留真实 program 共享引用并返回 bool；非零 stage/null 返回 false。`_composition_set_font_shader` 与默认 stage 2 共用引用，null 不解绑。对应原版地址 `0f8ea310` / `0f386b40`；这只是选择状态，气泡排版/绘制仍未实现。
+- 最新真实 SDL main 日志 `work/entry-probe/startup-shader-main.log`：链接 72 个 shader 实例，57 次脚本加载尝试 / 55 次完成，2 canvas / 16 resources，停在 `screen.nut:123` 的 `_dynamictexture_create_ripple(256,256)`。随后脚本会预热 128 次 step，不能用空纹理/空方法跳过。
+- 发现旧模块扫描器只检查内存区域起点，漏掉合并区域中的 `013a0000_dynamictexture.avs`。修复后 `work/modules-complete/` 共 22 个 PE，原来 21 个与 `modules-relocated/` 逐字节一致；4 项 PE/注册提取检查通过。旧目录保留，后续模块分析优先用 complete。
+- 注册清单更新为 269 位置 / 226 名称，新增 `_dynamictexture_create_ripple`、实例 `_get` / `step`；Ghidra 新工程 `work/ghidra-runtime/dynamictexture.gpr`。入口地址 create `013a2930`、属性 `013a2ac0`、step wrapper `013a2cf0`、实际 step `013a1b80`；报告 `work/ghidra-reports/dynamictexture-{api,core}.txt`。composition 的旧 `_composition_create_ripple` 只是空 stub，不能拿来替代新接口。
+- 字体回归：9 字体、256 native LUT、6 native 布局、58,303 GPU 像素与 21 项接口通过；宿主 30 项、SDL 35 项行为通过。Steam save.dat/system.dat 哈希未变，没有启动原版 exe、提交或推送。
+- 下一步：按新找回模块实现真实 ripple 数据、step 和纹理上传，与旧 dump 中的原版状态/算法核对；再推进剩余 init、canvas 绘制队列与帧驱动。标题画面、WebGL2 浏览器与 WASM 均未完成。
+
+
+## 18. 动态波纹纹理与 Canvas 配置（2026-11-24，清屏队列前的阶段记录）
+
+- 详见 `notes/10-ripple-runtime.md`。新增 `probe_ripple.hpp`、快照提取与 native/GPU/API 检查；create/step/width/height/tall 已接入真实 CPU 状态和 SDL 纹理。原版 API 忽略尺寸参数，固定 256×256；逻辑尺寸 getter 初始为 integer 0，物理尺寸独立。
+- 两份 binary32 状态、隔帧八邻域传播、binary64 中间舍入、0.97 阻尼、[-120,120] clamp、+128 byte 编码均已复现。LCG 与 x/y 按模块共享，保留多实例交错语义。R8_UNORM 在 SDL 中以 RGBA (R,0,0,255) 表示。
+- 隔离测试只调用本地原版 step/rand 指令，以测试适配器替代 Windows TLS 和纹理 lock；未启动原版 exe 或模块入口。608 次 / 79,691,776 个浮点值 / 39,845,888 个 byte 完全一致，包含旧 dump 状态继续执行、四种受控随机种子、饱和边界、计数 wrap 与多实例共享流。
+- 5 组真实 GPU sampler 回读共 327,680 像素完全一致，第 128 次还与原版指令输出的 byte 纹理比较。之后 SDL 绘制检查通过；10 项 ripple API 通过。测试预览 work/ripple-tests/ripple-warm128.png 已查看，不是游戏画面。
+- 原版构造 `013a1790` / RNG `013a6010`，CRT 种子初值 1 见 `013a73ee`。graphics 创建 `09dc7d10` 把内部 0x3e 映射为 DXGI R8_UNORM 0x3d。报告 `work/ghidra-reports/dynamictexture-create.txt`。不要把历史快照的会话随机种子当作已恢复；差分使用受控随机上下文。
+- 已核对 `canvas.set_clear_method` 原版 vtable +0x78 -> `0f374bb0` 本身就是空操作，故按实际行为提供；不是假清屏。`rendertarget` 与 `setrendertarget` 的同原生函数别名已补齐。宿主无 SDL 33 项 / SDL 38 项、字体/目标纹理 21 项接口回归通过。
+- 最新真实初始化日志 `work/entry-probe/ripple-canvas-main.log`：波纹 128 次预热通过，57 次加载尝试 / 55 次完成、18 canvas / 21 resources，停在 `screen.nut:268` 的 canvas.clear。中间日志 ripple-main.log 停在 :181，已非当前阻塞。
+- 新增工具 `python3 -I tools/run_ripple_checks.py`；结果与数据在 work/ripple-tests/。原版 module SHA-256 固定检查后才执行隔离测试；Linux 32 位映射仅适用于本构建。第三方/原版/派生内容仍留在 work，原版存档哈希未变，未提交或推送。
+- 下一步：实现 Canvas 实际 clear / plot / publish 队列，连接资源、变换、混合与已有 GL shader，再接游戏帧驱动。包装 clear `0f3881b0` / publish `0f387f30`，vtable `0f3aa878` 对应 core `0f378110` / `0f377f00`；证据 work/ghidra-reports/canvas-queue-api.txt。标题画面、WebGL2 浏览器与 WASM 尚未完成。
+
+
+## 19. Canvas 延迟清屏与原版队列验证（2026-11-24，plot 前的阶段记录）
+
+- 详见 `notes/11-canvas-queue.md`。新增 `probe_canvas.hpp`，SDL canvas 的 clear/publish 已实现真实命令环和透明清屏。enqueue/publish 不立即绘制；目标纹理与 canvas 由待执行队列保留。metadata 模式不提供这两个方法。
+- `--canvas-flush` 仅在入口成功后执行一次 composition；不是游戏帧驱动。保留原版 capacity−1 容量、六游标、pre_render 先统一更新、重复 publish 覆盖同 canvas 区间、目标纹理在执行时读取等行为。非法/危险容量和队列满在诊断宿主中明确报错。
+- `python3 -I tools/run_canvas_checks.py`：原版 clear/publish/enqueue/pre_render/消费指令的隔离差分 36,000 次操作、4,506 帧、10,092 clear，游标和消费次数一致；6 种容量含回绕/满队列/两个 canvas 交错。graphics 为适配器，原版 exe 和模块入口未启动；不是原版 DX11 GPU 对照。已知 composition SHA 固定验证。
+- 实际 X11/OpenGL SDL 目标像素 3,946 个符合预期，覆盖透明 RGBA、延迟清屏、目标变更、重复提交、GC 所有权和 SDL 状态恢复；12 项新 API 检查通过。结果在 work/canvas-tests/。
+- 无 SDL 33 项 / SDL 38 项宿主、字体目标 21 项、ripple API 10 项回归通过。未改 shader/CGS/save codec，不重复无关大规模回归。原版存档哈希未变，没有提交或推送。
+- 最新初始化日志 work/entry-probe/canvas-clear-main.log：57 次尝试 / 55 次完成、19 canvas / 21 resources，越过 screen.nut:268，现缺少 plot（栈报 010_lib.nut:14）。尚未消费失败初始化的半成品队列。
+- 本轮核对出 scale/rotate 的正确槽位：Canvas +0x28 是 rotate（command +0x34），+0x2c 是 scale（按 rotate 前后分别存）；Image +0x24 是 rotate，+0x28 是 scale。消费顺序 scale-before → rotate → scale-after。不要沿用早期反向猜测。详见新笔记和 work/ghidra-reports/image-{geometry,blend}.txt。
+- 下一步：实现 plot 资源引用/修饰命令，以原版顶点调用差分后接非破坏式 GL 绘制；现有 ProbeGL::render 每次自动清空目标，不能直接逐命令调用。还需核对混合 alpha、逻辑屏幕尺寸、RenderTarget UV 与文本 atlas，再推进帧驱动。完整绘制队列、标题画面、浏览器 WebGL2、WASM 均未完成。
+
+
+## 20. Canvas 图片绘制与场景初始化推进（2026-11-24，字符偏移前的阶段记录）
+
+- 详见 `notes/12-canvas-plot.md`。plot/blit 与颜色、混合、裁剪、中心、缩放、旋转、平移、pixelshader 已接命令环和非破坏式 GL 绘制。支持单帧 Image/dot/RenderTarget、point/linear 和一个 sampler；共享图片活到消费后下一帧边界。保留原版全局链式 receiver、scale-before/rotate/scale-after、修饰覆盖和可选第三参数忽略行为。
+- 新 `probe_canvas_math.hpp`；512 组真实原版 plot/修饰/消费调用，8,192 个顶点/UV 分量及颜色完全一致。保留 36,000 次原版队列操作检查。native 测试使用手工 Image 状态与 COM/graphics 适配器，不运行原版构造/入口或原版 GPU。
+- Native DX11 alpha 不是 source-over：构造的 SrcBlendAlpha / DestBlendAlpha 为 ONE / ONE，BlendOpAlpha 为 ADD，composition mode 只变 RGB。已按原版实现六种混合、恢复 GL RGB/alpha 因子与方程。SDL target 写入翻转 NDC Y，source UV 不翻，真实纹理再次采样验证通过。
+- Canvas 检查：14 组 / 10,752 plot 像素、3,946 clear 像素、27 项 API；另含 SQ 全局链式调用到 32×24 窗口的 768 RGB 像素。覆盖旋转、裁剪、目标采样、blend、线性滤波、默认/自定义 shader、提交后常量与 GC。
+- 新增成功入口后的 `--canvas-capture PATH`，保存窗口 PNG/BMP，隐含单次 flush。clientrect 后同步窗口尺寸事件。没有游戏帧驱动，失败的 main 不会 flush 半成品队列；未显示标题画面。
+- 原版 Image width/height/tall 已按 integer 只读属性提供。初始化已通过 screen.nut 及其他 lib，并推进到 `ending.nut:19`，77 次尝试 / 76 次完成、39 canvas / 30 resources。当前缺 textbox.set_characteroffset；最新日志 work/entry-probe/canvas-plot-main.log，旧 width 错误已解决。
+- Shader 回归 44 链接 / 11 组 / 2,431,820 通道最大误差 1/255、19 API；字体 9 个 / LUT 256 / 布局 6 / GPU 58,303 像素 / 21 API；宿主 33/38、ripple API 10 项均通过。结果在 work/canvas-tests/。存档哈希未变，未提交或推送。
+- 文字 plot、ripple 几何、动画帧、额外纹理/多个 sampler、origin/scissor/default 覆盖等仍明确不支持。下一步核对 `0f38b4a0` 的 set_characteroffset，ending 用字符和两个浮点偏移调用；实现其字体布局效果后继续场景、文字绘制和帧驱动。标题、WebGL2 浏览器与 WASM 均未完成。
+
+
+## 21. 字符偏移与目录游标推进（2026-11-24，标题运行前的阶段记录）
+
+- 详见 `notes/13-character-offset-and-finder.md`。`set_characteroffset` 按首个 UTF-8 字符保存实例独立偏移；新 settext 复制偏移到 run，绘制前相加并 floor，不改变逻辑宽高和后续字位置。已连接真实字形位图，未添加空方法跳过。
+- 字符 native 377 项（144 次 map 设置 / 257 组 floor）、12 组 / 25,105 个偏移 GPU 像素通过；既有 9 字体、LUT 256、布局 6、58,303 GPU 像素、字体 shader 与 27 项 API 继续通过。
+- 补 `_system_get_filename / _system_find_next / _system_find_close`。原版 .index 首项会在首次 next 重复，foreach 与显式调用共享游标，耗尽保留最后文件名；184 项原版指令检查通过。宿主关闭后安全失效，不复刻原版悬空指针；过滤仍为 glob 子集。
+- 无 SDL / SDL 宿主 39 / 44 项通过。可复现：`python3 -I tools/run_text_checks.py`、`python3 -I tools/run_finder_checks.py`。隔离 native 测试有已知模块 SHA 检查，OS/字体/分配边界为适配器；不是原版 DX11 像素对照。
+- 初始化已通过 ending/title 等场景及 200_font、200_resource。最终日志 `work/entry-probe/offset-finder-main.log`：106 attempts / 105 completed、41 canvases / 41 resources，当前缺 `_audio_create`，位置 `200_sound.nut:15`。105 次成功执行对应 93 个不同路径，包含重复执行，不能称 105 个唯一脚本。
+- 下一步实现真实音频对象。首调用 `_audio_create(1,"data/se/anchor_hit.wav")`，目录共 158 WAV；包装地址 08d97200，初步报告 audio-create-api.txt 已保存，底层构造/解码/混音尚未分析。需处理 WAV/OGG 和实例属性/播放生命周期，不能无声略过。
+- 最新 code 未改 Canvas/GL/shader/ripple/存档算法；这轮不重复其既有大规模算法回归。失败 main 不 flush，文字 plot、游戏帧驱动、标题、WebGL2/WASM 和前端接入仍未完成。原版存档哈希未变，未启动原版 exe、提交或推送。
+
+
+## 22. 标题画面已显示（2026-11-24，网页移植前的阶段记录）
+
+- 详见 `notes/14-title-runtime.md`。用户要求的标题可见已完成：原版字节码未经修改，由自写 Linux SDL3/OpenGL 宿主执行；真实 loading 完成后可见标题、日文副标题、PUSH START、版权和 Ver:1.15。最终截图 `work/entry-probe/title.png` 已人工检查，实际窗口日志 `work/entry-probe/title-window-final.log` 确认 X11 / PipeWire / OpenGL，`op` BGM 已解码播放入队。
+- 新快捷启动 `python3 -I tools/run_entry_probe.py --title` 持续运行到关闭窗口；`--capture-frame 1800 --canvas-capture work/entry-probe/title.png` 可保存截图后继续运行。有限 `--frames N` 正常完成返回 0；不驱动帧、main 停在 suspend 时仍为诊断退出 3。1,800 帧记录为 543 次执行尝试 / 543 完成、49 Canvas / 356 resources，不是唯一脚本数。
+- 接入真实 WAV 对象、F32 stereo 48 kHz 混音、音量/停止/循环和 OGG 标题 BGM。OGG 通过本机 `/usr/bin/ffmpeg` 无 shell 解码，仍是 Linux 桥接；不是 WASM 后端或原版 XA2 逐采样复刻。158 WAV 加载通过，配置读逻辑路径加 `.ini`，repeat 位置换算源采样率。
+- 类工厂保留 callback/environment 引用；newthread 改用 shared foreign pointer 取得宿主。资源同步加载状态、基本键盘和 `_vpad1.down` 等接入。世界只支持没有活跃对象的标题状态；spawn/战斗/碰撞/液体模拟没有实现。gamepad/hold 时序尚非完整原版行为。
+- Canvas 新增 origin、2–4 纹理、live TextResource 及真实文字 plot；默认内嵌字体 shader 已按 DXBC 覆盖公式接入。小目标保持像素坐标，解决多次缩小至左上角的问题；完整原版 DX11 viewport/scissor/自定义投影未做 GPU 对照。
+- **更正第 20 节及旧笔记的默认 shader 推断：stage 0 的 clear shader 不是普通图片默认 shader。** 已撤销错误绑定；stage 0/1 仅保留原版选择引用，stage 2 与 font shader 共用。Sprite 仅建立加载期引用/尺寸，实际 Sprite 绘制仍拒绝。
+- 回归通过：原版 Canvas 36,000 操作、512 组 / 8,192 几何分量；实际 GPU 21 组 / 15,552 plot 像素 + 3,946 clear 像素、29 Canvas API；44 shader / 2,431,820 通道 / 19 API；字体 377 native、58,303 + 25,105 GPU 像素、27 API；目录 184 native；宿主无 SDL 40 / SDL 51 项。新增协程、新线程共享、音频生命周期、工厂引用和小目标/字体覆盖检查。具体日志见第 14 篇笔记。
+- 原版 exe 未启动，Steam save.dat/system.dat SHA-256 仍为 f020d93c…ff75f / e3b0c442…b855；标题脚本只写独立 work/entry-probe/userdata。未提交、推送或把原版内容加入版本管理。
+- 长停留检查曾在第 5,116 帧发现未 publish 的地形层 origin 队列满；已按原版 core 返回 E_FAIL、SQ wrapper 忽略的行为修正，仅丢弃满队列的新 origin。新增 10,000 次 origin 回归；修复后连续 6,000 帧正常退出 0、标题截图已检查，日志 title-long.log。旧失败日志 title-window.log 保留，最终窗口另存 title-window-final.log。
+- 本轮停在用户指定的标题可见里程碑。完整游戏、WebGL2/WASM 与前端接入尚未完成；不要把标题成功解释为能开始战斗。
+
+
+## 23. 网页端 Wasm / WebGL2 标题（2026-11-24，当前状态）
+
+- 用户确认后续以网页适配为目标。本轮新增 `build_web_probe.py`、`serve_web_probe.py`、`web/` 与浏览器验收。原始字节码在 Chromium 的 wasm32 / SDL3 / WebGL2 中跑通标题，Z 可进入 STORY MODE 选择项；Linux 保留为行为与像素对照，未转为桌面产品目标。
+- 工具链项目内 Emscripten 7.0.1，SDL3 3.4.2 / FreeType 2.14.3 / Vorbis 1.3.7 / Ogg 1.3.5；Wasm 不嵌原版资源。本机开发资源清单约 235 MB、2,727 项，逐文件 SHA-256 校验后进 MEMFS；网页不能据此视为已接通玩家直接导入原版安装文件。全部生成物在 ignore 的 work/web-probe。
+- Web 后端：GLES3 / ESSL300、sampler 状态查询差异、requestFullscreen 显式导出、SDL 主入口就绪与上下文标记已处理；主循环交还 RAF，固定步长并限制恢复后的追赶。已有桌面代码继续共用。
+- 浏览器音频用 Wasm libvorbis 解码，再由 Web Audio 自己的时钟播放 AudioBufferSourceNode，含音量、停止、循环和位置；避免渲染负载影响逐帧 SDL PCM 供给。存档写 `/userdata` 并同步 IDBFS，刷新后新实例恢复；Steam 原件不参与。
+- 浏览器复用原生 Canvas GPU 测试：22 组 / 15,744 plot + 3,946 clear 像素通过；实际标题 543/543 执行完成、49 Canvas / 356 resources，1,800 帧后截图，Z 进入菜单、真实非零音频 RMS、IndexedDB 重载 SHA 比较由 `test_web_probe.mjs` 执行。最终验收为 1,804 帧标题、1,932 帧输入后继续运行，BGM RMS 0.1019916，1,480 字节存档重载 SHA 相同；`work/web-tests/result.json` 的 success=true。网页截图 title-page.png 与菜单 after-input.png 同目录。Linux 队列/几何/GPU/29 API 与宿主 51 项回归继续通过。
+- 运行：`python3 -I tools/build_web_probe.py`，`python3 -I tools/serve_web_probe.py`，浏览器打开 `http://127.0.0.1:8175/` 并点击打开标题。服务只监听回环；开发产物包含用户本地资源，不作为公开发布目录。
+- 下一步接 eagler-touhou 的资源提供、存档与 ready/configure/launch/first-frame 合约，继续 Sprite/FramePointer、战斗对象/碰撞/液体，随后触屏/gamepad/移动浏览器验收。尚未注册为完整游戏或修改前端生产目录；未提交、推送或发布原版资源。
+
+
+## 24. 网页原版文件导入（2026-11-24，离线 shader 缓存阶段）
+
+- `web/packages.mjs` 复现 AVS XOR、尾部、64 位索引与固定 exe → cga → cgb 覆盖顺序。`package-worker.mjs` 分批读取用户选择的 File、解密、transfer ArrayBuffer，经 ACK 限制待写消息；网页生成 mount.tsv，挂载所有有效资源。文件只在浏览器内读取，不上传、不修改 Steam 文件；资源包尚不持久化，刷新需重选，IDBFS 存档保留。
+- UI 选择 `game.exe`、`data.cga`、`data.cgb` 后点击“打开标题”；不选文件仍可用现有私有预备资源。拒绝缺失/重复包、损坏/越界/重复哈希索引、不安全数值、缺 boot/main、`.block_filter`；解密总量上限 512 MiB。
+- `build_web_probe.py` 新增 ignored 的 `shader-assets.json`：44 份 ESSL 缓存及原始 shader SHA-256。导入时核对源版本及缓存内容。**离线 shader 转换与正式 Package Store/DATA provider 接入仍待推进**；不要当作已具备公开发布、自包含导入包。
+- `node tools/test_web_packages.mjs /path/to/th175` 合成向量、带符号种子/partial word、损坏输入与 stale shader 拒绝通过；对照 Python/native 提取 manifest 的全部 6,212 项 / 367,456,503 字节 SHA-256 均相同，包含包覆盖与乱序文件选择。日志 `work/web-package-test.log`。
+- Chromium 验收命令在 `notes/15-browser-title.md`。本轮 `--import-dir` 主动阻断旧 assets.json/assets/*/mount.tsv/shaders.tsv 请求，实际 Worker 导入全部资源后跑原版 boot/main：第 1,809 帧标题、第 1,941 帧 Z 进入 STORY MODE，543/543 执行、49 Canvas / 356 resources、44 shader 源匹配。WebGL2 像素检查 22 组 / 15,744 plot + 3,946 clear 通过；BGM RMS 0.0801239，save 1,480 字节，重载前后 SHA-256 同为 b2ac0f6a5b8985b639187020a6d49f4868388a78bc90ac41b5b4374d9cebce3a。`work/web-import-tests/result.json` success=true，截图 title-page.png/after-input.png；终端 work/web-import-browser-test.log。
+- Wasm 2,521,826 字节，原生 C++ 算法未变。程序及新 JS reader 不含原版数据，派生 shader 和测试资源继续在 work。没有启动原版 exe、改前端生产目录、提交、推送或发布。
+- 开发服务器已恢复在 127.0.0.1:8175，仅回环监听；本轮 CLI Chromium 能访问并验收，内置预览连接曾被拒绝，不能据 CLI 验收声称该预览也已打开。后续排查预览连接，再推进 shader 浏览器准备/启动器合约及 Sprite/FramePointer/战斗逻辑。
+
+
+## 25. 浏览器实时 shader 转换（2026-11-24，阶段记录）
+
+- `tools/web_shader_compiler.cpp` + `tools/web-shader/CMakeLists.txt` 把官方 glslang 16.4.0、它 known_good 指定的 SPIRV-Tools/Headers 与 SPIRV-Cross 编译到一个 Wasm。`tools/build_web_shaders.py` 固定四个提交/压缩包 SHA-256，输出许可证和 shader-tools.json；第三方及产物在 work，无原版 shader 内嵌。
+- `web/shader-runtime.mjs` 在包导入后准备编译器。Emscripten 宿主 create_pixelshader 的同步回调按原始路径读取 MEMFS HLSL、转换并生成 /shaders/hash.frag。已去除选择原版文件时下载 shader-assets.json/预转换 shaders 的依赖。Linux 保留原离线 shader 表路径。
+- HLSL → SPIR-V 1.0 经完整合法化/优化和 validator；按活跃语义映射 COLOR/COLOR0 float4、TEXCOORD/TEXCOORD0 float2，最多四纹理。桌面 GLSL 330 回编译后逐字段比较 UBO 类型/offset/array/matrix stride/row-major，再用独立的 SPIRV-Cross IR 生成 ESSL 300 并做最终语法检查。不能复用编译过的 IR，循环初始化器会重复。retro CRT 仍用路径+源 SHA 限定的整数余数适配。
+- 新构建：`python3 -I tools/build_web_probe.py --assets none --work work/web-standalone`；新服务：`python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176`。当前该服务仅回环监听。新目录实查没有原版包、assets/、shaders/、assets.json、shader-assets.json、旧挂载表。不要发布旧私有开发目录，--assets none 不删除已有私有文件。
+- 游戏 Wasm 2,523,628 字节，shader 编译器 5,325,253 字节，均无原版资源。Node Wasm 转换全部 44 份、混合 int/uint/bool/float/数组/row-major 矩阵及三种坏输入拒绝通过；见 work/web-shader-tests.log/result.json。
+- `test_web_probe.mjs` 已扩展并提取共用 web_shader_gpu.mjs，可单跑 test_web_shader_gpu.mjs。最终 work/web-standalone-tests/result.json success=true：阻断全部旧资源/shader 请求，选择三个原版文件，导入 6,212 项 / 367,456,503 字节，原版脚本实时触发 44 次转换/布局/ESSL 语法验证，约 959 ms；1,809 帧标题、Z 后 1,945 帧 STORY MODE，543/543 执行、49 Canvas/356 resources。BGM RMS 0.0857099；1,480 字节存档重载摘要保持 b2ac0f6a5b8985b639187020a6d49f4868388a78bc90ac41b5b4374d9cebce3a。
+- WebGL2 实际链接全部 44 份；11 组 / 2,777,088 颜色通道，最大误差 1，混合 UBO、wavelet、CRT 和 UBO/SDL 状态恢复通过。Canvas 22 组 / 15,744 plot + 3,946 clear 继续通过。Linux shader 同网格同误差通过 44 链接/2,777,088 通道/19 API，宿主 51 行为检查通过。CRT 对照网格改 256×128，避开原 191×107 的插值舍入半值阈值；不是放宽误差阈值。
+- 最新截图 work/web-standalone-tests/title-page.png、after-input.png。细节/复现见 notes/16-browser-shader-compiler.md。标题与 shader 网页闭环已通，后续优先 Sprite/FramePointer、活动对象与战斗逻辑，正式 Package Store/启动器合约、触屏/gamepad/移动性能继续推进。未启动原版 exe、提交、推送、公开发布，未改前端生产注册。
+
+## 26. Sprite 与故事角色选择（2026-11-24，阶段记录）
+
+- 网页方向不变，原始 Squirrel 脚本 + wasm32 / SDL3 / WebGL2。静态 Sprite 已真实实现 Canvas.plot/blit 的区域采样、默认中心、变换和原版特殊 clipping，持有源图引用；无裁切纹理替身。单帧资源可绘制，FramePointer/动画仍未实现。
+- Sprite 几何隔离执行原版函数差分 1,024 组 / 16,384 分量，最大误差 0；Image 原有 512 组 / 8,192 分量也为 0。36,000 队列操作、4,506 帧、10,092 清屏保持通过。Linux/WebGL2 Canvas 26 组 / 18,816 plot + 3,946 clear 像素，SQ Canvas 31 API。
+- 原包缺少 menu_frame/caption.png 是可选加载：原版 0f385db0 返回 null。现在仅有效路径未挂载时返回 null；错误参数、坏文件/格式继续报错。宿主 SDL 行为检查 52 项通过。没有造图或吞掉后续错误。
+- 角色菜单 input_guide 使用重复的单色 `\C[255,0,0]`。新增严格 RGB 字节指令子集，指令不进入字形布局，tint 在文字最终绘制处与命令色相乘；支持重复同色，混色/ruby/未知指令继续明确报错。31 textbox/font API，原有 377 偏移、58,303/25,105 字体像素继续通过。
+- 真实浏览器 work/web-story-color：标题 → STORY MODE → NORMAL → 灵梦角色选择成功；03-z.png 灵梦，04-ArrowRight.png 魔理沙，06-ArrowLeft.png 灵梦。X 返回标题，日志 next scene -> title，重进角色菜单也成功。th175Status.scene 只读 current_label，但菜单线程时可能为空；不能依赖其等于 story_select 判定成功。
+- 确认角色后开始 tutorial_reimu，首先在 tutorial_reimu.nut:7 缺少 `_gameobject_spawn`；story_event.nut:649 错误处理还缺 `_regex_match`，网页最后显示后者。下一步应处理活动 gameobject 实例/工厂/生命周期，并逐一核实事件脚本依赖；FramePointer、碰撞、水体、战斗和正式启动器合约仍未完成。原始调用栈 work/web-story-color/console.log。
+- 最新独立输出 work/web-standalone，回环服务器8176，运行命令沿第25节。游戏 Wasm 2,527,495 字节，shader 编译器 5,325,253 字节；completeGame=false，无原版资源或预转换缓存。新增 tools/probe_web_story.mjs 可交互诊断，test_web_probe.mjs --story 包含角色切换和返回标题。完整细节见 notes/17-sprite-and-story-menu.md。
+- 原版 exe 未启动，原版资源/存档未写入；生成文件、日志、截图只在 ignored work，未提交、推送或改动前端生产注册。
+
+最终独立浏览器回归 work/web-story-tests/result.json success=true：标题 1,805 帧 → 主菜单 1,949 → 角色选择 2,249 → 魔理沙 2,509 → 灵梦 2,765 → X 返回标题 3,025。44 shader 转换/布局/语法通过约 926 ms；44 链接、11 组 / 2,777,088 通道最大误差 1；Canvas 26 组 / 18,816 + 3,946 像素通过。音频 RMS 0.0668673；1,480 字节 IDBFS 存档刷新摘要保持 b2ac0f6a5b8985b639187020a6d49f4868388a78bc90ac41b5b4374d9cebce3a。截图 character-select.png、marisa.png、reimu.png、return-title.png 已核对；39 个构建源码摘要全部相符，原版存档摘要不变。
+
+## 27. 活动对象与教程入口（2026-11-24，阶段记录）
+
+- `probe_gameobject.hpp` 实现原版工厂调用、实例强引用与唯一 userpointer 句柄、对象树/父子重排/关系查询、construct/destruct、interactive → determination 两阶段、plot、kill/clear、组掩码、stop/limit 倒计时及 overload。SDL 与非 SDL 共用；不包含碰撞、动画或液体。回调错误明确传播，构造失败清理保留第一处异常。
+- `probe_squtil.cpp` 补齐原始工厂必需的 `_copy_table`。按原版 SquirrelUtil 05ded1c0，用固定 Squirrel 3.1 的 SQTable::Next(true)/NewSlot 实现浅拷贝、同名覆盖、弱引用保留，不复制 delegate；VM 第三方源码未修改。Linux/Wasm 构建已纳入新源码、头文件追踪。
+- `python3 -I tools/run_gameobject_checks.py` success=true：隔离执行固定 SHA 的原版管理器指令，256 组树、1,024 帧、7,680 关系查询、12,871 回调事件全部一致；28 项脚本行为检查通过；原有 52 宿主检查继续通过。原版模块 SHA 为 8cf614e41c9b32881e9dfc1bf1cfc7e3bdb8bf60e260d5ea1690eed16d409b94。原版调用约定以 ret 0x4 核实，未运行模块入口。
+- 浏览器首次实测 work/web-gameobject-story：实际原始 factory 创建 draw_effect、执行 construct 并读取 texture_map.csv，日志 GAMEOBJECT spawn class=draw_effect handle=1 active=1。下一对象 stage_tutorial_reimu.nut:7 首先缺 `_tilemap_restorefile`，参数 data/map/stage.tiledef + data/map/tutorial_reimu.tilemap；wrapper 0f3f77a0。错误处理仍会再缺 _regex_match。下一步是 tilemap 文件恢复、chip/网格结构与绘制，再继续 preset.initialize、GIF/FramePointer 和玩家对象；不能认为教程已可玩。
+- 最新独立游戏 Wasm 2,546,291 字节、shader 编译器仍 5,325,253 字节；构建摘要 41 项，completeGame=false。服务器仍为8176，构建/服务命令同第25节。网页验收新增 --story --tutorial：教程只验证 draw_effect 实际构造和已知地图接口边界，并明确记录 completeGame=false；其余标题/角色切换/返回、音频、IDBFS 与 WebGL2 shader 为正常回归。完整证据、限制与复现见 notes/18-gameobject-runtime.md。
+- 原版 exe 未启动，原版存档/资源未写入，证据和输出仅在 ignored work；未提交、推送或修改前端生产注册。
+
+最终独立网页阶段回归 work/web-gameobject-tests/result.json success=true：标题 1,809 → 角色选择 2,241 → 魔理沙 2,497 → 灵梦 2,757 → 返回标题 3,013；重进教程创建 draw_effect，3,468 帧按预期缺少 _tilemap_restorefile（tutorial.completeGame=false，教程仍不可玩）。构造清理不再让 text_a 析构错误替换原始异常。44 HLSL 转换/布局/ESSL 约951ms，44 WebGL2 链接、11组/2,777,088通道最大误差1，Canvas26组/18,816+3,946像素通过；RMS0.0762853，1,480字节存档重载摘要仍b2ac0f6a5b8985b639187020a6d49f4868388a78bc90ac41b5b4374d9cebce3a。41构建源码摘要一致，原版存档未变。地图文件均已挂载：stage.tiledef 为ATD1/233,025字节，tutorial_reimu.tilemap为ATM1/24,032字节；下一步解析格式与重写tilemap API。
+
+
+## 28. 教程地图恢复与图层绘制（2026-11-24，阶段记录）
+
+网页方向不变。已实现 ATD1/ATM1 恢复、地图/图层/chip 的 Squirrel 视图、网格和属性操作，以及 Canvas 延迟图层绘制与 layer.plot 即时绘制。教程地图为 200×12、grid32、5层、732非空格、35种已用图块、2张共享贴图；399条定义中未引用的动画资源保持跳过，已用 Frameset/FramePointer 仍不支持。已注册 restorefile/destroy/set_activearea，编辑器 create/define/store 等接口待做。
+
+`work/tilemap-tests/results.json` success=true：原版指令 2,463 次网格、6,912 次属性、512 组/5,213 次绘制顺序与坐标完全一致；26 项脚本检查包括真实资源、弱引用/默认 delegate、生命周期、active area 与两条绘制路径逐像素回读。Canvas native/GPU/API、活动对象差分/28 API、旧宿主52项通过；Canvas GPU增至29组/21,120 plot+3,946 clear像素。首次网页暴露的 weakref 被 _get 阻挡问题已修复，文件缺失遵循原版返回 null。
+
+浏览器实测 work/web-tilemap-story-fixed：真实恢复地图后，继续读入 map_back_000.gif 和 text_reimu.png；world.initialize 已读取并合并碰撞格。第一处错误推进为 **world.nut:112 的 _vspace_regist**，不再是地图接口。text_a 清理与 _regex_match 错误处理仍为次生异常，不能据最终 UI 文案误判。教程构造尚未完成，仍不可玩，completeGame=false。
+
+最新独立游戏 Wasm 2,576,615 字节，shader 编译器仍5,325,253字节，43项源码摘要一致；无原版资源或预转换缓存。完整说明与复现见 notes/19-tilemap-runtime.md。work/tilemap-tests/tutorial-map-preview.png 是隔离渲染预览，诊断脚本自行指定背景尺寸，不是完整教程运行截图。
+
+下一步分析并重写 vspace 的对象注册/commit 和碰撞行为；已导入 work/ghidra-runtime/vspace，初步证据 work/ghidra-reports/vspace-entry.txt。regist 包装01327180、commit013274e0、unregist01327330。regist 持有脚本对象与flags/space_id，commit按flags读取位置、矩形、shape等字段并更新空间，不能用 no-op 越过。后续还有液体静态区域和玩家对象。
+
+最终独立网页回归 work/web-tilemap-tests/result.json success=true（教程按已知边界停止，completeGame=false）：标题1809→角色2269→魔理沙2525→灵梦2785→返回标题3045，重进教程恢复地图后3500帧首次缺少_vspace_regist。44份shader转换/布局/ESSL约893ms，44链接/11组2777088通道最大误差1，29组Canvas像素通过；RMS0.0799459，1480字节存档重载SHA仍b2ac0f6a5b8985b639187020a6d49f4868388a78bc90ac41b5b4374d9cebce3a。43项源码摘要一致，原版存档摘要不变。标题与角色选择截图已检查，原版exe未启动。
+
+
+## 29. 空间实体注册与属性同步（2026-11-24，当前）
+
+网页方向不变。新增 probe_vspace.hpp，接入 _vspace_regist/unregist/commit/restore：保留脚本强引用，返回整数句柄，按 flags 原子同步位置、矩形、shape、angle、maskbits、barrier、scale，恢复时只回写原版规定的子集。space_id 在这个原版实现中未读取；旧句柄不复用。属性 getter 可在读取期间注销自身，已用局部强引用和重新查找实体防止失效引用/旧句柄复活。**尚未实现四叉树、窄相碰撞、接触列表、反馈位置和 frameset 派生形状**，不把参数同步称为碰撞已可用。
+
+work/vspace-tests/results.json success=true：实际执行原版 commit/restore 包装和实体字段读写指令，512组、2048次commit、2048次restore、53248字段一致。字段缓存查询和四叉树unlink是适配器，未覆盖缓存失效和树行为。22项API回归覆盖GC、flags、恢复子集、原子性、重入注销、旧句柄、跨线程与1024实体。既有宿主52、活动对象28、地图26项检查通过。最新Wasm 2,583,755字节，编译器仍5,325,253字节，44项构建源码摘要；完整说明见notes/20-vspace-entity-runtime.md。
+
+初次浏览器实测 work/web-vspace-initial-tests 已恢复地图并提交第一块地形：flags651，pos800,160，rect0,0,128,32，shape4，mask16，barrier15。第一处缺口推进为 **_liquid_generate_static**，尚未完成所有地形注册，更没有可操作角色。text_a清理错误和_regex_match仍为次生异常。最终生命周期修正后的网页回归单独保存到work/web-vspace-tests。
+
+液体模块已建Ghidra项目work/ghidra-runtime/liquid，证据work/ghidra-reports/liquid-static-entry.txt：generate_static包装0f424790接收两float坐标，调用LiquidAPI+0x18；staticcount包装0f424fe0读取全局计数，metrics包装0f424f10将float截断为int。下一步先确认真实静态粒子布局/生成与清理，再依据实际脚本路径推进物理、动画及玩家对象；不能用no-op越过。
+
+最终验证work/web-vspace-tests/result.json success=true：标题1809→角色2253→魔理沙2509→灵梦2769→返回3029，重进教程3480帧首错_liquid_generate_static；教程仍不可玩。44份shader转换/布局/ESSL约898ms，44链接/11组2777088通道最大误差1，Canvas29组通过；音频RMS0.0797795，1480字节存档重载摘要不变。最终bare分支另由work/web-vspace-binding-tests/result.json通过，对应2,583,755字节Wasm和44项源码摘要，验证GC/重入/模式隔离；native API共22项通过。原版存档未变，原版exe未启动。
+
+液体核心进一步定位：Engine虚表0f438218，静态生成0f422780(type2粒子+静态链)，清理0f422880走命令队列；证据liquid-static-core.txt。Ghidra误判生成无参数，汇编实际读取两栈float、向0f423900用XMM传坐标，后续原版对照必须核实ABI。

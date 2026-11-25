@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Build the portable title host as Wasm and stage a private local browser harness.
+
+Generated assets come from the user's local extraction and stay under ignored work/.
+The .wasm/.mjs executable has no embedded original game files.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+def fnv(name):
+    value=0x811c9dc5
+    for byte in name.encode():value=((value^byte)*0x1000193)&0xffffffff
+    return f'{value:08x}'
+
+
+def stage(project, output, mode, trace):
+    root=project/'work/extract';effective=json.loads((root/'manifest.json').read_text())['effective']
+    selected=set(effective)
+    if mode=='title':
+        log=trace.read_text()
+        names=set(re.findall(r'^(?:LOAD|RESOURCE) (\S+)',log,re.M))
+        names.update(re.findall(r'^FONT loaded (data/\S+)',log,re.M))
+        names.update(re.findall(r'^AUDIO loaded type=\d+ path=(\S+)',log,re.M))
+        names.add('data/font/default.fnt')
+        names.update(directory+'.index' for directory in re.findall(r'^FIND (\S+) pattern=',log,re.M))
+        selected={fnv(name) for name in names}|{fnv(name+'.ini') for name in names}
+        # Indexes expose the original directory entries; CGS/text files may be
+        # read through file() without a resource-load trace line.
+        selected.update(key for key,row in effective.items() if row.get('type') in ('txt','json') or row['file'].endswith(('.index','.cgs','.json','.pnut')))
+        selected.intersection_update(effective)
+    asset_dir=output/'assets';asset_dir.mkdir(exist_ok=True)
+    entries=[];total=0
+    for key in sorted(selected):
+        row=effective[key];source=(root/row['package']/row['file']).resolve();source.relative_to(root.resolve())
+        data=source.read_bytes();target=asset_dir/key
+        # Independent copies prevent edits in the harness from touching extraction.
+        if not target.is_file() or target.read_bytes()!=data:target.write_bytes(data)
+        entries.append(dict(path='/assets/'+key,url='assets/'+key,bytes=len(data),sha256=hashlib.sha256(data).hexdigest()))
+        total+=len(data)
+    (output/'mount.tsv').write_text(''.join(f'{key}\t/assets/{key}\n' for key in sorted(effective)))
+    sys.path.insert(0,str(project/'tools'))
+    from probe_shaders import prepare
+    cache,reports=prepare(root,project/'work/entry-probe/shaders',project/'work/vendor/spirv-cross/usr/bin/spirv-cross')
+    if any(not row['success'] for row in reports):raise ValueError('shader translation failed')
+    shaders=output/'shaders';shaders.mkdir(exist_ok=True);bindings=[];shader_entries=[]
+    for row in reports:
+        name=row['name'];source=(cache.parent/name).with_suffix('.es300.frag');key=fnv(name);target=shaders/(key+'.frag');shutil.copyfile(source,target)
+        data=target.read_bytes();entries.append(dict(path='/shaders/'+key+'.frag',url='shaders/'+key+'.frag',bytes=len(data),sha256=hashlib.sha256(data).hexdigest()));bindings.append(f'{key}\tmain\tps_4_0\t/shaders/{key}.frag\n')
+        shader_entries.append(dict(hash=key,sourceSha256=row['source_sha256'],path='/shaders/'+key+'.frag',url='shaders/'+key+'.frag',bytes=len(data),sha256=hashlib.sha256(data).hexdigest()))
+    (output/'shader-assets.json').write_text(json.dumps(dict(schema='th175/private-shader-cache/1',files=shader_entries),separators=(',',':'))+'\n')
+    (output/'shaders.tsv').write_text(''.join(bindings))
+    for name in ('mount.tsv','shaders.tsv'):
+        data=(output/name).read_bytes();entries.append(dict(path='/'+name,url=name,bytes=len(data),sha256=hashlib.sha256(data).hexdigest()))
+    manifest=dict(schema='th175/private-browser-assets/1',mode=mode,originalAssets=True,files=entries,totalBytes=sum(row['bytes'] for row in entries))
+    (output/'assets.json').write_text(json.dumps(manifest,separators=(',',':'))+'\n')
+    print(f'PRIVATE_LOCAL_ASSETS files={len(entries)} bytes={total} mode={mode}',flush=True)
+    return manifest
+
+
+def main():
+    project=Path(__file__).resolve().parent.parent
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--sdk',type=Path,default=project/'work/vendor/emsdk')
+    p.add_argument('--work',type=Path,default=project/'work/web-probe')
+    p.add_argument('--assets',choices=('title','all','none'),default='title')
+    p.add_argument('--trace-log',type=Path,default=project/'work/entry-probe/title-window-final.log')
+    args=p.parse_args();sdk=args.sdk.resolve();output=args.work.resolve();output.mkdir(parents=True,exist_ok=True)
+    compiler=sdk/'upstream/emscripten/em++.py';config=sdk/'.emscripten'
+    if not compiler.is_file() or not config.is_file():p.error('Install and activate Emscripten in --sdk first')
+    env=os.environ.copy();env.update(EMSDK=str(sdk),EM_CONFIG=str(config),EMCC_CORES='4')
+    vendor=project/'work/vendor/squirrel-3.1';gif=project/'work/vendor/giflib-6.1.3'
+    sources=[project/'tools/entry_probe.cpp',project/'tools/probe_squtil.cpp',*sorted((vendor/'squirrel').glob('*.cpp')),*[vendor/'sqstdlib'/(name+'.cpp') for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]]
+    common=['-O2','-g2','-ffp-contract=off','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=freetype','--use-port=vorbis']
+    objects=[]
+    for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
+        source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
+        subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
+    command=[sys.executable,str(compiler),*common,'-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
+        '-sMODULARIZE=1','-sEXPORT_ES6=1','-sEXPORT_NAME=createTh175','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0',
+        '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=1073741824','-sSTACK_SIZE=4194304',
+        '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=1','--emit-symbol-map',
+        '-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,requestFullscreen','-lidbfs.js','-o',str(output/'th175.mjs')]
+    print('BUILD_WEB Emscripten / SDL3 / WebGL2 / Wasm OGG',flush=True)
+    subprocess.run(command,env=env,check=True)
+    # Exercise the same real GPU pixel checks used by the Linux reference.
+    check_command=[sys.executable,str(compiler),*common,'-std=c++17','-I',str(gif),str(project/'tools/test_canvas_runtime.cpp'),*map(str,objects),
+        '-sMODULARIZE=1','-sEXPORT_ES6=1','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0','-sALLOW_MEMORY_GROWTH=1','-sSTACK_SIZE=4194304',
+        '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=1',
+        '-sEXPORTED_RUNTIME_METHODS=callMain,requestFullscreen','-o',str(output/'canvas-checks.mjs')]
+    subprocess.run(check_command,env=env,check=True)
+    shader_check_command=[*check_command]
+    shader_check_command[shader_check_command.index(str(project/'tools/test_canvas_runtime.cpp'))]=str(project/'tools/test_shader_runtime.cpp')
+    shader_check_command[shader_check_command.index('-sEXPORTED_RUNTIME_METHODS=callMain,requestFullscreen')]='-sEXPORTED_RUNTIME_METHODS=FS,callMain,requestFullscreen'
+    shader_check_command[-1]=str(output/'shader-checks.mjs')
+    subprocess.run(shader_check_command,env=env,check=True)
+    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs'):shutil.copyfile(project/'web'/name,output/name)
+    (output/'runtime-config.json').write_text(json.dumps(dict(localAssets=args.assets!='none'))+'\n')
+    sys.path.insert(0,str(project/'tools'))
+    from build_web_shaders import build as build_shaders
+    build_shaders(project,sdk,output)
+    if args.assets!='none':stage(project,output,args.assets,args.trace_log)
+    metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={str(path.relative_to(project)):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
+    (output/'build.json').write_text(json.dumps(metadata,indent=2)+'\n');print(json.dumps({key:metadata[key] for key in ('architecture','wasmBytes','embeddedGameAssets')}))
+    return 0
+
+
+if __name__=='__main__':
+    try:raise SystemExit(main())
+    except (OSError,ValueError,subprocess.CalledProcessError) as error:raise SystemExit(str(error))

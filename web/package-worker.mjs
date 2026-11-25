@@ -1,0 +1,14 @@
+import {importPackages} from './packages.mjs';
+let acknowledge;
+self.onmessage=async({data})=>{
+  if(data.type==='ack'){acknowledge?.();return;}
+  if(data.type!=='import')return;
+  try{
+    const result=await importPackages(data.files,{
+      shaders:data.shaders,
+      onProgress:progress=>postMessage({type:'progress',...progress}),
+      onBatch:entries=>new Promise(resolve=>{acknowledge=resolve;postMessage({type:'batch',entries},entries.map(row=>row.bytes.buffer));}),
+    });
+    postMessage({type:'done',result});
+  }catch(error){postMessage({type:'error',error:error.message});}
+};

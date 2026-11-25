@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Build/run the diagnostic Linux Squirrel host against local extracted assets.
+
+Default mode stops at unsupported rendering. --mode metadata permits explicit
+metadata-only initialization. SDL mode runs the original title scripts with real
+textures, shaders, text, audio and a deferred Canvas queue. --title opens that
+prototype until the window is closed. Gameplay remains in progress; the browser build is handled by build_web_probe.py.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import os
+import sys
+
+
+def build(vendor, work, source, sdl_root=None, giflib=None):
+    includes = vendor / 'include'
+    units = sorted((vendor / 'squirrel').glob('*.cpp')) + [source.with_name('probe_squtil.cpp')]
+    units += [vendor / 'sqstdlib' / f'{name}.cpp' for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]
+    if not units or not (includes / 'squirrel.h').is_file() or any(not p.is_file() for p in units):
+        raise ValueError('Squirrel v3.1 source tree is incomplete; see notes/03-native-api-and-entry.md')
+    files = [Path(__file__),source,source.with_name("probe_cgs.hpp"),source.with_name("probe_save.hpp"),source.with_name("probe_gameobject.hpp"),source.with_name("probe_vspace.hpp")] + units + sorted(vendor.rglob('*.h'))
+    flags = ['-std=c++11','-m32','-O2','-fno-strict-aliasing']
+    link=[]
+    if sdl_root is not None:
+        library=sdl_root/'usr/lib32'
+        if not (library/'libSDL3.so').is_file():raise ValueError(f'project-local SDL3 library missing: {library}')
+        flags += ['-DTH175_SDL','-I/usr/include/freetype2']
+        link = ['-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-lfreetype']
+        files += [source.with_name('probe_sdl.hpp'),source.with_name('probe_gl.hpp'),source.with_name('probe_gif.hpp'),source.with_name('probe_text.hpp'),source.with_name('probe_ripple.hpp'),source.with_name('probe_canvas.hpp'),source.with_name('probe_canvas_math.hpp'),source.with_name('probe_tilemap.hpp'),source.with_name('probe_tilemap_bindings.hpp'),source.with_name('probe_audio.hpp'),source.with_name('probe_audio_web.hpp'),library/'libSDL3.so',Path('/usr/lib32/libfreetype.so'),*sorted(Path('/usr/include/freetype2').rglob('*.h'))]
+        gif_units=[giflib/name for name in ('dgif_lib.c','gifalloc.c','gif_err.c','openbsd-reallocarray.c')]
+        if any(not p.is_file() for p in gif_units):raise ValueError('GIFLIB sources missing; run tools/prepare_giflib.py')
+        files += gif_units + sorted(giflib.glob('*.h'))
+        flags += ['-I',str(giflib)]
+    digest = hashlib.sha256(json.dumps(flags).encode())
+    for file in files:
+        digest.update(file.read_bytes())
+    fingerprint = digest.hexdigest()
+    suffix='-sdl' if sdl_root is not None else ''
+    binary, stamp = work / ('entry_probe'+suffix), work / ('build'+suffix+'.json')
+    if binary.is_file() and stamp.is_file() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint:
+        return binary
+    temporary = work / ('entry_probe'+suffix+'.new')
+    gif_objects=[]
+    if sdl_root is not None:
+        for unit in gif_units:
+            obj=work/(unit.stem+'.o')
+            subprocess.run(['gcc','-m32','-O2','-DHAVE_REALLOCARRAY','-I',str(giflib),'-c',str(unit),'-o',str(obj)],check=True)
+            gif_objects.append(str(obj))
+    command = ['g++'] + flags + ['-I', str(includes), '-I', str(vendor/'squirrel'), str(source)] + [str(p) for p in units] + gif_objects + link + ['-o', str(temporary)]
+    subprocess.run(command, check=True)
+    temporary.replace(binary)
+    stamp.write_text(json.dumps({'fingerprint': fingerprint, 'command': command}, indent=2) + '\n')
+    return binary
+
+
+def mount_table(extracted, output):
+    manifest = json.loads((extracted / 'manifest.json').read_text())
+    lines = []
+    for h,row in sorted(manifest['effective'].items()):
+        if len(h) != 8 or not all(c in '0123456789abcdef' for c in h):
+            raise ValueError(f'invalid manifest hash {h}')
+        path = (extracted / row['package'] / row['file']).resolve()
+        path.relative_to(extracted)
+        if not path.is_file() or '\t' in str(path) or '\n' in str(path):
+            raise ValueError(f'invalid mounted resource {path}')
+        lines.append(f'{h}\t{path}\n')
+    output.write_text(''.join(lines))
+    return len(lines)
+
+
+def main():
+    project = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--extract', type=Path, default=project / 'work/extract')
+    parser.add_argument('--vendor', type=Path, default=project / 'work/vendor/squirrel-3.1')
+    parser.add_argument('--work', type=Path, default=project / 'work/entry-probe')
+    parser.add_argument('--mode', choices=['bare','filesystem','metadata','sdl'], default='filesystem')
+    parser.add_argument('--sdl-root',type=Path,default=project/'work/vendor/sdl3-32')
+    parser.add_argument('--giflib',type=Path,default=project/'work/vendor/giflib-6.1.3')
+    parser.add_argument('--shader-map',type=Path,help='use a prepared GLSL cache map')
+    parser.add_argument('--cross',type=Path,default=project/'work/vendor/spirv-cross/usr/bin/spirv-cross')
+    parser.add_argument('--headless',action='store_true',help='explicitly use SDL dummy video/audio drivers for tests')
+    parser.add_argument('--show-window',action='store_true')
+    parser.add_argument('--title',action='store_true',help='run the original title in a visible SDL window until closed')
+    parser.add_argument('--capture-frame',type=int,default=0,help='capture this frame while continuing the loop')
+    parser.add_argument('--frames',type=int,default=0,help='resume the real Squirrel main coroutine for N frames')
+    parser.add_argument('--trace-frame',nargs=2,metavar=('FRAME','PREFIX'),help='capture each rendering command at the selected frame')
+    parser.add_argument('--canvas-capture',type=Path,help='flush once and capture the window as PNG or BMP')
+    parser.add_argument('--canvas-flush',action='store_true',help='render published canvases once after a successful entry; no game frame pump')
+    parser.add_argument('--backend-test',nargs=2,metavar=('SCREENSHOT','WAV'),help='render/read back pixels and play a supplied test WAV')
+    parser.add_argument('--entry', default='lib/script/boot.nut')
+    parser.add_argument('--main', action='store_true', help='invoke the root main function after boot')
+    parser.add_argument('--timeout', type=float, help='execution limit in seconds (default 20; --title has no limit)')
+    parser.add_argument('--build-only', action='store_true')
+    args = parser.parse_args()
+    if args.title:
+        args.mode='sdl';args.main=True;args.show_window=True
+        if not args.frames:args.frames=4294967295
+    if args.frames<0 or args.frames>4294967295 or args.capture_frame<0 or args.capture_frame>args.frames:
+        parser.error('frames must be 0..4294967295 and capture-frame must be within frames')
+    if args.mode != "sdl" and (args.headless or args.show_window or args.backend_test or args.canvas_flush or args.canvas_capture):
+        parser.error("--headless, --show-window, --canvas-flush, --canvas-capture and --backend-test require --mode sdl")
+    try:
+        work = args.work.resolve();work.mkdir(parents=True,exist_ok=True)
+        binary = build(args.vendor.resolve(), work, Path(__file__).with_name('entry_probe.cpp'),args.sdl_root.resolve() if args.mode=='sdl' else None,args.giflib.resolve())
+        if args.build_only:
+            print(binary)
+            return 0
+        mounts = work / 'mount.tsv'
+        count = mount_table(args.extract.resolve(), mounts)
+        user_data = work / 'userdata';user_data.mkdir(exist_ok=True)
+        command = [str(binary),str(mounts),args.entry]
+        if args.mode != 'filesystem':command.append('--' + args.mode)
+        command += ['--user-data',str(user_data)]
+        if args.main:command.append('--invoke-main')
+        shader_map=args.shader_map
+        if args.mode=='sdl' and args.main and shader_map is None:
+            sys.path.insert(0,str(Path(__file__).resolve().parent))
+            from probe_shaders import prepare
+            shader_map,reports=prepare(args.extract,work/'shaders',args.cross)
+            if any(not r['success'] for r in reports):raise ValueError('entry shader translation failed; see shader cache report')
+        if shader_map:command+=['--shader-map',str(shader_map.resolve())]
+        if args.show_window:command.append('--show-window')
+        if args.frames:command += ['--frames',str(args.frames)]
+        if args.capture_frame:command += ['--capture-frame',str(args.capture_frame)]
+        if args.trace_frame:command += ['--trace-frame',*args.trace_frame]
+        if args.canvas_flush:command.append('--canvas-flush')
+        if args.canvas_capture:command+=['--canvas-capture',str(args.canvas_capture.resolve())]
+        if args.backend_test:command+=['--backend-test',*args.backend_test]
+        env=os.environ.copy()
+        if args.mode=='sdl':
+            env.setdefault('SDL_RENDER_DRIVER','opengl')
+            env['LD_LIBRARY_PATH']=str(args.sdl_root.resolve()/'usr/lib32')+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+            if args.headless:
+                env.update(SDL_VIDEO_DRIVER='dummy',SDL_AUDIO_DRIVER='dummy',SDL_RENDER_DRIVER='software')
+        print(f'Probe mode={args.mode}; {count} mounted hashes; userdata={user_data}',flush=True)
+        return subprocess.run(command,timeout=args.timeout if args.timeout is not None else None if args.title else 20,env=env).returncode
+    except subprocess.TimeoutExpired:
+        print('Probe reached the execution time limit',file=sys.stderr)
+        return 124
+    except (OSError,ValueError,KeyError,subprocess.CalledProcessError) as e:
+        parser.exit(2,f'error: {e}\n')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

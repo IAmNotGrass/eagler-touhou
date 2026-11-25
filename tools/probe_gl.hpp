@@ -1,0 +1,256 @@
+// Desktop OpenGL shader execution within SDL's OpenGL renderer context.
+#ifndef TH175_PROBE_GL_HPP
+#define TH175_PROBE_GL_HPP
+#include <SDL3/SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <GLES3/gl3.h>
+#else
+#include <SDL3/SDL_opengl.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+class ProbeGL {
+#define GL_FN(result,name,args) using name##Type=result (*)args;name##Type name=nullptr;
+    GL_FN(const GLubyte*,GetString,(GLenum))
+    GL_FN(void,GetIntegerv,(GLenum,GLint*))
+    GL_FN(void,GetBooleanv,(GLenum,GLboolean*))
+    GL_FN(GLboolean,IsEnabled,(GLenum))
+    GL_FN(GLenum,GetError,())
+    GL_FN(void,Enable,(GLenum)) GL_FN(void,Disable,(GLenum))
+    GL_FN(void,BlendFuncSeparate,(GLenum,GLenum,GLenum,GLenum))
+    GL_FN(void,BlendEquationSeparate,(GLenum,GLenum))
+    GL_FN(void,ColorMask,(GLboolean,GLboolean,GLboolean,GLboolean))
+    GL_FN(GLuint,CreateShader,(GLenum))
+    GL_FN(void,ShaderSource,(GLuint,GLsizei,const GLchar*const*,const GLint*))
+    GL_FN(void,CompileShader,(GLuint))
+    GL_FN(void,GetShaderiv,(GLuint,GLenum,GLint*))
+    GL_FN(void,GetShaderInfoLog,(GLuint,GLsizei,GLsizei*,GLchar*))
+    GL_FN(void,DeleteShader,(GLuint))
+    GL_FN(GLuint,CreateProgram,())
+    GL_FN(void,AttachShader,(GLuint,GLuint)) GL_FN(void,LinkProgram,(GLuint))
+    GL_FN(void,GetProgramiv,(GLuint,GLenum,GLint*))
+    GL_FN(void,GetProgramInfoLog,(GLuint,GLsizei,GLsizei*,GLchar*))
+    GL_FN(void,DeleteProgram,(GLuint)) GL_FN(void,UseProgram,(GLuint))
+    GL_FN(void,GetActiveUniform,(GLuint,GLuint,GLsizei,GLsizei*,GLint*,GLenum*,GLchar*))
+    GL_FN(GLint,GetUniformLocation,(GLuint,const GLchar*))
+    GL_FN(void,GetActiveUniformsiv,(GLuint,GLsizei,const GLuint*,GLenum,GLint*))
+    GL_FN(void,GetActiveUniformBlockiv,(GLuint,GLuint,GLenum,GLint*))
+    GL_FN(void,UniformBlockBinding,(GLuint,GLuint,GLuint))
+    GL_FN(void,BindBufferBase,(GLenum,GLuint,GLuint))
+    GL_FN(void,BindBufferRange,(GLenum,GLuint,GLuint,GLintptr,GLsizeiptr))
+    GL_FN(void,GetInteger64i_v,(GLenum,GLuint,GLint64*))
+    GL_FN(void,Uniform1i,(GLint,GLint))
+    GL_FN(void,GenVertexArrays,(GLsizei,GLuint*)) GL_FN(void,BindVertexArray,(GLuint)) GL_FN(void,DeleteVertexArrays,(GLsizei,const GLuint*))
+    GL_FN(void,GenBuffers,(GLsizei,GLuint*)) GL_FN(void,BindBuffer,(GLenum,GLuint)) GL_FN(void,BufferData,(GLenum,GLsizeiptr,const void*,GLenum)) GL_FN(void,DeleteBuffers,(GLsizei,const GLuint*))
+    GL_FN(void,EnableVertexAttribArray,(GLuint)) GL_FN(void,VertexAttribPointer,(GLuint,GLint,GLenum,GLboolean,GLsizei,const void*))
+    GL_FN(void,GenFramebuffers,(GLsizei,GLuint*)) GL_FN(void,BindFramebuffer,(GLenum,GLuint)) GL_FN(void,FramebufferTexture2D,(GLenum,GLenum,GLenum,GLuint,GLint)) GL_FN(GLenum,CheckFramebufferStatus,(GLenum)) GL_FN(void,DeleteFramebuffers,(GLsizei,const GLuint*))
+    GL_FN(void,GenSamplers,(GLsizei,GLuint*)) GL_FN(void,SamplerParameteri,(GLuint,GLenum,GLint)) GL_FN(void,BindSampler,(GLuint,GLuint)) GL_FN(void,DeleteSamplers,(GLsizei,const GLuint*))
+    GL_FN(void,ActiveTexture,(GLenum)) GL_FN(void,BindTexture,(GLenum,GLuint)) GL_FN(void,GetIntegeri_v,(GLenum,GLuint,GLint*))
+    GL_FN(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) GL_FN(void,DrawArrays,(GLenum,GLint,GLsizei))
+    GL_FN(void,ClearColor,(GLfloat,GLfloat,GLfloat,GLfloat)) GL_FN(void,Clear,(GLbitfield))
+    GL_FN(void,PixelStorei,(GLenum,GLint))
+    GL_FN(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
+#undef GL_FN
+    SDL_Renderer *renderer_;SDL_GLContext context_;
+    GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0;
+    struct State {
+        ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
+#ifdef __EMSCRIPTEN__
+        const GLenum caps[4]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE};
+#else
+        const GLenum caps[5]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE,GL_FRAMEBUFFER_SRGB};
+#endif
+        GLboolean enabled[sizeof(caps)/sizeof(*caps)];
+        State(ProbeGL &gl):g(gl) {
+            g.GetIntegerv(GL_CURRENT_PROGRAM,&program);g.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);g.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
+            g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
+            g.GetIntegerv(GL_PACK_ALIGNMENT,&packalignment);g.GetIntegerv(GL_PACK_ROW_LENGTH,&packrow);g.GetIntegerv(GL_PACK_SKIP_ROWS,&packrows);g.GetIntegerv(GL_PACK_SKIP_PIXELS,&packpixels);g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
+            for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.GetIntegerv(GL_TEXTURE_BINDING_2D,&texture[i]);
+#ifdef __EMSCRIPTEN__
+                // WebGL2 queries sampler binding on the active texture unit;
+                // getIndexedParameter only accepts UBO/transform-feedback slots.
+                g.GetIntegerv(GL_SAMPLER_BINDING,&sampler[i]);
+#else
+                g.GetIntegeri_v(GL_SAMPLER_BINDING,i,&sampler[i]);
+#endif
+            }
+            g.GetIntegerv(GL_UNIFORM_BUFFER_BINDING,&uniformbuffer);g.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING,0,&uniformslot);g.GetInteger64i_v(GL_UNIFORM_BUFFER_START,0,&uniformstart);g.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE,0,&uniformsize);
+            g.GetBooleanv(GL_COLOR_WRITEMASK,mask);
+            const GLenum blend_names[6]={GL_BLEND_SRC_RGB,GL_BLEND_DST_RGB,GL_BLEND_SRC_ALPHA,GL_BLEND_DST_ALPHA,GL_BLEND_EQUATION_RGB,GL_BLEND_EQUATION_ALPHA};
+            for(int i=0;i<6;++i)g.GetIntegerv(blend_names[i],&blend[i]);
+            for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i)enabled[i]=g.IsEnabled(caps[i]);
+        }
+        ~State() {
+            g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+            g.BindVertexArray(vao);g.BindBuffer(GL_ARRAY_BUFFER,array);g.BindBuffer(GL_PIXEL_PACK_BUFFER,packbuffer);g.PixelStorei(GL_PACK_ALIGNMENT,packalignment);g.PixelStorei(GL_PACK_ROW_LENGTH,packrow);g.PixelStorei(GL_PACK_SKIP_ROWS,packrows);g.PixelStorei(GL_PACK_SKIP_PIXELS,packpixels);
+            if(uniformslot && uniformsize>0)g.BindBufferRange(GL_UNIFORM_BUFFER,0,uniformslot,(GLintptr)uniformstart,(GLsizeiptr)uniformsize);else g.BindBufferBase(GL_UNIFORM_BUFFER,0,uniformslot);g.BindBuffer(GL_UNIFORM_BUFFER,uniformbuffer);
+            for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.BindTexture(GL_TEXTURE_2D,texture[i]);g.BindSampler(i,sampler[i]);}g.ActiveTexture(active);
+            g.BlendFuncSeparate(blend[0],blend[1],blend[2],blend[3]);g.BlendEquationSeparate(blend[4],blend[5]);
+            g.ColorMask(mask[0],mask[1],mask[2],mask[3]);for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i){if(enabled[i])g.Enable(caps[i]);else g.Disable(caps[i]);}
+        }
+    };
+    GLuint stage(GLenum type,const std::string &source) {
+        GLuint shader=CreateShader(type);const GLchar *text=source.c_str();ShaderSource(shader,1,&text,nullptr);CompileShader(shader);
+        GLint ok;GetShaderiv(shader,GL_COMPILE_STATUS,&ok);
+        if(!ok){char log[8192]={};GetShaderInfoLog(shader,sizeof(log),nullptr,log);DeleteShader(shader);throw std::runtime_error(std::string("GL shader compile: ")+log);}return shader;
+    }
+    void activate() {
+        if(!SDL_FlushRenderer(renderer_))throw std::runtime_error(SDL_GetError());
+        if(SDL_GL_GetCurrentContext()!=context_)throw std::runtime_error("SDL OpenGL renderer context is not current");
+    }
+    static GLuint texture(SDL_Texture *texture) {
+#ifdef __EMSCRIPTEN__
+        Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER,0);
+#else
+        Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER,0);
+#endif
+        SDL_PropertiesID props=SDL_GetTextureProperties(texture);
+        if(id<=0)throw std::runtime_error("SDL texture has no OpenGL texture object; use a renderer-native format");
+#ifndef __EMSCRIPTEN__
+        if(SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGL_TEXTURE_TARGET_NUMBER,0)!=GL_TEXTURE_2D || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_W_FLOAT,0)!=1 || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_H_FLOAT,0)!=1)throw std::runtime_error("shader texture requires normalized GL_TEXTURE_2D coordinates");
+#else
+        if(SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_TARGET_NUMBER,GL_TEXTURE_2D)!=GL_TEXTURE_2D)throw std::runtime_error("WebGL requires a 2D texture");
+#endif
+        return (GLuint)id;
+    }
+public:
+    struct Shader {
+        ProbeGL *owner;GLuint program=0;GLint block_bytes=0;std::vector<GLint> samplers;std::vector<int> sampler_units;std::vector<float> values;
+        explicit Shader(ProbeGL *gl):owner(gl){}~Shader(){if(program)owner->DeleteProgram(program);}
+        Shader(const Shader&)=delete;
+        void clear(){values.clear();}
+        void push(float value){if(values.size()>=4096)throw std::runtime_error("shader constant limit exceeded");values.push_back(value);}
+    };
+    explicit ProbeGL(SDL_Renderer *renderer):renderer_(renderer),context_(SDL_GL_GetCurrentContext()) {
+#ifdef __EMSCRIPTEN__
+        if(std::string(SDL_GetRendererName(renderer))!="opengles2" || !context_)throw std::runtime_error("pixel shaders require WebGL2");
+#else
+        if(std::string(SDL_GetRendererName(renderer))!="opengl" || !context_)throw std::runtime_error("pixel shaders require the desktop OpenGL renderer");
+#endif
+#define LOAD(name) name=reinterpret_cast<name##Type>(SDL_GL_GetProcAddress("gl" #name));if(!name)throw std::runtime_error("OpenGL function unavailable: gl" #name);
+        LOAD(GetString) LOAD(GetIntegerv) LOAD(GetBooleanv) LOAD(IsEnabled) LOAD(GetError) LOAD(Enable) LOAD(Disable) LOAD(ColorMask) LOAD(BlendFuncSeparate) LOAD(BlendEquationSeparate)
+        LOAD(CreateShader) LOAD(ShaderSource) LOAD(CompileShader) LOAD(GetShaderiv) LOAD(GetShaderInfoLog) LOAD(DeleteShader)
+        LOAD(CreateProgram) LOAD(AttachShader) LOAD(LinkProgram) LOAD(GetProgramiv) LOAD(GetProgramInfoLog) LOAD(DeleteProgram) LOAD(UseProgram)
+        LOAD(GetActiveUniform) LOAD(GetUniformLocation) LOAD(Uniform1i)
+        LOAD(GetActiveUniformsiv) LOAD(GetActiveUniformBlockiv) LOAD(UniformBlockBinding) LOAD(BindBufferBase) LOAD(BindBufferRange) LOAD(GetInteger64i_v)
+        LOAD(GenVertexArrays) LOAD(BindVertexArray) LOAD(DeleteVertexArrays) LOAD(GenBuffers) LOAD(BindBuffer) LOAD(BufferData) LOAD(DeleteBuffers) LOAD(EnableVertexAttribArray) LOAD(VertexAttribPointer)
+        LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
+        LOAD(GenSamplers) LOAD(SamplerParameteri) LOAD(BindSampler) LOAD(DeleteSamplers) LOAD(ActiveTexture) LOAD(BindTexture) LOAD(GetIntegeri_v)
+        LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(PixelStorei) LOAD(ReadPixels)
+#undef LOAD
+        GLint major=0,minor=0;GetIntegerv(GL_MAJOR_VERSION,&major);GetIntegerv(GL_MINOR_VERSION,&minor);
+#ifdef __EMSCRIPTEN__
+        if(major<3)throw std::runtime_error("WebGL2 / GLES 3.0 is required for pixel shaders");
+#else
+        if(major<3 || (major==3 && minor<3))throw std::runtime_error("OpenGL 3.3 is required for pixel shaders");
+#endif
+        activate();State state(*this);GenVertexArrays(1,&vao_);GenBuffers(1,&vbo_);GenBuffers(1,&ubo_);GenFramebuffers(1,&fbo_);GenSamplers(1,&sampler_);
+        SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        SamplerParameteri(sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        printf("GL shader backend version=%s\n",GetString(GL_VERSION));
+    }
+    ~ProbeGL(){if(sampler_)DeleteSamplers(1,&sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
+    std::unique_ptr<Shader> compile(const std::string &fragment) {
+        activate();
+        const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
+        std::string vertex_source=vertex,fragment_source=fragment;
+#ifdef __EMSCRIPTEN__
+        // Builtin shaders share their body; packaged game shaders are already ESSL.
+        auto essl=[](std::string &source){if(source.compare(0,12,"#version 330")==0)source.replace(0,12,"#version 300 es\nprecision highp float;\nprecision highp int;");};
+        essl(vertex_source);essl(fragment_source);
+#endif
+        GLuint vs=stage(GL_VERTEX_SHADER,vertex_source),fs=0;
+        try {fs=stage(GL_FRAGMENT_SHADER,fragment_source);}catch(...){DeleteShader(vs);throw;}
+        std::unique_ptr<Shader> shader(new Shader(this));shader->program=CreateProgram();AttachShader(shader->program,vs);AttachShader(shader->program,fs);LinkProgram(shader->program);DeleteShader(vs);DeleteShader(fs);
+        GLint ok;GetProgramiv(shader->program,GL_LINK_STATUS,&ok);if(!ok){char log[8192]={};GetProgramInfoLog(shader->program,sizeof(log),nullptr,log);throw std::runtime_error(std::string("GL shader link: ")+log);}
+        GLint blocks=0;GetProgramiv(shader->program,GL_ACTIVE_UNIFORM_BLOCKS,&blocks);
+        if(blocks>1)throw std::runtime_error("multiple constant blocks are not implemented");
+        if(blocks){GetActiveUniformBlockiv(shader->program,0,GL_UNIFORM_BLOCK_DATA_SIZE,&shader->block_bytes);
+            if(shader->block_bytes<=0 || shader->block_bytes>16384)throw std::runtime_error("invalid shader constant block size");
+            UniformBlockBinding(shader->program,0,0);}
+        GLint count;GetProgramiv(shader->program,GL_ACTIVE_UNIFORMS,&count);
+        for(GLint i=0;i<count;++i){char name[1024]={};GLint size,block=-1;GLenum type;GLuint index=(GLuint)i;
+            GetActiveUniformsiv(shader->program,1,&index,GL_UNIFORM_BLOCK_INDEX,&block);
+            if(block!=-1)continue; // Block members are uploaded as raw binary32 bytes, including int fields.
+            GetActiveUniform(shader->program,i,sizeof(name),nullptr,&size,&type,name);GLint location=GetUniformLocation(shader->program,name);
+            if(type==GL_SAMPLER_2D && size==1){
+                int unit=0;std::string uniform=name;size_t at=uniform.find("Combinedtex");
+                if(at!=std::string::npos){at+=11;if(at>=uniform.size() || uniform[at]<'0' || uniform[at]>'3')throw std::runtime_error("unsupported texture binding");unit=uniform[at]-'0';}
+                shader->samplers.push_back(location);shader->sampler_units.push_back(unit);
+            }
+            else throw std::runtime_error(std::string("unsupported shader uniform: ")+name);
+        }
+        return shader;
+    }
+    // Non-destructive quad drawing. Coordinates/UVs are supplied in native order
+    // TL, TR, BR, BL; the caller has selected the SDL render target.
+    using Quad=std::array<std::array<float,4>,4>;
+    void draw(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
+              const Quad &quad,const std::array<float,4> &color,int blend,int filter) {
+        if(width<=0 || height<=0 || sources.empty() || sources.size()>4)throw std::runtime_error("unsupported canvas output/sampler count");
+        if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
+        if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
+        if(SDL_GetRenderTarget(renderer_)!=target)throw std::runtime_error("canvas SDL target is not selected");
+        activate();State state(*this);std::vector<GLuint> inputs;for(auto *source:sources)inputs.push_back(texture(source));
+        if(target){GLuint output=texture(target);for(GLuint input:inputs)if(input==output)throw std::runtime_error("canvas source/target feedback is invalid");
+            BindFramebuffer(GL_FRAMEBUFFER,fbo_);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output,0);
+            if(CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("canvas framebuffer incomplete");}
+        Viewport(0,0,width,height);for(GLenum cap:state.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        // Native DX11 alpha descriptor stays ONE + ONE for all composition modes.
+        const GLenum src[6]={GL_ONE,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_ZERO,GL_DST_COLOR};
+        const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};
+        Enable(GL_BLEND);BlendFuncSeparate(src[blend],dst[blend],GL_ONE,GL_ONE);
+        BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
+        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,sampler_);}
+        SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
+        for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];if((size_t)unit>=inputs.size())throw std::runtime_error("shader texture slot is not bound");Uniform1i(shader.samplers[i],unit);}
+        if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
+            std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
+            BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}
+        std::array<float,32> vertices;
+        for(size_t i=0;i<4;++i){for(size_t j=0;j<4;++j)vertices[i*8+j]=quad[i][j];
+            // SDL target textures store their top row at low GL Y, as static uploads do.
+            if(target)vertices[i*8+1]=-vertices[i*8+1];
+            for(size_t j=0;j<4;++j)vertices[i*8+4+j]=color[j];}
+        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,sizeof(vertices),vertices.data(),GL_STREAM_DRAW);
+        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
+        DrawArrays(GL_TRIANGLE_FAN,0,4);
+        GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
+    }
+    void draw(Shader &shader,SDL_Texture *source,SDL_Texture *target,int width,int height,
+              const Quad &quad,const std::array<float,4> &color,int blend,int filter){
+        draw(shader,std::vector<SDL_Texture*>{source},target,width,height,quad,color,blend,filter);
+    }
+    std::vector<unsigned char> render(Shader &shader,SDL_Texture *source,SDL_Texture *target,int width,int height,const std::array<float,4> &color) {
+        if(width<=0 || height<=0 || (size_t)width*height>16*1024*1024)throw std::runtime_error("invalid shader output dimensions");
+        if(shader.samplers.size()>1)throw std::runtime_error("shader drawing currently accepts one texture sampler");
+        activate();State state(*this);GLuint input=texture(source),output=texture(target);if(input==output)throw std::runtime_error("shader source/target feedback is invalid");
+        BindFramebuffer(GL_FRAMEBUFFER,fbo_);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output,0);
+        if(CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("shader framebuffer incomplete");
+        Viewport(0,0,width,height);for(GLenum cap:state.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        // Use glClearBufferfv rather than changing SDL's cached glClearColor state.
+        using ClearBufferType=void (*)(GLenum,GLint,const GLfloat*);auto clearBuffer=reinterpret_cast<ClearBufferType>(SDL_GL_GetProcAddress("glClearBufferfv"));
+        if(!clearBuffer)throw std::runtime_error("glClearBufferfv unavailable");const GLfloat zero[4]={};clearBuffer(GL_COLOR,0,zero);
+        UseProgram(shader.program);ActiveTexture(GL_TEXTURE0);BindTexture(GL_TEXTURE_2D,input);BindSampler(0,sampler_);
+        SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        for(GLint location:shader.samplers)Uniform1i(location,0);
+        if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
+            std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
+            BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}
+
+        std::vector<float> vertices;const float quad[4][4]={{-1,-1,0,1},{1,-1,1,1},{-1,1,0,0},{1,1,1,0}};
+        for(const auto &point:quad){vertices.insert(vertices.end(),point,point+4);vertices.insert(vertices.end(),color.begin(),color.end());}
+        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
+        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
+        DrawArrays(GL_TRIANGLE_STRIP,0,4);BindBuffer(GL_PIXEL_PACK_BUFFER,0);PixelStorei(GL_PACK_ALIGNMENT,1);PixelStorei(GL_PACK_ROW_LENGTH,0);PixelStorei(GL_PACK_SKIP_ROWS,0);PixelStorei(GL_PACK_SKIP_PIXELS,0);std::vector<unsigned char> pixels((size_t)width*height*4);ReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL shader draw error: "+std::to_string(error));
+        for(int y=0;y<height/2;++y)for(int x=0;x<width*4;++x)std::swap(pixels[(size_t)y*width*4+x],pixels[(size_t)(height-y-1)*width*4+x]);
+        return pixels;
+    }
+};
+#endif

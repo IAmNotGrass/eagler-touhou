@@ -1,0 +1,63 @@
+# Textbox、FreeType 与目标纹理
+
+本节为字体阶段记录；字符偏移与最新进展见 `13-character-offset-and-finder.md`。
+
+2026-11-24，Steam build 10625938。`_composition_create_textbox`、`settext/set_text`、字体注册与普通 UTF-8 字形栅格已接入。原版 input_guide 的 6 个非空按钮文本实际生成 SDL 纹理，canvas 可保存一个真实 RenderTarget 引用。main 现在 **53 次加载尝试 / 51 次完成**，停在 `data/script/lib/savedata.nut:148` 缺少 `_restore`（最终日志为准）。没有游戏绘制队列、帧驱动或标题画面。
+
+## 证据与接口
+
+Ghidra 新增 `work/ghidra-runtime/font.gpr`；原版反编译仅存在 ignore 的 `work/ghidra-reports/text-*.txt`。
+
+| 接口 / 实现 | 原版地址 | 本次处理 |
+| --- | --- | --- |
+| textbox 创建包装 | `0f386530` | 无参数，返回独立类型的实例 |
+| textbox 构造 | `0f373b30` | 字号 16，weight 400，UTF-8 65001，宽/高初值 -1，字距/行距 0 |
+| `_get` / `_set` | `0f38a640` / `0f38ace0` | 字体、字号、weight、codepage、quality、wordwrap、对齐、字距/行距；未知项报错 |
+| `settext` / `set_text` | `0f38b3f0` → `0f374bf0` | 非空文本真实排版、栅格化和 SDL 上传；失败保留旧纹理 |
+| 普通布局 | `0f375b10` | 按字形度量排布；对齐基于 wrap width，默认 -1 也参与运算 |
+| `_composition_addfont(path, alias)` | `0f386850` → `0f37a380` → font_ft `07da1870` | 读取挂载字体、注册别名与 family/style 名；返回原版负 HRESULT |
+| font_ft 初始化 / 选字体 | `07da1680` / `07da2380` | 先加载 `data/font/default.fnt` 为 `_default`，未知别名回退此字体 |
+| 字形加载 / 度量 / 位图 | `07da2970` / `07da2b90` / `07da2c40` | FreeType 真正生成字形，使用原版加载标志、笔画调整单位和基线计算 |
+| gamma / 量化 | `07da2880` | gamma `0.6f`，4 位分段覆盖值映射；快照 256 项精确一致 |
+| 像素坐标 floor | `0f39f6c0` | 保留逻辑小数对齐坐标，上传位图时向下取整 |
+| canvas 目标包装 | `0f3880c0` | `setrendertarget(resource)` 或 `(0, resource)`，保存共享目标纹理；其他 slot 拒绝 |
+
+原版 `texutre_margin` 保留拼写错误，作为 setter；其 getter 原版没有暴露。本次宽度 setter 是 wrap width，宽度 getter 是最近一次 settext 后的逻辑宽度，`wordwrap_width` 可读取设定宽度。字体/字号 setter 不自动重建已有字形。初始空文本保留宽高 -1；已有非空文本清空后为 0。
+
+原版 FontAPI_FT 即使成功插入字体别名，也返回 `0x80004005`（-2147467259）。这还解释了构造时已加载包内默认字体，却继续尝试根目录 `default.fnt` 并打印失败日志。本次保留成功时的返回码，真正损坏的字体会明确报错。
+
+## 纹理与限制
+
+`tools/probe_text.hpp` 负责字体字节生命周期、FreeType face、严格 UTF-8、普通字形、显式换行、行距/字距和对齐。`entry_probe.cpp` 接入 Squirrel，`ProbeSDL::rgba` 创建原生 RGBA32 静态纹理，避免 SDL 包装格式丢失可用 GL 句柄。
+
+原版字形 atlas 为 **R8**，`font_border.fx` 采样红色通道。本次 RGBA 载体采用 R=覆盖值、G=B=0、A=255，不能把覆盖值只放 alpha。灰度先 gamma/量化，再由 shader 生成最终颜色与 alpha。`work/text-tests/japanese-preview.png` 来自实际 GL 字体 shader 输出，合到深色背景便于观察；它是字体测试图，不是游戏截图。
+
+本机复用已安装的 **32 位 FreeType 2.14.3** 与 `/usr/include/freetype2`，没有安装系统包。SDL 构建新增 `-I/usr/include/freetype2 -lfreetype`，构建指纹包括字体头文件、库文件和新 helper。无 SDL 构建不依赖 FreeType。
+
+当前普通文本会合成一张覆盖纹理，尚未完整重建原版逐字缓存与 atlas 资源；字体别名后续重绑、负字距导致的字形重叠以及样式缓存行为仍需逐字绘制路径验证。非默认 quality、自动换行、非 UTF-8 codepage、CR/tab、富文本控制码和 ruby 均明确拒绝。`draw_area`、字体 shader 全局绑定等尚未接入。字号 1–256、weight 100–900、margin 0–128，其他尺寸和字符数量也有原型上限；这不是完整字体引擎兼容实现，也没有原版 DX11 全字形像素对照。
+
+canvas setter 只保存目标，符合原版延迟绘制语义，不会立即更换 SDL 全局目标。持有共享纹理避免脚本资源实例回收后悬空；游戏 `plot/publish` 仍未实现。
+
+## 可复现验证
+
+```bash
+python3 -I tools/run_text_checks.py
+python3 -I tools/run_shader_checks.py
+python3 -I tools/run_entry_probe.py --mode sdl --main
+```
+
+`run_text_checks.py` 从旧标题 dump 用 `text_snapshot.py` 提取 LUT 与按钮布局，所有原版派生内容存 `work/text-tests/snapshot/`，不写入工具代码。六个按钮在 200_font 前生成，快照仍保留默认字体生成的 glyph run，所以以 `_default` 对照其尺寸和逻辑坐标。
+
+本次验证：
+
+- 9 个包内字体均经 FreeType 实际加载；API 检查用每个字体生成非空日文纹理。
+- 原版快照的 **256 个覆盖值 / 6 组按钮布局** 全部精确一致。
+- 4 组日文/英文多行文字、左右/居中对齐及 spacing 组合，**58,303 像素**的纹理经实际 OpenGL SDL 逐通道回读完全一致。
+- 包内 `font_border.fx` 经原有转换器和真实 GL 执行在实际字形上，14,280 个输出像素中 7,295 个可见，透明边距仍在。图像已查看；该项检查绘制连通性与输出范围，shader 公式精度由独立 shader 回归覆盖。
+- **21 项**字体/文本框/目标绑定 API 检查通过，包含默认回退、初始空文本与清空差别、属性延迟重建、失败原子性、非法 UTF-8、坏字体和目标类型。
+- 无 SDL **30 项**、SDL **35 项**、shader **9 项接口 + 1,859,584 通道像素对照**继续通过；CGS **11,520 帧**精确对照通过。
+- 原版 save.dat / system.dat 哈希未变，没有启动原版 exe、修改原始资源、提交或推送。
+
+## 下一步
+
+当前日志 `work/entry-probe/text-main.log`：`input_guide.nut` 已完成，继续完成 input_util/item/key/math/movable/player，随后在 savedata 的 `_restore` 处停下。下一步逆 `lang_squirrel3.1.avs` 的 **`_restore` 05dee760** 及配套序列化注册，确认保存格式和返回语义后实现；只操作独立 userdata，空存档不能用无条件成功绕过。随后推进 init/input/font/sound/gameobject、canvas 绘制与帧驱动。

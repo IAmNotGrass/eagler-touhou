@@ -1,0 +1,159 @@
+// Single-producer composition queue, reconstructed from the local native Canvas.
+#ifndef TH175_PROBE_CANVAS_HPP
+#define TH175_PROBE_CANVAS_HPP
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+#include "probe_sdl.hpp"
+#include "probe_canvas_math.hpp"
+#include "probe_tilemap.hpp"
+
+namespace probe_canvas {
+struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;std::array<float,3> tint={{1,1,1}};};
+using TileImages=std::map<uint16_t,std::shared_ptr<ProbeSDL::Image>>;
+struct TileLayer {std::shared_ptr<probe_tilemap::State> map;std::shared_ptr<TileImages> images;size_t index=0;};
+struct Canvas {
+    enum Kind { Draw=1,Clear=6,Origin=8 };
+    struct Command {
+        Kind kind=Clear;
+        std::shared_ptr<ProbeSDL::Image> image;
+        std::shared_ptr<TextResource> text;
+        std::shared_ptr<TileLayer> tiles;
+        std::vector<std::shared_ptr<ProbeSDL::Image>> extra;
+        std::shared_ptr<ProbeGL::Shader> shader;
+        Transform transform;
+        bool sprite=false;std::array<float,6> sprite_rect={{0,0,0,0,0,0}};
+        std::array<float,4> color={{1,1,1,1}};
+        int blend=1;
+    };
+    size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
+    std::vector<Command> commands;
+    std::shared_ptr<ProbeSDL::Image> target;
+    size_t last=(size_t)-1;int filter=2;std::array<float,2> render_origin={{0,0}};
+    static size_t checked_size(size_t count){
+        // Check before vector allocation. Native modulo-zero is unsafe.
+        if(count<2 || count>1048576)throw std::runtime_error("SDL canvas queue size must be between 2 and 1048576");
+        return count;
+    }
+    explicit Canvas(size_t count):capacity(checked_size(count)),commands(capacity) {}
+    Command &append(Kind kind) {
+        size_t next=(write+1)%capacity;
+        // Native returns E_FAIL (its SQ wrapper ignores it). Make loss explicit here.
+        if(next==read)throw std::runtime_error("canvas command queue is full");
+        commands[write]=Command();commands[write].kind=kind;last=write;write=next;return commands[last];
+    }
+    void clear(){append(Clear);}
+    void origin(int x,int y){append(Origin).transform.translate={{(float)x,(float)y}};}
+    Command &plot(const std::shared_ptr<ProbeSDL::Image> &image){
+        if(!image || image->frames.size()!=1)throw std::runtime_error("canvas.plot requires a single-frame image");
+        Command &command=append(Draw);command.image=image;return command;
+    }
+    Command *last_draw(){return last!=(size_t)-1 && commands[last].kind==Draw?&commands[last]:nullptr;}
+};
+class Engine {
+    std::vector<std::shared_ptr<Canvas>> pending_;
+    std::vector<std::shared_ptr<ProbeSDL::Image>> retired_;
+    std::shared_ptr<ProbeGL::Shader> builtin_,builtin_font_;
+    std::vector<std::shared_ptr<TextResource>> retired_text_;
+    std::vector<std::shared_ptr<TileLayer>> retired_tiles_;
+    void retire(Canvas::Command &command){if(command.tiles)retired_tiles_.push_back(std::move(command.tiles));if(command.text)retired_text_.push_back(std::move(command.text));if(command.image)retired_.push_back(std::move(command.image));for(auto &image:command.extra)retired_.push_back(std::move(image));command.extra.clear();}
+public:
+    std::shared_ptr<Canvas> chain;
+    std::shared_ptr<ProbeGL::Shader> default_shader,font_shader;
+    int screen_width=1280,screen_height=720;
+    std::string trace_prefix;unsigned trace_index=0;
+    size_t pending() const{return pending_.size();}
+    void publish(const std::shared_ptr<Canvas> &canvas) {
+        if(pending_.size()>=4095)throw std::runtime_error("composition publish queue is full");
+        // Native queues a canvas pointer, not a copy of its published range.
+        pending_.push_back(canvas);
+        canvas->published_begin=canvas->begin;canvas->published_end=canvas->write;
+        canvas->begin=canvas->write;
+    }
+    template<class Execute> void flush(Execute execute) {
+        // Release the previous frame's leases, then retire skipped draw resources.
+        retired_.clear();retired_text_.clear();retired_tiles_.clear();
+        // Native pre_render updates ALL canvases before render consumes any of them.
+        for(auto &canvas:pending_) {
+            canvas->render_origin={{0,0}};
+            for(size_t i=canvas->end;i!=canvas->published_begin;i=(i+1)%canvas->capacity)retire(canvas->commands[i]);
+            canvas->read=canvas->published_begin;canvas->end=canvas->published_end;
+        }
+        for(auto &canvas:pending_) {
+            for(size_t i=canvas->read;i!=canvas->end;i=(i+1)%canvas->capacity){
+                auto &command=canvas->commands[i];
+                if(command.kind!=Canvas::Draw || command.image || command.text || command.tiles){execute(*canvas,command);if(command.kind==Canvas::Draw)retire(command);}
+            }
+        }
+        pending_.clear();
+        // read stays at published_begin until the next pre_render, as in native.
+    }
+    void flush(ProbeSDL &backend) {
+        // Keep target leases valid until the SDL state restoration completes.
+        auto keep_alive=pending_;
+        SDL_Renderer *renderer=backend.renderer();
+        struct Restore {
+            SDL_Renderer *renderer;SDL_Texture *target;float r,g,b,a;
+            explicit Restore(SDL_Renderer *p):renderer(p),target(SDL_GetRenderTarget(p)){
+                if(!SDL_GetRenderDrawColorFloat(p,&r,&g,&b,&a))throw std::runtime_error(SDL_GetError());
+            }
+            ~Restore(){SDL_SetRenderTarget(renderer,target);SDL_SetRenderDrawColorFloat(renderer,r,g,b,a);}
+        } restore(renderer);
+        flush([&](Canvas &canvas,const Canvas::Command &command){
+            SDL_Texture *target=canvas.target?canvas.target->frames.at(0):nullptr;
+            if(!SDL_SetRenderTarget(renderer,target))throw std::runtime_error(SDL_GetError());
+            if(command.kind==Canvas::Origin){canvas.render_origin=command.transform.translate;return;}
+            if(command.kind==Canvas::Clear){
+                if(!SDL_SetRenderDrawColor(renderer,0,0,0,0) || !SDL_RenderClear(renderer))throw std::runtime_error(SDL_GetError());
+            }else if(command.kind==Canvas::Draw){
+                auto draw_image=[&](const Canvas::Command &command){
+                auto image=command.text?command.text->image:command.image;if(!image)return;
+                auto transform=command.transform;
+                if(command.text){transform=Transform();transform.translate=command.transform.translate;
+                    transform.clipped=command.transform.clipped;transform.clip=command.transform.clip;
+                    transform.translate[0]+=command.text->origin_x;transform.translate[1]+=command.text->origin_y;
+                }
+                transform.translate[0]-=canvas.render_origin[0];transform.translate[1]-=canvas.render_origin[1];
+                auto shader=command.shader?command.shader:command.text?font_shader:default_shader;
+                // Native embedded font PS: sample R; min((R-.5)*3.5+.5,1)
+                // becomes alpha, multiplied by the saturated vertex color.
+                if(!shader && command.text){if(!builtin_font_)builtin_font_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){float a=min((texture(image,input_texcord).r-0.5)*3.5+0.5,1.0);result=vec4(1,1,1,a)*clamp(input_color,0.0,1.0);}");shader=builtin_font_;}
+                if(!shader){if(!builtin_)builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*input_color;}");shader=builtin_;}
+                auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
+                struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
+                if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
+                std::vector<SDL_Texture*> sources={image->frames[0]};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
+                // Geometry is normalized against the screen; preserve its pixel
+                // coordinates when the selected offscreen target is smaller.
+                int viewport_width=screen_width,viewport_height=screen_height;
+                // Browser CSS/DPR can resize the window framebuffer independently
+                // of game coordinates. Offscreen targets still keep pixel units.
+                if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
+                auto color=command.color;if(command.text)for(int i=0;i<3;++i)color[i]*=command.text->tint[i];
+                backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
+                };
+                if(command.tiles){
+                    const auto &layer=*command.tiles;if(layer.map->destroyed)return;layer.map->valid();
+                    auto clip=command.transform.clipped?command.transform.clip:std::array<float,4>{{0,0,65535,65535}};
+                    auto scale=command.transform.scaled_after?command.transform.after:command.transform.before;
+                    bool scaled=command.transform.scaled_before||command.transform.scaled_after;
+                    for(auto &tile:probe_tilemap::draws(*layer.map,layer.index,clip,command.transform.translate,scale,scaled)){
+                        auto found=layer.images->find(tile.id);if(found==layer.images->end())throw std::runtime_error("tile texture not loaded");
+                        Canvas::Command draw;draw.kind=Canvas::Draw;draw.image=found->second;draw.sprite=true;draw.sprite_rect=layer.map->chips.at(tile.id).sprite.rect;
+                        draw.transform.translate={{tile.x,tile.y}};draw.transform.before=scale;draw.transform.scaled_before=scaled;
+                        draw.color={{command.color[0],command.color[1],command.color[2],1}};draw.blend=1;draw.shader=command.shader;draw_image(draw);
+                    }
+                }else draw_image(command);
+            }else throw std::runtime_error("unsupported canvas command");
+            // publish only enqueues; this is the explicit composition render boundary.
+            if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());
+            if(!trace_prefix.empty()){
+                printf("TRACE %u canvas=%p target=%p type=%d image=%p\n",trace_index,(void*)&canvas,(void*)target,(int)command.kind,(void*)command.image.get());
+                backend.capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
+            }
+        });
+    }
+};
+}
+#endif

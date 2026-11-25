@@ -1,0 +1,192 @@
+// Portable FreeType text subset. Original assets are supplied through the mount.
+#ifndef TH175_PROBE_TEXT_HPP
+#define TH175_PROBE_TEXT_HPP
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace probe_text {
+inline void ft_check(FT_Error error,const char *operation){if(error)throw std::runtime_error(std::string(operation)+": FreeType error "+std::to_string(error));}
+struct UniformText {std::string text;std::array<float,3> tint={{1,1,1}};};
+inline UniformText uniform_color_text(const std::string &text){
+    if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
+    UniformText out;bool visible=false;
+    for(size_t i=0;i<text.size();){
+        if(text.compare(i,3,"\\C[")==0){
+            i+=3;std::array<float,3> tint;
+            for(int component=0;component<3;++component){
+                while(i<text.size() && text[i]==' ')++i;unsigned value=0,digits=0;
+                while(i<text.size() && text[i]>='0' && text[i]<='9'){value=value*10+text[i++]-'0';++digits;if(value>255)throw std::runtime_error("textbox color outside RGB byte range");}
+                while(i<text.size() && text[i]==' ')++i;
+                if(!digits || i>=text.size() || text[i++]!=(component==2?']':','))throw std::runtime_error("invalid textbox color command");
+                tint[component]=value/255.0f;
+            }
+            if(visible && tint!=out.tint)throw std::runtime_error("mixed textbox colors are not implemented");
+            out.tint=tint;
+        }else{unsigned char c=text[i++];out.text.push_back(c);if(c!=' ' && c!='\n' && c!='\t' && c!='\r')visible=true;}
+    }
+    return out;
+}
+struct Codepoint {uint32_t value;unsigned bytes;};
+inline std::vector<Codepoint> decode(const std::string &text,bool escapes=true){
+    if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
+    std::vector<Codepoint> out;
+    for(size_t i=0;i<text.size();){
+        unsigned char first=text[i++];uint32_t value=first;unsigned n=1;
+        if(first>=0xc2 && first<=0xdf){value=first&31;n=2;}
+        else if(first>=0xe0 && first<=0xef){value=first&15;n=3;}
+        else if(first>=0xf0 && first<=0xf4){value=first&7;n=4;}
+        else if(first>=0x80 || first==0)throw std::runtime_error("invalid UTF-8 text");
+        if(i+n-1>text.size())throw std::runtime_error("truncated UTF-8 text");
+        for(unsigned k=1;k<n;++k){unsigned char c=text[i++];if((c&0xc0)!=0x80)throw std::runtime_error("invalid UTF-8 continuation");value=(value<<6)|(c&63);}
+        if((n==2 && value<0x80)||(n==3 && value<0x800)||(n==4 && value<0x10000)||value>0x10ffff||(value>=0xd800 && value<=0xdfff))throw std::runtime_error("invalid UTF-8 codepoint");
+        if(escapes && value=='\\' && i<text.size()){
+            char c=text[i];if(c=='n'||c=='r'||c=='t'){value=c=='n'?'\n':c=='r'?'\r':'\t';++i;}
+            else if(i+1<text.size() && text[i+1]=='[')throw std::runtime_error("textbox rich text commands are not implemented");
+        }
+        out.push_back({value,n});
+        if(out.size()>4096)throw std::runtime_error("textbox glyph count exceeds prototype limit");
+    }
+    return out;
+}
+struct CharacterOffset {float x=0,y=0;CharacterOffset()=default;CharacterOffset(float x,float y):x(x),y(y){}};
+// Native keys contain only the first character; this API does not parse text escapes.
+inline uint32_t character_key(const std::string &text){
+    if(text.empty() || text[0]==0)return 0;
+    unsigned char c=text[0];size_t n=c<128?1:c<224?2:c<240?3:4;
+    return decode(text.substr(0,n),false).at(0).value;
+}
+inline int ink_position(float logical,float offset,int bearing){
+    volatile float translated=logical+offset;return (int)std::floor(translated)+bearing;
+}
+struct Options {
+    std::string face="ＭＳ ゴシック";
+    int size=16,weight=400,codepage=65001,wordwrap=0,wrap_width=-1,quality=0;
+    int h_align=0,v_align=0,char_spacing=0,line_spacing=0,margin=0;
+    std::map<uint32_t,CharacterOffset> character_offsets;
+    void set_character_offset(const std::string &text,float x,float y){
+        if(codepage!=65001)throw std::runtime_error("character offsets only support UTF-8 codepage 65001");
+        if(!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>32768||std::abs(y)>32768)throw std::runtime_error("character offset outside prototype range");
+        character_offsets[character_key(text)]=CharacterOffset(x,y);
+    }
+};
+struct Glyph {
+    int width=0,height=0,left=0,top=0,advance=0,cell_height=0,offset_y=0;
+    std::vector<unsigned char> alpha;
+};
+struct LayoutGlyph {uint32_t codepoint;float x,y;int width,height;};
+struct Bitmap {
+    std::array<float,3> tint={{1,1,1}};
+    std::vector<LayoutGlyph> glyphs;
+    int width=0,height=0; // logical layout dimensions
+    int texture_width=0,texture_height=0,origin_x=0,origin_y=0;
+    // Native R8 atlas represented as RGBA: coverage in R, G/B=0, A=255.
+    std::vector<unsigned char> rgba;
+};
+// font_ft default gamma/quantization, confirmed against all 256 snapshot LUT entries.
+inline unsigned char coverage(unsigned char value){
+    int power=(int)(std::pow(value/255.0,(double)0.6f)*255.0);
+    int scaled=std::min(255,std::max(0,(int)((power*2)/1.9)));
+    return value<15?(scaled&0xf0):(scaled|0x0f);
+}
+class Fonts {
+    struct Face {
+        std::vector<char> bytes;FT_Face handle=nullptr;
+        ~Face(){if(handle)FT_Done_Face(handle);}
+    };
+    FT_Library library_=nullptr;
+    std::map<std::string,std::shared_ptr<Face>> faces_;
+public:
+    ~Fonts(){faces_.clear();if(library_)FT_Done_FreeType(library_);}
+    Fonts()=default;Fonts(const Fonts&)=delete;Fonts& operator=(const Fonts&)=delete;
+    void add(const std::string &alias,const std::vector<char> &bytes){
+        if(alias.empty() || bytes.empty() || bytes.size()>64*1024*1024)throw std::runtime_error("invalid font alias/data");
+        if(!library_)ft_check(FT_Init_FreeType(&library_),"FT_Init_FreeType");
+        std::shared_ptr<Face> face(new Face);face->bytes=bytes;
+        ft_check(FT_New_Memory_Face(library_,(const FT_Byte*)face->bytes.data(),face->bytes.size(),0,&face->handle),"FT_New_Memory_Face");
+        ft_check(FT_Select_Charmap(face->handle,FT_ENCODING_UNICODE),"FT_Select_Charmap");
+        if(!FT_IS_SCALABLE(face->handle) || !face->handle->units_per_EM)throw std::runtime_error("non-scalable fonts are not implemented");
+        faces_[alias]=face;
+        std::string family=face->handle->family_name?face->handle->family_name:"";
+        std::string style=face->handle->style_name?face->handle->style_name:"";
+        if(!family.empty())faces_[family+(style.empty()?"":" "+style)]=face;
+    }
+    bool has(const std::string &alias)const{return faces_.count(alias)!=0;}
+    Glyph glyph(uint32_t codepoint,unsigned utf8_bytes,const Options &o){
+        auto found=faces_.find(o.face);if(found==faces_.end())found=faces_.find("_default");if(found==faces_.end())throw std::runtime_error("font alias not registered: "+o.face);
+        FT_Face face=found->second->handle;
+        ft_check(FT_Set_Pixel_Sizes(face,o.size,o.size),"FT_Set_Pixel_Sizes");
+        FT_Int32 flags=FT_LOAD_NO_BITMAP;
+        if(utf8_bytes!=1)flags|=FT_LOAD_NO_HINTING|FT_LOAD_NO_AUTOHINT;
+        ft_check(FT_Load_Char(face,codepoint,flags),"FT_Load_Char");
+        FT_GlyphSlot slot=face->glyph;
+        if(o.weight!=400 && slot->format==FT_GLYPH_FORMAT_OUTLINE)ft_check(FT_Outline_Embolden(&slot->outline,(o.weight-400)/100),"FT_Outline_Embolden");
+        ft_check(FT_Render_Glyph(slot,FT_RENDER_MODE_NORMAL),"FT_Render_Glyph");
+        const FT_Bitmap &bitmap=slot->bitmap;
+        if(bitmap.pixel_mode!=FT_PIXEL_MODE_GRAY && bitmap.pixel_mode!=FT_PIXEL_MODE_MONO && bitmap.width*bitmap.rows!=0)throw std::runtime_error("unsupported FreeType bitmap pixel mode");
+        Glyph g;g.width=bitmap.width;g.height=bitmap.rows;g.left=slot->bitmap_left;g.top=slot->bitmap_top;
+        g.advance=std::max((int)(slot->metrics.horiAdvance/64),g.width);
+        g.cell_height=std::max((int)(slot->metrics.vertAdvance/64),g.height);
+        int baseline=(int)face->size->metrics.y_ppem*(face->ascender+face->descender)/face->units_per_EM;
+        g.offset_y=std::min((int)(slot->metrics.vertAdvance/64),baseline)-slot->bitmap_top;
+        g.alpha.resize((size_t)g.width*g.height);
+        for(int y=0;y<g.height;++y){const unsigned char *row=bitmap.buffer+(bitmap.pitch<0?(g.height-1-y)*(-bitmap.pitch):y*bitmap.pitch);
+            for(int x=0;x<g.width;++x)g.alpha[(size_t)y*g.width+x]=coverage(bitmap.pixel_mode==FT_PIXEL_MODE_MONO?(row[x/8]&(128>>(x%8))?255:0):row[x]);}
+        return g;
+    }
+    Bitmap render(const std::string &text,const Options &o){
+        if(o.size<1 || o.size>256 || o.weight<100 || o.weight>900 || o.margin<0 || o.margin>128)throw std::runtime_error("invalid textbox raster options");
+        auto formatted=uniform_color_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
+        if(codepoints.empty())return out; // Empty text needs neither a face nor a placeholder texture.
+        if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
+        if(o.wordwrap!=0)throw std::runtime_error("textbox automatic wordwrap is not implemented");
+        if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
+        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;};std::vector<Placement> placed;
+        struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
+        size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size;
+        auto finish=[&](bool newline){int w=x;if(!newline && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;y+=line_height+o.line_spacing;line_height=o.size;};
+        for(auto cp:codepoints){
+            if(cp.value=='\n'){finish(true);continue;}
+            if(cp.value=='\r'||cp.value=='\t')throw std::runtime_error("textbox CR/tab layout is not implemented");
+            if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
+            Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");line_height=std::max(line_height,g.cell_height);
+            placed.push_back({std::move(g),x,0,cp.value});x+=placed.back().glyph.advance+o.char_spacing;
+            if(std::abs(x)>32768 || std::abs(y)>32768)throw std::runtime_error("textbox layout exceeds prototype limit");
+        }
+        if(codepoints.back().value!='\n')finish(false);
+        int min_x=0,min_y=0,max_x=0,max_y=0;
+        for(auto line:lines){
+            float shift=o.h_align==1?(o.wrap_width-line.width)*0.5f:o.h_align==2?o.wrap_width-line.width:0;
+            float vertical=o.v_align==1?(-1-out.height)*0.5f:o.v_align==2?-1-out.height:0;
+            // Original alignment also uses the default (-1) wrap width as its anchor.
+            for(size_t i=line.first;i<line.last;++i){auto &p=placed[i];float logical_x=p.x+shift,logical_y=line.y+line.height-p.glyph.cell_height+vertical;
+                out.glyphs.push_back({p.codepoint,logical_x,logical_y,p.glyph.advance,p.glyph.cell_height});
+                auto offset=o.character_offsets.find(p.codepoint);
+                CharacterOffset delta=offset==o.character_offsets.end()?CharacterOffset():offset->second;
+                // Offsets are copied into a run at settext, without changing its layout.
+                p.x=ink_position(logical_x,delta.x,p.glyph.left);p.y=ink_position(logical_y,delta.y,p.glyph.offset_y);
+                if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}}
+        }
+        out.origin_x=min_x-o.margin;out.origin_y=min_y-o.margin;
+        out.texture_width=max_x-min_x+o.margin*2;out.texture_height=max_y-min_y+o.margin*2;
+        if(out.texture_width<=0 || out.texture_height<=0)return out;
+        if(out.texture_width>8192 || out.texture_height>8192 || (size_t)out.texture_width*out.texture_height>16*1024*1024)throw std::runtime_error("textbox bitmap exceeds prototype limit");
+        out.rgba.resize((size_t)out.texture_width*out.texture_height*4);
+        for(size_t i=3;i<out.rgba.size();i+=4)out.rgba[i]=255;
+        for(auto &p:placed)for(int gy=0;gy<p.glyph.height;++gy)for(int gx=0;gx<p.glyph.width;++gx){
+            size_t index=((size_t)(p.y+gy-out.origin_y)*out.texture_width+p.x+gx-out.origin_x)*4;
+            unsigned a=p.glyph.alpha[(size_t)gy*p.glyph.width+gx],old=out.rgba[index];out.rgba[index]=a+(old*(255-a)+127)/255;}
+        return out;
+    }
+};
+}
+#endif

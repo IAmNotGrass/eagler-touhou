@@ -2,3 +2,24 @@ work/
 *.bin
 *.dmp
 __pycache__/
+
+# Original game packages, modules, saves and native build products
+*.exe
+*.dll
+*.avs
+*.cga
+*.cgb
+*.dat
+*.so
+*.so.*
+*.o
+*.a
+*.wasm
+*.log
+
+# Local credentials and environment configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key

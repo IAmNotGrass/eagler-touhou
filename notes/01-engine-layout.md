@@ -15,7 +15,7 @@ Steam 版 buildid 10625938，Proton Experimental。
 - `kernel.yama.ptrace_scope = 1`：只有祖先进程能读 `/proc/<pid>/mem`。
 - Wine 创建进程会双重 fork，game.exe 会被重新挂到 `systemd --user` 下。
 - `tools/dump.py` 先设 `PR_SET_CHILD_SUBREAPER`，再通过 `tools/launch.sh` 启动游戏。运行中 `touch work/dump.request` 触发一次 dump。
-- `tools/modules.py` 把手动映射的 PE 拼回完整映像，节表改成内存布局，Ghidra 可以直接加载。
+- `tools/modules.py` 把手动映射的 PE 拼回完整映像，节表改成内存布局，Ghidra 可以直接加载。现扫描区域内所有页对齐 PE 头；同权限映射可能合并，不能只看区域起点。`work/modules-complete/` 找回 22 个 PE（含 exe），旧 21 个结果保持逐字节相同。
 
 ## AVS 插件
 
@@ -35,6 +35,7 @@ Steam 版 buildid 10625938，Proton Experimental。
 | vspace.avs | 512K | 场景空间 |
 | composition.avs | 276K | 合成，带 pre_render / render |
 | tilemap.avs | 152K | 地图 |
+| dynamictexture.avs | 112K | 动态波纹纹理；基址 013a0000，旧提取器漏掉，见 notes/09 |
 | dynamicshape.avs | 112K | 动态形状 |
 | liquid.avs | 1032K | 水体模拟 |
 | random.avs | 92K | 随机数 |
@@ -46,12 +47,12 @@ Steam 版 buildid 10625938，Proton Experimental。
 
 ## 脚本
 
-- 脚本是 `.nut` 源文件：`lib/script/boot.nut` → `data/script/main.nut`，`init/000_const.nut`、`010_lib.nut`、`100_scene.nut`，`lib/script/component/*.nut`（gameobject、world、asset、resource_pool、window_manager……），`data/script/scene/battle_stage.nut` 等。
+- 解包后已确认 `.nut` 是 Squirrel 3.1 序列化字节码，另有 `.pnut` 明文常量定义。路径包括：`lib/script/boot.nut` → `data/script/main.nut`，`init/000_const.nut`、`010_lib.nut`、`100_scene.nut`，`lib/script/component/*.nut`（gameobject、world、asset、resource_pool、window_manager……），`data/script/scene/battle_stage.nut` 等。
 - 加载时日志形如 `boot.nut ...OK`，脚本内用 `::_exec(path)` 引入其他文件。
-- 标题画面时内存里找不到源码文本，编译后已释放。要拿源码得解开 data.cga / data.cgb。
+- 已完成 game.exe/cga/cgb 解包，所有 2,068 份字节码经上游 32 位 VM 加载通过；不需要先恢复源码。详见 `02-package-format.md`。
 
 ## 下一步
 
-1. 在 `game.exe` 内核里找文件 I/O（rdata 引用 `data.cga` / `data.cgb`，附近有 `file I/O factory not found`），逆出 cga/cgb 的索引和解密。
-2. 写解包工具，确认脚本是明文源码还是另有一层编码。
-3. 在 lang_squirrel3.1.avs 里列出原生函数注册，作为要重写的 API 清单。
+1. 已完成：资源包尾部、索引、FNV-1a 路径哈希和 XOR 解密，工具为 `tools/extract.py`。
+2. 已完成：区分 `.nut` 字节码、`.pnut` 明文和常见图片/音频/着色器格式。
+3. 下一步：结合已提取脚本和 lang_squirrel3.1.avs 列出原生函数注册，作为要重写的 API 清单。
