@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Run the original th175 natively on Windows with th175rec.dll injected.
+
+Windows counterpart of tools/run_recorder.py (which drives Proton on Linux),
+for the launcher that takes its options from TH175REC_* environment variables
+(notes/21). The game runs from an isolated folder, work/oracle/game-win:
+game.exe and steam_api.dll are copied from the Steam install, data.cga and
+data.cgb are NTFS hard links (copies when the repo is on another volume), and
+save.dat/system.dat come from the fixture folder. The Steam folder is only
+read. Results go to work/oracle/runs/<label>/.
+
+  python -I tools/run_recorder_windows.py win-a --input share/human-3/input.txt --frames 9005
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GAME = Path(r'C:\Program Files (x86)\Steam\steamapps\common\th175')
+ORACLE = ROOT / 'work' / 'oracle'
+BUILD = ROOT / 'work' / 'recorder' / 'build'
+COPIED = ('game.exe', 'steam_api.dll')
+LINKED = ('data.cga', 'data.cgb')
+SAVES = ('save.dat', 'system.dat')
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def running_games():
+    out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq game.exe', '/FO', 'CSV', '/NH'],
+                         capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if line.lower().startswith('"game.exe"')]
+
+
+def prepare(game, game_dir, fixture):
+    if game_dir.resolve() == game.resolve():
+        sys.exit('the run folder must not be the Steam folder')
+    game_dir.mkdir(parents=True, exist_ok=True)
+    for name in COPIED:
+        src, dst = game / name, game_dir / name
+        if not (dst.exists() and dst.stat().st_size == src.stat().st_size and sha256(dst) == sha256(src)):
+            shutil.copy2(src, dst)
+    for name in LINKED:
+        src, dst = game / name, game_dir / name
+        if dst.exists() and os.path.samefile(src, dst):
+            continue
+        if dst.exists():
+            dst.unlink()
+        try:
+            os.link(src, dst)   # the game only reads the archives
+        except OSError:
+            shutil.copy2(src, dst)
+    for name in SAVES:
+        shutil.copy2(fixture / name, game_dir / name)
+    for name in ('th175rec.exe', 'th175rec.dll'):
+        shutil.copy2(BUILD / name, game_dir / name)
+    log = game_dir / 'game.exe.log'
+    if log.exists():
+        log.unlink()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('label')
+    ap.add_argument('--game', type=Path, default=Path(os.environ.get('TH175_GAME', DEFAULT_GAME)),
+                    help='Steam install of th175 (default: %(default)s, or TH175_GAME)')
+    ap.add_argument('--fixture', type=Path, default=ORACLE / 'fixture',
+                    help='folder with the save.dat and system.dat every run starts from')
+    ap.add_argument('--frames', type=int, default=0,
+                    help='stop when frame N starts: frames 0..N-1 run in full (0 = run until closed)')
+    ap.add_argument('--input', type=Path, help='input script from tools/rectrace.py input (synthetic input)')
+    ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
+    ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
+    args = ap.parse_args()
+
+    if os.name != 'nt':
+        sys.exit('this runner is for Windows; on Linux use tools/run_recorder.py')
+    if running_games():
+        sys.exit('another game.exe is running:\n' + '\n'.join(running_games()))
+    for name in ('th175rec.exe', 'th175rec.dll'):
+        if not (BUILD / name).exists():
+            sys.exit(f'missing {BUILD / name}; run tools/build_recorder.py first')
+    for name in COPIED + LINKED:
+        if not (args.game / name).exists():
+            sys.exit(f'missing {args.game / name}; pass --game <th175 folder>')
+    for name in SAVES:
+        if not (args.fixture / name).exists():
+            sys.exit(f'missing {args.fixture / name}; the save fixture is not in the repo (WINDOWS-CHECK.md)')
+
+    game_dir = ORACLE / 'game-win'
+    prepare(args.game, game_dir, args.fixture)
+    run_dir = ORACLE / 'runs' / args.label
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('TH175REC_')}
+    env.update({
+        'TH175REC_DIR': str(run_dir.resolve()),
+        'TH175REC_FRAMES': str(args.frames),
+        'TH175REC_NOSTEAM': '0' if args.steam else '1',
+    })
+    if args.input:
+        shutil.copy2(args.input, run_dir / 'input.txt')
+        env['TH175REC_INPUT'] = str((run_dir / 'input.txt').resolve())
+
+    started = time.time()
+    with open(run_dir / 'launcher-stdout.log', 'wb') as log:
+        proc = subprocess.Popen([str(game_dir / 'th175rec.exe')], cwd=game_dir, env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            code = proc.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code = 'timeout'
+    if running_games():
+        subprocess.run(['taskkill', '/F', '/IM', 'game.exe'], capture_output=True)
+    if (game_dir / 'game.exe.log').exists():
+        shutil.copy2(game_dir / 'game.exe.log', run_dir / 'game.exe.log')
+    print(f'{args.label}: exit {code} after {time.time() - started:.1f}s -> {run_dir}')
+    for name in ('launcher-stdout.log', 'launcher.log', 'recorder.log'):
+        p = run_dir / name
+        if p.exists():
+            print(f'--- {name}')
+            print(p.read_text(errors='replace')[-3000:])
+    trace = run_dir / 'trace.bin'
+    if trace.exists():
+        print(f'trace.bin {trace.stat().st_size} bytes')
+
+
+if __name__ == '__main__':
+    main()

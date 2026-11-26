@@ -87,3 +87,4 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/24-vspace.md`：碰撞空间（几何、形状测试、四叉树顺序、推回、方向探测），以及"影子对照"的做法：先用录像结果驱动、统计宿主结果的不一致，降到 0 再切换。
 - `notes/25-replay-mod.md`：玩家用的录像 mod：`.th175r` 格式、录制与回放、同步哈希、存档隔离、Windows 启动器。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。
+- `WINDOWS-CHECK.md`（临时）：在 Windows 原生环境重放 human-3、与 Linux 录像逐帧对照的任务说明，数据在 `share/human-3/`。结果交回后删除。
