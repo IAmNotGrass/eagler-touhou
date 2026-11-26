@@ -39,6 +39,7 @@
 #include "probe_gameobject.hpp"
 #include "probe_vspace.hpp"
 #include "probe_animation.hpp"
+#include "probe_plang.hpp"
 
 SQInteger probe_copy_table(HSQUIRRELVM v);
 
@@ -61,6 +62,7 @@ struct Host {
     probe_audio::Mixer audio;bool frame_pumping=false;
     std::map<int,std::vector<int>> input_assignments;
     int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
+    int wait_release[4]={0,0,0,0};
     std::vector<int> liquid_statics,liquid_dynamics;
     std::vector<float> liquid_metrics,liquid_activearea,vspace_metrics,vspace_viewport;
     unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true,liquid_paused=false;
@@ -172,6 +174,12 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
 static std::shared_ptr<probe_canvas::TextResource> plot_text(HSQUIRRELVM v,SQInteger index);
 static SQInteger canvas_plot(HSQUIRRELVM v){
     SQUserPointer candidate=nullptr;
+    // A plang VM is a composition drawable (its balloons and faces). The draw is
+    // queued like any other; rendering it is not implemented yet.
+    if(sq_gettop(v)==2&&SQ_SUCCEEDED(sq_getinstanceup(v,2,&candidate,&probe_plang::type_tag()))&&candidate){
+        auto self=canvas_instance(v);if(!self)return SQ_ERROR;
+        try{self->append(probe_canvas::Canvas::Draw);host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    }
     if(sq_gettop(v)==2&&SQ_SUCCEEDED(sq_getinstanceup(v,2,&candidate,&render_type_tag))&&candidate&&((RenderMetadata*)candidate)->tile_layer){
         auto self=canvas_instance(v);if(!self)return SQ_ERROR;
         try{auto layer=((RenderMetadata*)candidate)->tile_layer;layer->map->valid();self->append(probe_canvas::Canvas::Draw).tiles=layer;host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
@@ -226,6 +234,16 @@ static SQInteger canvas_blit(HSQUIRRELVM v){
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 
+// canvas.line(x0,y0,x1,y1,r,g,b,a) (0f388390 -> Canvas +0x44): a kind-2 command.
+// A full queue fails silently; the modifier target is cleared.
+static SQInteger canvas_line(HSQUIRRELVM v){
+    if(sq_gettop(v)!=9)return sq_throwerror(v,"invalid arguments. (USAGE: canvas.line(_x0, _y0, _x1, _y1, _r, _g, _b, _a);)");
+    auto self=canvas_instance(v);if(!self)return SQ_ERROR;
+    std::array<float,8> values{};for(int i=0;i<8;++i){SQFloat f=0;sq_getfloat(v,i+2,&f);values[i]=f;}
+    host(v).composition.chain.reset();
+    if((self->write+1)%self->capacity!=self->read)self->append(probe_canvas::Canvas::Line).line=values;
+    return 0;
+}
 static SQInteger canvas_origin(HSQUIRRELVM v){
     SQInteger x,y;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&x)) || SQ_FAILED(sq_getinteger(v,3,&y)))return sq_throwerror(v,"canvas.origin(x,y)");
     auto self=canvas_instance(v);if(!self)return SQ_ERROR;host(v).composition.chain.reset();try{
@@ -324,7 +342,7 @@ static void push_metadata(HSQUIRRELVM v,RenderMetadata *object) {
 #ifdef TH175_SDL
         if(object->canvas){
             struct Method{const char *name;SQFUNCTION function;};
-            for(Method m:{Method{"plot",canvas_plot},Method{"origin",canvas_origin},Method{"set_origin",canvas_origin},Method{"blit",canvas_blit},Method{"color",canvas_color},Method{"blend",canvas_blend},Method{"center",canvas_center},Method{"scale",canvas_scale},Method{"rotate",canvas_rotate},Method{"translate",canvas_translate},Method{"clipping",canvas_clipping},Method{"pixelshader",canvas_pixelshader}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_setnativeclosurename(v,-1,m.name);sq_newslot(v,-3,SQFalse);}
+            for(Method m:{Method{"plot",canvas_plot},Method{"origin",canvas_origin},Method{"set_origin",canvas_origin},Method{"blit",canvas_blit},Method{"color",canvas_color},Method{"blend",canvas_blend},Method{"center",canvas_center},Method{"scale",canvas_scale},Method{"rotate",canvas_rotate},Method{"translate",canvas_translate},Method{"clipping",canvas_clipping},Method{"pixelshader",canvas_pixelshader},Method{"line",canvas_line}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_setnativeclosurename(v,-1,m.name);sq_newslot(v,-3,SQFalse);}
             sq_pushstring(v,"clear",-1);sq_newclosure(v,canvas_clear,0);sq_newslot(v,-3,SQFalse);
             sq_pushstring(v,"publish",-1);sq_newclosure(v,canvas_publish,0);sq_newslot(v,-3,SQFalse);
         }
@@ -1183,6 +1201,16 @@ static void register_liquid_replay(HSQUIRRELVM v){
     for(auto name:{"_liquid_hitcount","_liquid_kill","_liquid_hittest","_liquid_get_dynamiccount","_liquid_get_staticcount"})reg(v,name,liquid_replay_query);
     printf("LIQUID replay stand-ins registered (results come from the replay streams)\n");
 }
+// Same idea for the vspace narrow phase, which the host does not implement yet:
+// query results come from the replay streams; feedback_position has no result.
+static SQInteger vspace_replay_bool(HSQUIRRELVM v){sq_pushbool(v,SQFalse);return 1;}
+// system.avs: render rate of the frame loop. The host renders every update (60 Hz).
+static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
+static void register_vspace_replay(HSQUIRRELVM v){
+    reg(v,"_vspace_lookup_collisions",vspace_replay_bool);reg(v,"_vspace_direction_test",liquid_replay_query);
+    reg(v,"_vspace_feedback_position",liquid_replay_action);
+    printf("VSPACE replay stand-ins registered (lookup_collisions/direction_test from the replay streams)\n");
+}
 static SQInteger vspace_metrics(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_metrics,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
 static SQInteger vspace_viewport(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_viewport,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
 static SQInteger clear_delayload(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"clear_delayloadstatus()");++host(v).delayload_revision;host(v).delayload_baseline=host(v).resources;host(v).delayload_requests=0;return 0;}
@@ -1214,13 +1242,28 @@ static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus
     "lx_plus","lx_minus","ly_plus","ly_minus","rx_plus","rx_minus","ry_plus","ry_minus",
     "button1","button2","button3","button4","button5","button6","button7","button8",
     "button9","button10","button11","button12","button13","button14","button15","button16"};
+// input.avs 012f1b60: after a wait_release, every field but the four directions
+// reads 0 until no other action is held or the frame count runs out.
 static void write_pads(HSQUIRRELVM v,const int *states){
-    SQInteger top=sq_gettop(v);
+    SQInteger top=sq_gettop(v);int *wait=host(v).wait_release;
     for(int pad=1;pad<=4;++pad){
+        bool released=true;for(int i=4;i<32;i++)if(pad==1 && states[i])released=false;
+        int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
         sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
-        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,pad==1?states[i]:0);sq_newslot(v,-3,SQFalse);}
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,pad==1 && !(i>=4 && w!=0)?states[i]:0);sq_newslot(v,-3,SQFalse);}
         sq_settop(v,top);
     }
+}
+// _input_wait_release(pad*32 [, frames]) (012f8db0): frames defaults to -1 (until
+// released); the pad's 32 fields are set to 0 at once.
+static SQInteger input_wait_release(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v)-1;if(n!=1 && n!=2)return sq_throwerror(v,"_input_wait_release(pad [, frames])");
+    SQInteger code=-1,frames=-1;sq_getinteger(v,2,&code);if(n>1)sq_getinteger(v,3,&frames);
+    if(code<0 || code>0x60 || code%0x20)return sq_throwerror(v,"_input_wait_release: invalid pad");
+    int pad=(int)(code/0x20);host(v).wait_release[pad]=(int)frames;
+    SQInteger top=sq_gettop(v);sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad+1);sq_pushstring(v,name,-1);
+    if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}
+    sq_settop(v,top);return 0;
 }
 // Root globals the kernel rewrites every tick before input; pinned like the recorder.
 static void write_engine_globals(HSQUIRRELVM v){
@@ -1320,7 +1363,9 @@ static SQInteger object_group(HSQUIRRELVM v){SQInteger mask;if(sq_gettop(v)!=3||
 static SQInteger object_limit(HSQUIRRELVM v){SQInteger frames,mask;if(sq_gettop(v)!=3||SQ_FAILED(sq_getinteger(v,2,&frames))||SQ_FAILED(sq_getinteger(v,3,&mask)))return sq_throwerror(v,"_gameobject_limit_group(frames, mask)");host(v).objects.limit(frames,(uint32_t)mask);return 0;}
 static SQInteger object_stop(HSQUIRRELVM v){SQInteger frames;if(sq_gettop(v)!=2||SQ_FAILED(sq_getinteger(v,2,&frames)))return sq_throwerror(v,"_gameobject_set_stop(frames)");host(v).objects.stop(frames);return 0;}
 static SQInteger object_active_group(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)host(v).objects.active_group());return 1;}
-static SQInteger object_overload(HSQUIRRELVM v){SQInteger mask;const SQChar *name;if(sq_gettop(v)!=4||SQ_FAILED(sq_getinteger(v,3,&mask))||SQ_FAILED(sq_getstring(v,4,&name)))return sq_throwerror(v,"_gameobject_overload(handle, mask, method)");try{host(v).objects.overload(v,ProbeGameObjects::handle(v,2),(uint32_t)mask,name);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}}
+// gameobject 0f3c4ce0/0f3c2c70: a method name that is not a string (null) or not
+// found clears the overload for those slots.
+static SQInteger object_overload(HSQUIRRELVM v){SQInteger mask;const SQChar *name=nullptr;if(sq_gettop(v)!=4||SQ_FAILED(sq_getinteger(v,3,&mask)))return sq_throwerror(v,"_gameobject_overload(handle, mask, method)");if(sq_gettype(v,4)==OT_STRING)sq_getstring(v,4,&name);try{host(v).objects.overload(v,ProbeGameObjects::handle(v,2),(uint32_t)mask,name);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger space_regist(HSQUIRRELVM v){try{
     SQInteger flags,space=0;SQInteger count=sq_gettop(v);
     if((count!=3&&count!=4)||SQ_FAILED(sq_getinteger(v,3,&flags))||(count==4&&SQ_FAILED(sq_getinteger(v,4,&space))))throw std::runtime_error("_vspace_regist(object, flags[, space_id])");
@@ -1434,7 +1479,7 @@ int main(int argc,char **argv) {
         reg(v,"_tilemap_restorefile",tile_restore);reg(v,"_tilemap_destroy",tile_destroy);reg(v,"_tilemap_set_activearea",tile_activearea);
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
         reg(v,"_liquid_clear_statics",liquid_clear_statics);reg(v,"_liquid_clear_dynamics",liquid_clear_dynamics);reg(v,"_liquid_setworldmetrics",liquid_metrics);reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
-        reg(v,"_input_clear",input_clear);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
+        reg(v,"_input_clear",input_clear);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
         sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
@@ -1454,7 +1499,13 @@ int main(int argc,char **argv) {
         REGISTER_OBJECT(clear);REGISTER_OBJECT(interactive);REGISTER_OBJECT(plot);REGISTER_OBJECT(get_root);REGISTER_OBJECT(remove);REGISTER_OBJECT(detach);REGISTER_OBJECT(get_child);REGISTER_OBJECT(get_parent);REGISTER_OBJECT(get_next);REGISTER_OBJECT(get_prev);REGISTER_OBJECT(get_nextrecursive);
 #undef REGISTER_OBJECT
         reg(v,"_gameobject_regist_classfactory",register_factory);reg(v,"_exec",native_exec);reg(v,"_dump",dump_table);reg(v,"_restore",restore_table);reg(v,"_composition_enable_resourcecache",enable_cache);reg(v,"_system_touch",touch_user_file);
-        reg(v,"_regex_match",regex_match);reg(v,"_regex_search",regex_search);}
+        reg(v,"_regex_match",regex_match);reg(v,"_regex_search",regex_search);reg(v,"_system_get_renderfps",system_renderfps);
+        // plang story VM (game.exe PLang + plang.avs PLangEx + lang_squirrel SqFunction).
+        probe_plang::install(v,[&h](const std::string &path,std::vector<char> &bytes){
+            auto found=h.files.find(hash_path(normalize(path)));if(found==h.files.end())return false;
+            std::ifstream input(found->second.c_str(),std::ios::binary);if(!input)return false;
+            bytes.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());return true;
+        },reg);}
     if(!bare){reg(v,"_system_get_fileattributesraw",file_attributes);reg(v,"_system_find_file",find_file);reg(v,"_system_get_filename",find_filename);reg(v,"_system_find_next",find_advance);reg(v,"_system_find_close",find_close);register_file(v);}
     if(!bare) {
         reg(v,"_cgs_compile",cgs_compile);reg(v,"_cgs_compile_file",cgs_compile_file);
@@ -1465,6 +1516,7 @@ int main(int argc,char **argv) {
         reg(v,"_composition_create_resource",create_resource);reg(v,"_composition_create_framepointer",create_framepointer);
     }
     if(th175_trace::state().replay && th175_trace::state().streams.count("_liquid_hitcount"))register_liquid_replay(v);
+    if(th175_trace::state().replay && th175_trace::state().streams.count("_vspace_lookup_collisions"))register_vspace_replay(v);
     if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);}
     std::string entry=argc>2?argv[2]:"lib/script/boot.nut";
     SQRESULT result=startup?run_startup_config(v):execute(v,normalize(entry),0);

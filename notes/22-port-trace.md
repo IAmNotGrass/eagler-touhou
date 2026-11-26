@@ -67,15 +67,28 @@ Squirrel 改用 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译，由 `probe_trace.hpp`
 
 未确认：时间轴的循环标志来自 GIF 帧记录 +0x318，全模块找不到写入它的指令，按 0（不循环）处理。若为 1，三帧以上的时间轴在构建时会被打乱，所以实际应为 0；`step()` 本身总是取模，这个标志只影响构建。keyframe 对象和 `animation` 对象的方法、FramePointer 的 `create_keyframe`/`remove_keyframe` 未实现，本局没有调用。
 
+## 第四轮：第一段剧情对话
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 22 | 剧情脚本 VM（plang）由 game.exe、plang.avs、lang_squirrel 三处合作实现，规则见第 23 篇 | `tools/probe_plang.hpp`、`tools/test_plang.cpp` |
+| 23 | `talk.nut` 把 VM 实例交给 `canvas.plot`，VM 是 composition 的可绘制对象 | 接受并排入队列，暂不绘制 |
+| 24 | `canvas.line(x0,y0,x1,y1,r,g,b,a)` 排入一条 kind 2 命令，队列满时静默失败，并清掉修饰目标。加载画面的光点就是长度为 0 的线 | 排入队列，暂不绘制 |
+| 25 | `_input_wait_release(手柄×32[, 帧数])` 立即把该手柄 32 个字段 newslot 为 0。此后除四个方向外的字段都读 0，直到没有任何非方向键按住，或帧数用完（帧数默认 −1，即一直到松开） | 实现 |
+| 26 | `_system_get_renderfps` 返回 60 | 实现 |
+| 27 | `_gameobject_overload` 的方法名为 null（或找不到）时清除对应槽位 | 实现 |
+| 28 | vspace 的 `lookup_collisions`（bool）和 `direction_test`（int）宿主还没实现 | 和液体一样，回放时用录像里的结果（`rectrace.py input` 输出这两个流，录制器忽略不认识的流名） |
+
+比较报告里 `setposition` 有 1,107 串调用只是顺序不同。`talk.nut` 遍历以对象为键的表来更新说话对象的位置，顺序随堆地址变化，和音频那几串是同一类情况。
+
 ## 当前对照结果
 
 用真人录像 `human-3`（当前版本录制，9,004 帧）驱动 Linux 宿主：
 
-- **898,496 条脚本记录与原版一致**，覆盖开场、标题、STORY MODE、难度和角色选择、故事关卡列表，以及第 1,222 帧第一关的加载：地图、各对象的 FramePointer、关卡判定用的正则。64 串调用只是顺序不同被接受（`_audio_set_volume` 63 串、`_audio_stop` 1 串），3 个浮点差 1 ULP。
-- 第一处差异：`_plang_createvm("data/event/script/reimu_stage2.pl")`，剧情脚本 VM 还没实现。
-- 之后还缺：plang VM 的其余接口（`_plang_load_stringtable`，以及 VM 的 get/getstate/getroutinename/interactive/exec/getevent/getsub/setevent/setposition）、`_vspace_lookup_collisions`/`direction_test`/`feedback_position`/`get_contact_list`、`line`、`_system_get_renderfps`、`_input_wait_release`、真正的液体。
+- **2,462,824 条脚本记录与原版一致**，到第 2,684 帧。覆盖开场、标题、STORY MODE、难度和角色选择、故事关卡列表、第一关加载和第一段剧情对话（第 1,578–2,684 帧）。1,173 串调用只是顺序不同被接受（`setposition` 1,107、`_audio_set_volume` 65、`_audio_stop` 1），31 个浮点差 1 ULP。
+- 第一处差异：第 2,684 帧 `_vspace_commit` 时，对象的碰撞形状来自动画关键帧（GIF 的 `.ini` 碰撞参数），宿主报 "VSpace frameset collision shapes are not implemented"。之后还要 `_vspace_get_contact_list`、`_vspace_feedback_position`，以及真正的 `lookup_collisions`/`direction_test`。
 
-回归：不带 trace 的宿主 2,000 帧到标题（543/543 次脚本执行、49 Canvas、356 resources，不变）；宿主检查 52 项；canvas 检查 31 项（29 组 GPU、21,120 像素）；文字检查 32 项；tilemap 检查 26 项；GIF 检查 4 个合成用例加本地 1,828 个资源 5,069 帧；时间轴检查；网页版重新编译通过（wasm 2,828,831 字节）。有 4 处测试预期是前几轮遗留的旧行为，已按原版改正：vpad 没有 `bottom` 字段（第 1 轮）、tilemap 是表、tilemap 的缺键与赋值报错、Frameset 图块不再报"未实现"。
+回归：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、GIF 与时间轴检查、plang 规则检查全部通过；不带 trace 的标题 2,000 帧仍为 543/543、49 Canvas、356 resources；网页版重新编译通过（wasm 2,923,233 字节）。
 
 ## 用法
 
@@ -92,7 +105,7 @@ python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/por
 
 ## 下一步
 
-1. plang 剧情脚本 VM（`.pl`），它是当前的第一处差异。
-2. 之后按对照顺序补 vspace 碰撞查询（会用到第 17 项的 ini 碰撞参数），以及 tilemap 动画图块按时间轴取帧。液体放在最后（原版本身不逐位可复现，见第 21 篇）。
+1. vspace：动画关键帧碰撞形状、`get_contact_list`、`feedback_position`，然后实现 `lookup_collisions`/`direction_test`，去掉这两个回放流。
+2. 绘制：plang 气泡与立绘、`canvas.line`、tilemap 动画图块按时间轴取帧。液体放在最后（原版本身不逐位可复现，见第 21 篇）。
 3. libm 逐位一致：让宿主调用原版的 sin/cos 等实现（Linux 宿主可直接加载原版代码，网页版需要静态重编译），然后把 `--ulps` 降回 0。
 4. 网页版接入 `--trace`/`--replay`。

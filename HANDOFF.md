@@ -1,5 +1,7 @@
 # th175 東方剛欲異聞 移植 · 交接文档
 
+> 当前计划、待办顺序和接手方式见仓库根目录的 [PLAN.md](PLAN.md)。
+
 整理日期：2026-11-24。**当前方向为网页端适配，Linux 保留为对照。** 已增加 wasm32 / SDL3 / WebGL2 运行时，在 Chromium 执行原始 boot/main、loading 与标题，Z 可进入 STORY MODE、NORMAL 和角色选择，左右切换灵梦/魔理沙，X 返回标题；音频为 Wasm Vorbis 解码 + Web Audio，存档使用 IDBFS/IndexedDB。运行 `python3 -I tools/build_web_probe.py --assets none --work work/web-standalone`、`python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176`，打开 `http://127.0.0.1:8176/`。网页已支持在浏览器内选择三个原版文件并解密导入；shader 已在浏览器内自动转换，无需预转换缓存。最新见第 29 节与 `notes/20-vspace-entity-runtime.md`；前文为阶段记录，战斗与启动器集成继续推进。
 
 ---
@@ -431,4 +433,6 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 第二轮（同日）：GIF 资源挂 `animation` 对象、跳板按函数去重（此前到第 975 帧耗尽导致漏记）、多色文本框按颜色分层渲染、浮点 1 ULP 容忍（sin/cos 的 libm 差异，原因与后续方案见第 22 篇）。human-3 对齐到第 1,221 帧（873,028 条，覆盖标题到故事关卡列表），第一处差异是地下关卡地图的 Frameset 动画图块（宿主 tilemap 只支持单帧 Sprite）。文字/canvas 检查和网页构建通过。
 
 第三轮（同日）：tilemap 改为表加委托（`_get`/`_set` 报错文字与原版一致）；GIF 动画子系统 `tools/probe_animation.hpp`：AnimationSet_GIF 时间轴（延迟换算、零延迟帧合并、`<gif>.timeline`/`.ini` 关键帧参数）、`_composition_create_framepointer`、FramePointer 的 `_get`/`seek`/`step`、plot/blit 按记下的计数取帧并按 offset 居中；GIF 解码改成原版的逐帧独立规则；`_regex_match`/`_regex_search`；液体仅回放替身。human-3 对齐到 898,496 条（进入第一关加载），第一处差异是 `_plang_createvm`。回归全部通过，4 处过时测试预期已按原版改正，见第 22 篇。
+
+第四轮（同日）：plang 剧情脚本 VM（`tools/probe_plang.hpp`，规则见第 23 篇）；`canvas.plot(vm)`、`canvas.line`、`_input_wait_release`、`_system_get_renderfps`、`_gameobject_overload(…, null)`；vspace 两个查询在回放时用录像结果。human-3 对齐到 2,462,824 条（第 2,684 帧，第一段剧情对话），第一处差异是 vspace 的动画碰撞形状。回归全部通过。
 

@@ -77,6 +77,10 @@ inline const std::vector<StreamRule> &stream_rules() {
         {"_liquid_hittest", 'i', 0, false},
         {"_liquid_get_dynamiccount", 'i', 0, false},
         {"_liquid_get_staticcount", 'i', 0, false},
+        // Port-only: the host has no vspace narrow phase yet, so a replay feeds the
+        // original's query results back (the recorder ignores these names).
+        {"_vspace_lookup_collisions", 'b', 0, false},
+        {"_vspace_direction_test", 'i', 0, false},
     };
     return rules;
 }

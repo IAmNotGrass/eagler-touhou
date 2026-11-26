@@ -16,7 +16,7 @@ struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origi
 using TileImages=std::map<uint16_t,std::shared_ptr<ProbeSDL::Image>>;
 struct TileLayer {std::shared_ptr<probe_tilemap::State> map;std::shared_ptr<TileImages> images;size_t index=0;};
 struct Canvas {
-    enum Kind { Draw=1,Clear=6,Origin=8 };
+    enum Kind { Draw=1,Line=2,Clear=6,Origin=8 };
     struct Command {
         Kind kind=Clear;
         std::shared_ptr<ProbeSDL::Image> image;
@@ -29,6 +29,7 @@ struct Canvas {
         std::array<float,4> color={{1,1,1,1}};
         int blend=1;
         size_t frame=0;                                  // GIF frame drawn (FramePointer)
+        std::array<float,8> line={{0,0,0,0,0,0,0,0}};    // Line: x0,y0,x1,y1,r,g,b,a
         std::array<float,2> frame_offset={{0,0}};        // keyframe offset; center() subtracts it
     };
     size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
@@ -109,6 +110,7 @@ public:
             SDL_Texture *target=canvas.target?canvas.target->frames.at(0):nullptr;
             if(!SDL_SetRenderTarget(renderer,target))throw std::runtime_error(SDL_GetError());
             if(command.kind==Canvas::Origin){canvas.render_origin=command.transform.translate;return;}
+            if(command.kind==Canvas::Line)return;   // queued like the native; line rasterization is not implemented
             if(command.kind==Canvas::Clear){
                 if(!SDL_SetRenderDrawColor(renderer,0,0,0,0) || !SDL_RenderClear(renderer))throw std::runtime_error(SDL_GetError());
             }else if(command.kind==Canvas::Draw){
