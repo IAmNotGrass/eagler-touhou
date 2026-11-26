@@ -90,15 +90,24 @@ Squirrel 改用 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译，由 `probe_trace.hpp`
 | 31 | vspace 的句柄参数不是整数时，原版以默认值 0 读取，找不到实体，静默返回 | 改为静默返回 |
 | 32 | 关闭 VM 时 plang 的 SqFunction 任务在引用表销毁后才释放线程，触发断言 | 关闭时跳过释放 |
 
+## 第六轮：浮点逐位一致，human-3 全部一致
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 33 | 脚本的数学函数（lang_squirrel 的 sin、cos、sqrt、pow、atan2 等 15 个）把 float 参数转成 double，调用 MSVC CRT 的 double 版本，再用 FSTP 舍入成 float。宿主的 sqstdmath 按 C++ 编译，选中了 float 重载（sinf 等），个别输入下最后一位不同，每帧累积，在第 3,139 帧放大到 3 ULP（第二轮第 13 项） | 宿主在标准数学库之后重新注册这 15 个函数，按 double 计算再转 float。glibc 的 double 结果舍入成 float 后与原版完全相同：整份录像 0 个浮点差异，`run_port_oracle.py` 的 `--ulps` 默认改为 0。网页版（emscripten/musl 的 double libm）还需要在浏览器里对照确认 |
+| 34 | 数学修正后，第一处差异移到第 8,274 帧（之前 11,844,151 条一致）：结算画面多行文字 `char_spacing` 为 2 时原版宽 142，宿主 140。布局（composition 0f375b10）中每个字符块，除行末最后一个外，都给行宽加 `char_spacing`；`\n` 也是一个块（没有字形，宽 0），它的间距记在下一行行首。所以换行之后的每一行都比按字符算出的宽 `char_spacing`。这只影响行宽和按行宽的对齐，不影响字形位置。自动换行产生的行没有这一项 | 宿主加行首量 `lead` |
+| 35 | 建块时（0f375460）`\r` 和 `\t` 的块直接释放，不进入布局 | 宿主跳过，不再报"未实现" |
+| 36 | 录像的帧号从 0 开始，最后一帧号为 N 的录像需要宿主跑 N+1 帧；原来的默认值少跑一帧，最后一帧（含一次唤醒）没有对照 | `run_port_oracle.py` 默认帧数改为最后帧号加 1 |
+
 ## 当前对照结果
 
-用真人录像 `human-3`（当前版本录制，9,004 帧）驱动 Linux 宿主，宿主跑完全部 9,004 帧：
+用真人录像 `human-3`（当前版本录制，帧号 0–9,004，覆盖标题、故事模式、第一段剧情、第一关战斗和结算画面）驱动 Linux 宿主：
 
-- **3,288,201 条脚本记录与原版一致**，到第 3,139 帧，即第一关的战斗过程中。vspace 碰撞全部由宿主自己计算。
-- 第一处差异：第 3,139 帧 `rotate` 的角度差 3 ULP（0.0352196**73** 对 0.0352196**84**），超出 1 ULP 的容忍。这是浮点问题，不是逻辑问题：Squirrel 的数学函数用 double 计算再转 float，单次差异只在最后一位；更可能是之前每帧都有的 1 ULP 差异（sin/cos 与 MSVC CRT 不同，见第二轮第 13 项）被累积放大。下一步需要让宿主的 libm 与原版逐位一致。
+- **12,591,449 条脚本记录与原版全部一致**，9,005 帧，浮点容忍为 0。vspace 碰撞全部由宿主自己计算。
+- 2,145 段同一原生函数的连续调用只在顺序上不同（音频和 `setposition`，见 PLAN 的 C 项），按规则视为相同。
 - 液体仍用回放流（影子对照显示宿主替身与原版不一致，这是预期的，液体尚未实现）。
 
-回归：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项、plang 与时间轴检查全部通过；不带 trace 的标题 2,000 帧仍为 543/543、49 Canvas、356 resources；网页版重新编译通过（wasm 2,944,987 字节）。vspace 的 3 处测试预期按原版改正：frameset 不再报"未实现"而是按原版报缺字段，新增 `frameset = null` 用例，非整数句柄静默返回。
+回归（第六轮）：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；不带 trace 的标题运行 543/543 完成；网页版重新编译通过（wasm 2,948,914 字节）。plang 与时间轴的单元检查这一轮没有改动相关代码，未重跑。
 
 ## 用法
 
@@ -108,13 +117,13 @@ python3 -I tools/rectrace.py input work/oracle/runs/human-3/trace.bin work/oracl
 # 宿主回放并对照
 python3 -I tools/run_port_oracle.py human-3
 # 或分步
-python3 -I tools/run_entry_probe.py --mode sdl --main --frames 9004 --replay work/oracle/inputs/human-3.txt \
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames 9005 --replay work/oracle/inputs/human-3.txt \
   --trace work/port/human-3/trace.bin --saves-from work/oracle/fixture --timeout 900
 python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/port/human-3/trace.bin --port
 ```
 
 ## 下一步
 
-1. libm 逐位一致（当前的第一处差异）：让宿主的 sin/cos 等与原版 MSVC CRT 完全一致（Linux 宿主可直接加载原版代码，网页版需要静态重编译），然后把 `--ulps` 降回 0。
-2. 绘制：plang 气泡与立绘、`canvas.line`、tilemap 动画图块按时间轴取帧。液体放在最后（原版本身不逐位可复现，见第 21 篇）。
-3. 网页版接入 `--trace`/`--replay`。
+1. 换下一份录像（PLAN 的 B 项）：human-3 已全部一致，需要覆盖更多内容的真人录像（第一关之后、其他角色、free battle 等），从新的第一处差异继续。
+2. 网页版接入 `--trace`/`--replay`（PLAN 的 D 项），在浏览器里跑同一份对照，确认 wasm 的 double libm 舍入成 float 后同样一致。
+3. 绘制：plang 气泡与立绘、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不进入脚本 trace，需要截图对照。液体放在最后（原版本身不逐位可复现，见第 21 篇）。

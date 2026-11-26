@@ -20,7 +20,7 @@ def main():
     ap.add_argument('--frames', type=int, help='frames to run (default: all frames of the recording)')
     ap.add_argument('--timeout', type=int, default=900)
     ap.add_argument('--context', type=int, default=8)
-    ap.add_argument('--ulps', type=int, default=1, help='float tolerance (libm sin/cos differ by an ulp from the MSVC CRT)')
+    ap.add_argument('--ulps', type=int, default=0, help='float tolerance in ulps (0 since the math natives round double CRT results like the original)')
     args = ap.parse_args()
 
     original = ROOT / 'work/oracle/runs' / args.name / 'trace.bin'
@@ -31,7 +31,8 @@ def main():
     if frames is None:
         sys.path.insert(0, str(ROOT / 'tools'))
         import rectrace
-        frames = max((r['frame'] for r in rectrace.records(original) if r['t'] == 'frame'), default=0)
+        # Frame markers count from 0, so the recording's last frame N needs N+1 host frames.
+        frames = max((r['frame'] for r in rectrace.records(original) if r['t'] == 'frame'), default=-1) + 1
     out = ROOT / 'work/port' / args.name
     out.mkdir(parents=True, exist_ok=True)
     log = ROOT / 'work/port' / f'{args.name}.log'

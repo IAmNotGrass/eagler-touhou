@@ -17,7 +17,7 @@ python3 -I tools/rectrace.py input work/oracle/runs/<名称>/trace.bin work/orac
 python3 -I tools/run_port_oracle.py <名称>
 ```
 
-看第一处差异 → 在原版插件里找对应实现（Ghidra 工程在 `work/ghidra-runtime/<模块>`，模块镜像在 `work/modules-relocated/`）→ 在宿主还原 → 重新对照。每轮做完跑一遍回归（见第 22 篇"回归"），把发现写进第 22 篇的表格。
+看第一处差异 → 在原版插件里找对应实现（Ghidra 工程在 `work/ghidra-runtime/<模块>`，模块镜像在 `work/modules-relocated/`）→ 在宿主还原 → 重新对照。无界面查 Ghidra 用 `tools/ghidra/run.sh <工程> <模块文件> Decomp.java <输出> 0x地址…`（反编译）或 `Mem.java`（引用、虚表、字节、指令搜索，参数见文件头）。每轮做完跑一遍回归（见第 22 篇"回归"），把发现写进第 22 篇的表格。
 
 ## 规则
 
@@ -32,26 +32,26 @@ python3 -I tools/run_port_oracle.py <名称>
 | --- | --- |
 | 录制器：确定性录制、回放脚本、对照工具 | 完成（第 21 篇） |
 | 移植版 trace 与对照 | 完成（第 22 篇） |
-| human-3（9,004 帧）对齐 | 3,288,201 条一致，到第 3,139 帧（第一关战斗中）；第一处差异是浮点 3 ULP（libm） |
+| human-3（帧号 0–9,004）对齐 | 全部一致：12,591,449 条，浮点容忍 0（第 22 篇第六轮） |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
 | vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
 | 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机未实测 |
-| libm 逐位一致 | 下一步 |
+| libm 逐位一致 | Linux 宿主完成（按 double 调用再转 float，与原版相同）；网页版待 D 项确认 |
 
 ## 待办
 
 字母只是分组，不是严格的先后。当前节奏：
 
-1. A1 libm 逐位一致（当前第一处差异，影响整个移植版）。
-2. E 录像 mod：和 A–D 没有技术依赖（录制器本身已经确定性，第 21 篇），可以在单独的会话里并行做，改动在 `tools/recorder` 和 `tools/run_recorder.py`，不碰宿主。
-3. A 的其余各项，沿对照顺序推进。
-4. D 网页版对照放在 A1 之后：wasm 用的是另一套 libm，A1 做完再在浏览器里跑同一份对照。
+1. B 新录像：human-3 已全部一致，主线要继续就需要覆盖更多内容的真人录像（第一关之后、其他角色、free battle 等），由用户来玩、来录。
+2. D 网页版对照：A1 已完成，可以在浏览器里跑同一份对照，确认 wasm 的 libm 也一致。
+3. E 录像 mod：和 A–D 没有技术依赖（录制器本身已经确定性，第 21 篇），在单独的会话里并行做，改动在 `tools/recorder` 和 `tools/run_recorder.py`，不碰宿主。
+4. A 的其余各项，沿新录像的对照顺序推进。
 
 ### A. 主线：沿对照顺序补实现
 
-完成标准：human-3 全部 9,004 帧没有差异，然后换下一份录像。
+完成标准：每份录像全部没有差异，然后换下一份。human-3 已达到（第 22 篇第六轮）。
 
-1. **libm 逐位一致**（当前第一处差异）。宿主的 sin/cos 等与原版 MSVC CRT 差 1 ULP，每帧累积后在第 3,139 帧放大到 3 ULP。方案：Linux 宿主直接加载并调用原版 lang_squirrel 里的数学函数（纯函数，只读 .rdata 表），网页版用静态重编译同一段代码；做完把 `run_port_oracle.py` 的 `--ulps` 降到 0。原 C 项的内容并入这里。
+1. ~~libm 逐位一致~~ 完成。原因不在 libm 本身：原版的数学函数把 float 转成 double 调用 CRT，再舍入成 float；宿主的 sqstdmath 用了 float 版本（sinf 等）。宿主改为同样按 double 调用后，glibc 的结果舍入成 float 与原版完全相同，`--ulps` 已默认 0。如果网页版（D 项）发现 musl 的 double 结果舍入后不同，再考虑静态重编译原版的数学函数。
 2. 绘制：plang 气泡和立绘（`canvas.plot(vm)` 目前只排队不画）、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不影响脚本对照，但影响画面，需要截图对照。
 3. 液体：真正的实现，并查明原版为什么不能逐位复现（第 21 篇）。在此之前回放时用录像里的查询结果。
 

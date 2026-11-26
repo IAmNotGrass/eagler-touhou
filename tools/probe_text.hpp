@@ -163,11 +163,15 @@ public:
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
         struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;};std::vector<Placement> placed;
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
-        size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size;
-        auto finish=[&](bool newline){int w=x;if(!newline && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;y+=line_height+o.line_spacing;line_height=o.size;};
+        // Layout 0f375b10: every run but a line's last adds char_spacing to the
+        // line width. A '\n' is a glyphless run counted at the start of the next
+        // line, so lines after a newline are char_spacing wider (this changes
+        // width and alignment, not glyph positions).
+        size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size,lead=0;
+        auto finish=[&](bool newline){int w=lead+x;if(!newline && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;y+=line_height+o.line_spacing;line_height=o.size;lead=newline?o.char_spacing:0;};
         for(size_t ci=0;ci<codepoints.size();++ci){auto cp=codepoints[ci];
             if(cp.value=='\n'){finish(true);continue;}
-            if(cp.value=='\r'||cp.value=='\t')throw std::runtime_error("textbox CR/tab layout is not implemented");
+            if(cp.value=='\r'||cp.value=='\t')continue; // The run builder (0f375460) frees these runs.
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
             Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");line_height=std::max(line_height,g.cell_height);
             placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci]});x+=placed.back().glyph.advance+o.char_spacing;
