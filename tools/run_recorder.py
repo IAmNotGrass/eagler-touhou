@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Run the original th175 under Proton with th175rec.dll injected.
+
+The game runs from an isolated directory (work/oracle/game) whose game.exe,
+data.cga, data.cgb and steam_api.dll are symlinks to the Steam install. Every
+run starts from the same save.dat/system.dat fixture, so the Steam copies are
+never written. Results go to work/oracle/runs/<label>/."""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STEAM = Path.home() / '.local/share/Steam'
+APPID = '1440500'
+GAME = STEAM / 'steamapps/common/th175'
+PROTON = STEAM / 'steamapps/common/Proton - Experimental/proton'
+RUNTIME = STEAM / 'steamapps/common/SteamLinuxRuntime_4/_v2-entry-point'
+ORACLE = ROOT / 'work' / 'oracle'
+BUILD = ROOT / 'work' / 'recorder' / 'build'
+LINKED = ('game.exe', 'data.cga', 'data.cgb', 'steam_api.dll')
+SAVES = ('save.dat', 'system.dat')
+
+
+def winpath(p: Path) -> str:
+    return 'Z:' + str(p.resolve()).replace('/', '\\')
+
+
+def prepare(game_dir: Path, fixture: Path):
+    game_dir.mkdir(parents=True, exist_ok=True)
+    fixture.mkdir(parents=True, exist_ok=True)
+    for name in SAVES:
+        if not (fixture / name).exists():
+            shutil.copy2(GAME / name, fixture / name)
+    for name in LINKED:
+        link = game_dir / name
+        if not link.is_symlink():
+            if link.exists():
+                link.unlink()
+            link.symlink_to(GAME / name)
+    for name in SAVES:
+        shutil.copy2(fixture / name, game_dir / name)
+    for name in ('th175rec.exe', 'th175rec.dll'):
+        shutil.copy2(BUILD / name, game_dir / name)
+    log = game_dir / 'game.exe.log'
+    if log.exists():
+        log.unlink()
+
+
+def running_games():
+    out = subprocess.run(['pgrep', '-a', '-x', 'game.exe'], capture_output=True, text=True).stdout
+    return out.splitlines()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('label')
+    ap.add_argument('--frames', type=int, default=0, help='terminate after N frames (0 = run until closed)')
+    ap.add_argument('--input', type=Path, help='synthetic key script: "<frame> <key> [hold]" per line')
+    ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
+    ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
+    ap.add_argument('--no-container', action='store_true',
+                    help='call proton directly instead of through the Steam Linux Runtime container '
+                         '(the game then runs but never presents a frame on this machine)')
+    ap.add_argument('--no-inject', action='store_true', help='run the unmodified game.exe (baseline; needs Steam)')
+    ap.add_argument('--screenshot', type=float, action='append', default=[],
+                    help='take a desktop screenshot (spectacle) N seconds after launch; repeatable')
+    args = ap.parse_args()
+
+    if running_games():
+        sys.exit('another game.exe is running:\n' + '\n'.join(running_games()))
+    for name in ('th175rec.exe', 'th175rec.dll'):
+        if not (BUILD / name).exists():
+            sys.exit(f'missing {BUILD / name}; run tools/build_recorder.py first')
+
+    game_dir = ORACLE / 'game'
+    prepare(game_dir, ORACLE / 'fixture')
+    run_dir = ORACLE / 'runs' / args.label
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+
+    env = dict(os.environ)
+    env.update({
+        'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
+        'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),
+        'SteamAppId': APPID,
+        'SteamGameId': APPID,
+        'TH175REC_DIR': winpath(run_dir),
+        'TH175REC_FRAMES': str(args.frames),
+        'TH175REC_NOSTEAM': '0' if args.steam else '1',
+    })
+    if args.input:
+        shutil.copy2(args.input, run_dir / 'input.txt')
+        env['TH175REC_INPUT'] = winpath(run_dir / 'input.txt')
+    else:
+        env.pop('TH175REC_INPUT', None)
+
+    started = time.time()
+    with open(run_dir / 'proton.log', 'wb') as log:
+        exe = './game.exe' if args.no_inject else './th175rec.exe'
+        cmd = [str(PROTON), 'run', exe]
+        if not args.no_container:
+            cmd = [str(RUNTIME), '--verb=waitforexitandrun', '--', str(PROTON), 'waitforexitandrun', exe]
+        proc = subprocess.Popen(cmd, cwd=game_dir, env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        shots = sorted(args.screenshot)
+        code = None
+        while code is None:
+            elapsed = time.time() - started
+            if elapsed > args.timeout:
+                proc.kill()
+                code = 'timeout'
+                break
+            if shots and elapsed >= shots[0]:
+                at = shots.pop(0)
+                subprocess.run(['spectacle', '-b', '-n', '-f', '-o', str(run_dir / f'screen-{at:g}s.png')],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            try:
+                code = proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+    for line in running_games():
+        pid = line.split()[0]
+        subprocess.run(['kill', pid])
+    if (game_dir / 'game.exe.log').exists():
+        shutil.copy2(game_dir / 'game.exe.log', run_dir / 'game.exe.log')
+    print(f'{args.label}: exit {code} after {time.time() - started:.1f}s -> {run_dir}')
+    for name in ('launcher.log', 'recorder.log'):
+        p = run_dir / name
+        if p.exists():
+            print(f'--- {name}')
+            print(p.read_text(errors='replace')[-3000:])
+    trace = run_dir / 'trace.bin'
+    if trace.exists():
+        print(f'trace.bin {trace.stat().st_size} bytes')
+
+
+if __name__ == '__main__':
+    main()

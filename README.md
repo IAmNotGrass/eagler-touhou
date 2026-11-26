@@ -40,6 +40,18 @@ SDL_AUDIO_DRIVER=dummy python3 -I tools/run_entry_probe.py --mode sdl --main --f
 
 修复后连续 6,000 帧运行正常退出，标题截图已检查。最新截图 `work/entry-probe/title.png`、实际窗口日志 `work/entry-probe/title-window-final.log`。最新网页证据与边界见 [浏览器标题运行记录](notes/15-browser-title.md)，Linux 阶段见 [标题运行记录](notes/14-title-runtime.md) 和 [交接记录](HANDOFF.md)。旧阶段日志保留，不能把其中已解决的缺 API 当作当前阻塞。
 
+## 原版对照录制器
+
+原版没有录像，用 `tools/recorder/` 在 Proton 下注入录制器作为行为基准：记录脚本与原生函数之间的全部往来，固定加载、跳帧、时钟、帧率、窗口尺寸、随机种子和输入。同一输入跑两次，4,600 帧（含教程关碰撞与液体）的 3,906,105 条脚本记录逐条一致。详见[第 21 篇](notes/21-oracle-recorder.md)。
+
+```bash
+python3 -I tools/build_recorder.py
+python3 -I tools/run_recorder.py mash-a --frames 4600 --input work/oracle/inputs/story-mash.txt
+python3 -I tools/rectrace.py compare work/oracle/runs/mash-a/trace.bin work/oracle/runs/mash-b/trace.bin
+```
+
+移植版宿主可以用同一份录像回放并输出同格式 trace（`tools/probe_trace.hpp`），用 `python3 -I tools/run_port_oracle.py human-3` 和原版逐条对照。目前 898,496 条一致（开场到第一关加载），第一处差异是剧情脚本 VM `_plang_createvm`。详见[第 22 篇](notes/22-port-trace.md)。
+
 ## 验证
 
 ```bash
@@ -64,5 +76,7 @@ python3 -I tools/run_finder_checks.py
 - [活动对象运行时与教程入口](notes/18-gameobject-runtime.md)
 - [教程地图恢复与图层绘制](notes/19-tilemap-runtime.md)
 - [空间实体注册与属性同步](notes/20-vspace-entity-runtime.md)
+- [原版录制器与确定性对照](notes/21-oracle-recorder.md)
+- [移植版 trace 与原版逐条对照](notes/22-port-trace.md)
 
 浏览器验收工具为 `tools/test_web_probe.mjs`；构建使用项目内 Emscripten 7.0.1，详情见第 15 篇笔记。

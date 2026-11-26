@@ -4,6 +4,7 @@
 #include <sqstdaux.h>
 #include <sqstdmath.h>
 #include <sqstdstring.h>
+#include "probe_trace.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdarg>
@@ -14,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <cmath>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -36,6 +38,7 @@
 #include "probe_save.hpp"
 #include "probe_gameobject.hpp"
 #include "probe_vspace.hpp"
+#include "probe_animation.hpp"
 
 SQInteger probe_copy_table(HSQUIRRELVM v);
 
@@ -60,8 +63,9 @@ struct Host {
     int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     std::vector<int> liquid_statics,liquid_dynamics;
     std::vector<float> liquid_metrics,liquid_activearea,vspace_metrics,vspace_viewport;
-    unsigned delayload_revision=0,delayload_baseline=0;bool frameset_combine=true,liquid_paused=false;
+    unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true,liquid_paused=false;
 
+    HSQOBJECT tile_delegate;bool tile_delegate_ready=false;   // shared delegate of tilemap tables
     std::shared_ptr<ProbeGL::Shader> default_shaders[3];
     std::shared_ptr<ProbeGL::Shader> balloon_shader;
 #endif
@@ -73,6 +77,9 @@ struct RenderMetadata {
     std::vector<char> bytes;
     SQInteger capacity=0;
     SQInteger filter[3]={0,0,0};
+    // GIF resources share one TimeLine with every FramePointer made from them.
+    std::shared_ptr<probe_animation::TimeLine> timeline;
+    probe_animation::Pointer pointer;int gif_width=0,gif_height=0;   // kind "framepointer"
 #ifdef TH175_SDL
     std::shared_ptr<ProbeSDL::Image> image,target;
     std::array<float,6> sprite_rect={{0,0,0,0,0,0}};
@@ -126,8 +133,28 @@ static std::shared_ptr<ProbeSDL::Image> plot_image(HSQUIRRELVM v,SQInteger index
     if(SQ_FAILED(sq_getinstanceup(v,index,&p,&render_type_tag)) || !p){sq_throwerror(v,"canvas.plot currently requires an image/dot/RenderTarget; textbox is not implemented");return {};}
     auto &object=*(RenderMetadata*)p;
     if(object.ripple){sq_throwerror(v,"ripple plot geometry is not implemented; texture sampling is separate");return {};}
+    if(object.kind=="framepointer" && object.image && object.timeline)return object.image;
     if(!object.image || object.image->frames.size()!=1){sq_throwerror(v,"canvas.plot requires a single-frame image");return {};}
     return object.image;
+}
+// Canvas plot/blit of a FramePointer (Canvas 0f3777b0/0f377940) keeps the
+// pointer's tick; the draw (0f376ff0) sets that tick, picks the keyframe's GIF
+// frame (a Sprite of the whole frame) and centres it at -offset from the
+// keyframe parameters. A later center(x,y) becomes (x-offset.x, y-offset.y).
+static bool apply_framepointer(HSQUIRRELVM v,SQInteger index,probe_canvas::Canvas::Command &command){
+    SQUserPointer pointer=nullptr;
+    if(SQ_FAILED(sq_getinstanceup(v,index,&pointer,&render_type_tag)) || !pointer)return false;
+    auto &object=*(RenderMetadata*)pointer;if(object.kind!="framepointer" || !object.timeline || !command.image)return false;
+    auto &timeline=*object.timeline;int key=timeline.frame_at(object.pointer.tick);
+    int frame=key>=0?timeline.entries[key].frame:0;
+    if(frame<0 || frame>=(int)command.image->frames.size())throw std::runtime_error("framepointer keyframe has no GIF frame");
+    command.frame=(size_t)frame;command.sprite=true;
+    command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+    if(auto *params=timeline.params_at(key)){
+        command.frame_offset={{params->offset_x,params->offset_y}};
+        command.transform.centered=true;command.transform.center={{-params->offset_x,-params->offset_y}};
+    }
+    return true;
 }
 static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value){
     SQFloat number;
@@ -157,7 +184,7 @@ static SQInteger canvas_plot(HSQUIRRELVM v){
         auto additional=((RenderMetadata*)p)->image;if(additional->frames.size()!=1)return sq_throwerror(v,"additional animated texture is not implemented");extra.push_back(additional);
     }
     try{auto &command=text?self->append(probe_canvas::Canvas::Draw):self->plot(image);command.text=text;command.extra=std::move(extra);
-        if(!text)capture_sprite_region(v,2,command);
+        if(!text){capture_sprite_region(v,2,command);apply_framepointer(v,2,command);}
         host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 enum CanvasModifier {Color,Blend,Center,Scale,Rotate,Translate,Clipping};
@@ -175,7 +202,7 @@ static SQInteger canvas_modify(HSQUIRRELVM v,CanvasModifier method){
         switch(method){
         case Color:for(int i=0;i<3;++i)command->color[i]=numbers[i];break;
         case Blend:command->blend=(mode>=1 && mode<=5)?(int)mode:0;command->color[3]=numbers[1];break;
-        case Center:t.centered=true;t.center={{numbers[0],numbers[1]}};break;
+        case Center:t.centered=true;t.center={{numbers[0]-command->frame_offset[0],numbers[1]-command->frame_offset[1]}};break;
         case Scale:t.scale(numbers[0],numbers[1]);break;
         case Rotate:t.rotate(numbers[needed-1]);break; // Native Image ignores X and Y rotations.
         case Translate:t.translate={{numbers[0],numbers[1]}};break;
@@ -194,7 +221,7 @@ static SQInteger canvas_blit(HSQUIRRELVM v){
     auto self=canvas_instance(v);if(!self)return SQ_ERROR;auto image=plot_image(v,6);if(!image)return SQ_ERROR;
     float values[7];const int indices[7]={2,3,4,5,7,8,10};for(int i=0;i<7;++i)if(!canvas_number(v,indices[i],values[i]))return SQ_ERROR;
     SQInteger mode;if(SQ_FAILED(sq_getinteger(v,9,&mode)))return sq_throwerror(v,"canvas.blit mode must be an integer");
-    try{auto &command=self->plot(image);capture_sprite_region(v,6,command);auto &t=command.transform;t.clipped=true;t.clip={{values[4],values[5],values[2],values[3]}};t.translate={{values[0],values[1]}};
+    try{auto &command=self->plot(image);capture_sprite_region(v,6,command);apply_framepointer(v,6,command);auto &t=command.transform;t.clipped=true;t.clip={{values[4],values[5],values[2],values[3]}};t.translate={{values[0],values[1]}};
         command.blend=mode>=1 && mode<=5?(int)mode:0;command.color[3]=values[6];host(v).composition.chain=self;sq_push(v,1);return 1;
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
@@ -252,8 +279,44 @@ static SQInteger ripple_get(HSQUIRRELVM v);
 static SQInteger tile_get(HSQUIRRELVM),tile_set(HSQUIRRELVM),tile_layer_get(HSQUIRRELVM),tile_layer_put(HSQUIRRELVM),tile_layer_clear(HSQUIRRELVM),tile_layer_plot(HSQUIRRELVM),tile_layer_len(HSQUIRRELVM);
 static void push_tile_view(HSQUIRRELVM,const std::string&,const std::shared_ptr<probe_tilemap::State>&,const std::shared_ptr<probe_canvas::TileImages>&,unsigned=0);
 #endif
+// FramePointer natives (composition 0f389a40 _get, 0f389d60 seek, 0f389e10 step).
+static RenderMetadata *framepointer_self(HSQUIRRELVM v){
+    SQUserPointer p=nullptr;
+    if(SQ_FAILED(sq_getinstanceup(v,1,&p,&render_type_tag)) || !p)return nullptr;
+    auto *object=(RenderMetadata*)p;return object->kind=="framepointer" && object->timeline?object:nullptr;
+}
+static SQInteger framepointer_step(HSQUIRRELVM v){
+    auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
+    self->pointer.step(*self->timeline);return 0;
+}
+static SQInteger framepointer_seek(HSQUIRRELVM v){
+    auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger to=-1;sq_getinteger(v,2,&to);self->pointer.seek(*self->timeline,(int)to);return 0;
+}
+static SQInteger framepointer_get(HSQUIRRELVM v){
+    const SQChar *key=nullptr;sq_getstring(v,2,&key);std::string name=key?key:"";
+    auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
+    auto &timeline=*self->timeline;
+    // width/height/tall come from the keyframe's frame Sprite; every GIF frame
+    // has the logical screen size.
+    if(name=="frame")sq_pushinteger(v,self->pointer.tick);
+    else if(name=="total_frame")sq_pushinteger(v,timeline.length);
+    else if(name=="width")sq_pushinteger(v,self->gif_width);
+    else if(name=="height")sq_pushinteger(v,self->gif_height);
+    else if(name=="tall")sq_pushinteger(v,0);
+    else if(name=="key_count")sq_pushinteger(v,(SQInteger)timeline.entries.size());
+    else if(name=="key_index")sq_pushinteger(v,timeline.frame_at(self->pointer.tick));
+    else return sq_throwerror(v,("the index \""+name+"\" is not found").c_str());
+    return 1;
+}
 static void push_metadata(HSQUIRRELVM v,RenderMetadata *object) {
     sq_newclass(v,SQFalse);sq_settypetag(v,-1,&render_type_tag);
+    if(object->kind=="framepointer"){
+        // create_keyframe/remove_keyframe are not implemented.
+        for(auto m:{std::pair<const char*,SQFUNCTION>{"_get",framepointer_get},{"seek",framepointer_seek},{"step",framepointer_step}}){sq_pushstring(v,m.first,-1);sq_newclosure(v,m.second,0);sq_newslot(v,-3,SQFalse);}
+        sq_pushstring(v,"keyframe",-1);sq_pushnull(v);sq_newslot(v,-3,SQFalse);
+    }
     if(object->kind=="canvas") {
         sq_pushstring(v,"filter",-1);sq_newclosure(v,canvas_filter,0);
         sq_setnativeclosurename(v,-1,"metadata.canvas.filter");sq_newslot(v,-3,SQFalse);
@@ -275,9 +338,11 @@ static void push_metadata(HSQUIRRELVM v,RenderMetadata *object) {
         if(object->kind=="tile_layers"){sq_pushstring(v,"len",-1);sq_newclosure(v,tile_layer_len,0);sq_newslot(v,-3,SQFalse);}
         if(object->kind=="tile_layer")for(auto m:{std::pair<const char*,SQFUNCTION>{"get",tile_layer_get},{"put",tile_layer_put},{"clear",tile_layer_clear},{"plot",tile_layer_plot}}){sq_pushstring(v,m.first,-1);sq_newclosure(v,m.second,0);sq_newslot(v,-3,SQFalse);}
     }
-    if(object->image && object->kind!="ripple"){
+    if(object->image && object->kind!="ripple" && object->kind!="framepointer" && object->kind!="animation"){
         sq_pushstring(v,"_get",-1);sq_newclosure(v,image_get,0);sq_newslot(v,-3,SQFalse);
     }
+    // composition's resource class declares an `animation` member, filled for GIFs.
+    if(object->kind=="resource"){sq_pushstring(v,"animation",-1);sq_pushnull(v);sq_newslot(v,-3,SQFalse);}
     if(object->kind=="ripple"){
         sq_pushstring(v,"step",-1);sq_newclosure(v,ripple_step,0);sq_setnativeclosurename(v,-1,"ripple.step");sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_get",-1);sq_newclosure(v,ripple_get,0);sq_newslot(v,-3,SQFalse);
@@ -361,6 +426,12 @@ static SQInteger read_bytes(SQUserPointer ptr,SQUserPointer out,SQInteger count)
     if(n)std::copy(r.data->data()+r.position,r.data->data()+r.position+n,(char*)out);
     r.position+=n;return (SQInteger)n;
 }
+// lang_squirrel's sqstdmath sits on the MSVC CRT: rand() is the 15-bit LCG
+// (holdrand*214013+2531011, seed 1 per thread) and RAND_MAX is 32767.
+static uint32_t msvc_holdrand=1;
+static int msvc_rand_next(){msvc_holdrand=msvc_holdrand*214013u+2531011u;return (int)((msvc_holdrand>>16)&0x7fff);}
+static SQInteger msvc_srand(HSQUIRRELVM v){SQInteger i;if(SQ_FAILED(sq_getinteger(v,2,&i)))return sq_throwerror(v,"invalid param");msvc_holdrand=(uint32_t)i;return 0;}
+static SQInteger msvc_rand(HSQUIRRELVM v){sq_pushinteger(v,msvc_rand_next());return 1;}
 static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environment) {
     Host &h=host(v);SQInteger top=sq_gettop(v);
     if(path.empty())return sq_throwerror(v,"invalid logical script path");
@@ -372,6 +443,8 @@ static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environm
     }
     std::ifstream input(found->second.c_str(),std::ios::binary);
     if(!input)return sq_throwerror(v,"cannot open mounted resource");
+    // lang_squirrel's loader (0x5deb1ca) burns one CRT rand() whenever it loads this script.
+    if(path=="data/script/scene/battle_stage.nut")msvc_rand_next();
     std::vector<char> data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
     bool bytecode=data.size()>=2 && (unsigned char)data[0]==0xfa && (unsigned char)data[1]==0xfa;
     printf("\nLOAD %s hash=%08x format=%s\n",path.c_str(),hash_path(path),bytecode?"bytecode":"source");fflush(stdout);
@@ -394,6 +467,37 @@ static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environm
     ++h.completed;
     printf("\nDONE %s\n",path.c_str());fflush(stdout);
     return SQ_OK;
+}
+// The kernel's startup configuration (game.exe package, hash ac407cde) loads
+// the plugins and then runs an inline SqFunction that enables vsync, defines
+// an empty ::main, _exec's lib/script/boot.nut and calls ::main if boot
+// replaced it. Running that block reproduces the original entry exactly.
+static SQRESULT run_startup_config(HSQUIRRELVM v) {
+    Host &h=host(v);auto found=h.files.find(0xac407cdeu);
+    if(found==h.files.end())return sq_throwerror(v,"startup configuration (ac407cde) is not mounted");
+    std::ifstream input(found->second.c_str(),std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    const std::string marker=",SqFunction,\"";size_t at=text.find(marker);
+    if(at==std::string::npos)return sq_throwerror(v,"startup configuration has no SqFunction");
+    std::string source;
+    for(size_t i=at+marker.size();i<text.size();++i){
+        if(text[i]=='"'){if(i+1<text.size() && text[i+1]=='"'){source+='"';++i;continue;}break;}
+        source+=text[i];
+    }
+    printf("\nSTARTUP SqFunction from ac407cde (%u bytes)\n",(unsigned)source.size());fflush(stdout);
+    if(SQ_FAILED(sq_compilebuffer(v,source.c_str(),(SQInteger)source.size(),"startup",SQTrue)))return SQ_ERROR;
+    sq_pushroottable(v);
+    SQRESULT result=sq_call(v,1,SQFalse,SQTrue);
+    sq_poptop(v);
+    return result;
+}
+static void register_msvc_rand(HSQUIRRELVM v){
+    th175_trace::TransparentScope crt;
+    sq_pushroottable(v);
+    sq_pushstring(v,"rand",-1);sq_newclosure(v,msvc_rand,0);sq_setparamscheck(v,1,_SC("."));sq_newslot(v,-3,SQFalse);
+    sq_pushstring(v,"srand",-1);sq_newclosure(v,msvc_srand,0);sq_setparamscheck(v,2,_SC(".n"));sq_newslot(v,-3,SQFalse);
+    sq_pushstring(v,"RAND_MAX",-1);sq_pushinteger(v,0x7fff);sq_newslot(v,-3,SQFalse);
+    sq_pop(v,1);
 }
 static SQInteger native_exec(HSQUIRRELVM v) {
     const SQChar *name=nullptr;SQInteger argc=sq_gettop(v);
@@ -448,7 +552,55 @@ static SQInteger create_dot(HSQUIRRELVM v) {
 #endif
     push_metadata(v,obj);++host(v).resources;printf("METADATA dot\n");return 1;
 }
+// The `animation` object composition attaches to GIF resources wraps the same
+// AnimationSet_GIF. Its methods (_get/_set/len/create/remove/get_frame/save on
+// the native class) are not implemented; it can create FramePointers.
+static void push_animation(HSQUIRRELVM v,const RenderMetadata &resource){
+    RenderMetadata *object=new RenderMetadata;object->kind="animation";object->timeline=resource.timeline;
+    object->gif_width=resource.gif_width;object->gif_height=resource.gif_height;
+#ifdef TH175_SDL
+    object->image=resource.image;
+#endif
+    push_metadata(v,object);
+}
+// Native keyframe object (TimeLine). Its methods are not implemented.
+static char keyframe_type_tag;
+// regex.avs: _regex_match (0f878820) / _regex_search (0f8788d0) wrap the MSVC
+// std::regex (ECMAScript) full match and search; both return a bool.
+static SQInteger regex_native(HSQUIRRELVM v,bool search){
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments. (USAGE: _regex_match(_st_text, _st_regex);)");
+    const SQChar *text="",*pattern="";sq_getstring(v,2,&text);sq_getstring(v,3,&pattern);
+    static std::map<std::string,std::regex> compiled;
+    try{
+        auto found=compiled.find(pattern);if(found==compiled.end())found=compiled.emplace(pattern,std::regex(pattern)).first;
+        sq_pushbool(v,(search?std::regex_search(text,found->second):std::regex_match(text,found->second))?SQTrue:SQFalse);return 1;
+    }catch(const std::regex_error &e){return sq_throwerror(v,(std::string("regex: ")+e.what()).c_str());}
+}
+static SQInteger regex_match(HSQUIRRELVM v){return regex_native(v,false);}
+static SQInteger regex_search(HSQUIRRELVM v){return regex_native(v,true);}
+// _composition_create_framepointer(frameset[, name]) (0f3865f0). A non-frameset
+// instance returns no value; the name is ignored by AnimationSet_GIF.
+static SQInteger create_framepointer(HSQUIRRELVM v){
+    SQInteger top=sq_gettop(v);
+    if(top<2 || top>3)return sq_throwerror(v,"invalid arguments. (USAGE: _composition_create_framepointer(_frameset);)");
+    SQUserPointer any=nullptr;sq_getinstanceup(v,2,&any,0);
+    if(!any)return sq_throwerror(v,"failed to create framepointer");
+    SQUserPointer p=nullptr;
+    if(SQ_FAILED(sq_getinstanceup(v,2,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->timeline)return 0;
+    auto &source=*(RenderMetadata*)p;
+    RenderMetadata *object=new RenderMetadata;object->kind="framepointer";object->timeline=source.timeline;
+    object->gif_width=source.gif_width;object->gif_height=source.gif_height;
+#ifdef TH175_SDL
+    object->image=source.image;
+#endif
+    push_metadata(v,object);SQInteger pointer=sq_gettop(v);
+    sq_pushstring(v,"keyframe",-1);
+    sq_newclass(v,SQFalse);sq_settypetag(v,-1,&keyframe_type_tag);sq_createinstance(v,-1);sq_remove(v,-2);
+    if(SQ_FAILED(sq_set(v,pointer)))return sq_throwerror(v,"cannot attach framepointer keyframe");
+    return 1;
+}
 static SQInteger create_resource(HSQUIRRELVM v) {
+    ++host(v).delayload_requests;
     const SQChar *s;
     if(sq_gettop(v)!=2 || SQ_FAILED(sq_getstring(v,2,&s)))return sq_throwerror(v,"create_resource(path)");
     std::string path=normalize(s);auto found=host(v).files.find(hash_path(path));
@@ -460,6 +612,19 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     if(!input)return sq_throwerror(v,"resource cannot be opened");
     RenderMetadata *obj=new RenderMetadata;obj->kind="resource";obj->path=path;
     obj->bytes.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
+    bool gif=path.size()>4 && strcasecmp(path.c_str()+path.size()-4,".gif")==0;
+    // AnimationSet_GIF: keyframe parameters from "<gif>.timeline", else "<gif>.ini",
+    // then one keyframe per GIF frame.
+    if(gif)try{
+        std::string parameters;bool found_parameters=false;
+        for(const char *suffix:{".timeline",".ini"}){
+            auto companion=host(v).files.find(hash_path(path+suffix));if(companion==host(v).files.end())continue;
+            std::ifstream file(companion->second.c_str(),std::ios::binary);if(!file)throw std::runtime_error("cannot read GIF timeline parameters");
+            parameters.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());found_parameters=true;break;
+        }
+        obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(probe_animation::gif_delays(obj->bytes),found_parameters?&parameters:nullptr));
+        obj->gif_width=(unsigned char)obj->bytes[6]|((unsigned char)obj->bytes[7]<<8);obj->gif_height=(unsigned char)obj->bytes[8]|((unsigned char)obj->bytes[9]<<8);
+    }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL
     if(host(v).sdl) {
         try {obj->image=host(v).sdl->image(obj->bytes);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
@@ -471,7 +636,15 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     if(host(v).sdl)implementation="SDL texture";
 #endif
     printf("RESOURCE %s bytes=%u implementation=%s\n",path.c_str(),(unsigned)obj->bytes.size(),implementation);
-    push_metadata(v,obj);++host(v).resources;return 1;
+    push_metadata(v,obj);++host(v).resources;
+    // Every GIF resource gets an animation object (oracle: 301/301 GIFs, no PNG/def),
+    // stored with sq_set on the resource instance before it is returned.
+    if(gif){
+        SQInteger resource=sq_gettop(v);RenderMetadata *created=nullptr;sq_getinstanceup(v,resource,(SQUserPointer*)&created,&render_type_tag);
+        sq_pushstring(v,"animation",-1);push_animation(v,*created);
+        if(SQ_FAILED(sq_set(v,resource)))return sq_throwerror(v,"cannot attach resource animation");
+    }
+    return 1;
 }
 #ifdef TH175_SDL
 #include "probe_tilemap_bindings.hpp"
@@ -580,7 +753,8 @@ static SQInteger file_attributes(HSQUIRRELVM v) {
     if(path.empty())return sq_throwerror(v,"invalid path");
     bool user=(path=="save.dat" || path=="system.dat");
     bool exists=user?(!host(v).user_data.empty() && stat((host(v).user_data+"/"+path).c_str(),&st)==0):host(v).files.count(hash_path(path))!=0;
-    sq_pushinteger(v,exists?0x80:-1);return 1;
+    // Windows reports FILE_ATTRIBUTE_ARCHIVE (0x20) for the game's own save files (oracle: system.dat -> 32).
+    sq_pushinteger(v,!exists?-1:user?0x20:0x80);return 1;
 }
 struct LocalFile {FILE *file=nullptr;~LocalFile(){if(file)fclose(file);}};
 static char file_tag;
@@ -650,6 +824,7 @@ static SQInteger file_number(HSQUIRRELVM v,bool writing) {
 static SQInteger file_readn(HSQUIRRELVM v){return file_number(v,false);}
 static SQInteger file_writen(HSQUIRRELVM v){return file_number(v,true);}
 static void register_file(HSQUIRRELVM v) {
+    th175_trace::TransparentScope stdio;   // lang_squirrel's sqstdio file class in the original
     sq_pushroottable(v);sq_pushstring(v,"file",-1);sq_newclass(v,SQFalse);sq_settypetag(v,-1,&file_tag);
     struct Method {const char *name;SQFUNCTION function;};
     for(Method method: {Method{"constructor",file_constructor},Method{"close",file_close},Method{"len",file_len},Method{"readn",file_readn},Method{"writen",file_writen}}) {
@@ -892,7 +1067,10 @@ static SQInteger text_settext(HSQUIRRELVM v){
         std::unique_ptr<ProbeSDL::Image> image;
         if(!bitmap.rgba.empty())image=host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba);
         // Commit only after rasterization and texture upload both succeed.
+        std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
+        for(auto &layer:bitmap.layers)layers.push_back({std::shared_ptr<ProbeSDL::Image>(host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
         t->render->image=std::shared_ptr<ProbeSDL::Image>(image.release());t->render->origin_x=bitmap.origin_x;t->render->origin_y=bitmap.origin_y;t->render->tint=bitmap.tint;
+        t->render->layers=std::move(layers);
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
         size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
         printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
@@ -993,14 +1171,29 @@ static SQInteger set_metrics(HSQUIRRELVM v,std::vector<float> &target,int count)
 static SQInteger liquid_metrics(HSQUIRRELVM v){return set_metrics(v,host(v).liquid_metrics,3);}
 static SQInteger liquid_activearea(HSQUIRRELVM v){return set_metrics(v,host(v).liquid_activearea,4);}
 static SQInteger liquid_pause(HSQUIRRELVM v){SQBool value;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&value)))return sq_throwerror(v,"_liquid_set_pause(bool)");host(v).liquid_paused=value;return 0;}
-static SQInteger vspace_metrics(HSQUIRRELVM v){return set_metrics(v,host(v).vspace_metrics,4);}
-static SQInteger vspace_viewport(HSQUIRRELVM v){return set_metrics(v,host(v).vspace_viewport,4);}
-static SQInteger clear_delayload(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"clear_delayloadstatus()");++host(v).delayload_revision;host(v).delayload_baseline=host(v).resources;return 0;}
+// vspace.avs returns an integer status (0) from both setters; liquid's return nothing.
+// Replay-only liquid stand-ins. liquid.avs is not reproduced yet, and the original
+// itself is not bit-stable here (notes/21), so oracle replays carry its query results
+// ("S" streams). These natives exist only under --replay: actions do nothing, queries
+// return the recorded value (th175_trace dispatch) or 0 when the stream is exhausted.
+static SQInteger liquid_replay_action(HSQUIRRELVM v){return 0;}
+static SQInteger liquid_replay_query(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
+static void register_liquid_replay(HSQUIRRELVM v){
+    for(auto name:{"_liquid_generate_static","_liquid_generate_dynamic","_liquid_plot","_liquid_external_velocity"})reg(v,name,liquid_replay_action);
+    for(auto name:{"_liquid_hitcount","_liquid_kill","_liquid_hittest","_liquid_get_dynamiccount","_liquid_get_staticcount"})reg(v,name,liquid_replay_query);
+    printf("LIQUID replay stand-ins registered (results come from the replay streams)\n");
+}
+static SQInteger vspace_metrics(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_metrics,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
+static SQInteger vspace_viewport(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_viewport,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
+static SQInteger clear_delayload(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"clear_delayloadstatus()");++host(v).delayload_revision;host(v).delayload_baseline=host(v).resources;host(v).delayload_requests=0;return 0;}
 static SQInteger get_delayload(HSQUIRRELVM v){
     if(sq_gettop(v)!=1)return sq_throwerror(v,"get_delayloadstatus()");
     // All SDL loads are synchronous; successful resources are already finished.
-    unsigned total=host(v).resources-host(v).delayload_baseline;sq_newtable(v);
-    for(auto key:{"total","finished","active"}){sq_pushstring(v,key,-1);sq_pushinteger(v,std::string(key)=="active"?0:total);sq_newslot(v,-3,SQFalse);}return 1;
+    // Same keys, order and slot kind as composition.avs (rawset total, active, finished).
+    // Loads are synchronous, so the oracle's canonical status applies: total = finished =
+    // _composition_create_resource calls since the last clear, active = 0.
+    unsigned total=host(v).delayload_requests;sq_newtable(v);
+    for(auto key:{"total","active","finished"}){sq_pushstring(v,key,-1);sq_pushinteger(v,std::string(key)=="active"?0:total);sq_rawset(v,-3);}return 1;
 }
 static SQInteger frameset_combine(HSQUIRRELVM v){SQBool flag;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&flag)))return sq_throwerror(v,"enable_frameset_combine(bool)");host(v).frameset_combine=flag;return 0;}
 static SQInteger input_clear(HSQUIRRELVM v){
@@ -1016,11 +1209,32 @@ static SQInteger input_hold_enable(HSQUIRRELVM v){SQInteger n;SQBool enabled;if(
 static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
 static SQInteger input_getstate(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"_input_getstate(action)");sq_pushinteger(v,n>=0 && n<32?host(v).input_states[n]:0);return 1;}
 static SQInteger input_devicename(HSQUIRRELVM v){sq_pushstring(v,"Keyboard",-1);return 1;}
-static const char *pad_fields[12]={"up","bottom","left","right","button1","button2","button3","button4","button5","button6","button7","down"};
-static const int pad_actions[12]={3,2,1,0,16,17,18,19,20,21,22,2};
+// input.avs: action N is field N of every _vpadK table, rewritten each frame in this order.
+static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus","lt_minus","rt_minus",
+    "lx_plus","lx_minus","ly_plus","ly_minus","rx_plus","rx_minus","ry_plus","ry_minus",
+    "button1","button2","button3","button4","button5","button6","button7","button8",
+    "button9","button10","button11","button12","button13","button14","button15","button16"};
+static void write_pads(HSQUIRRELVM v,const int *states){
+    SQInteger top=sq_gettop(v);
+    for(int pad=1;pad<=4;++pad){
+        sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,pad==1?states[i]:0);sq_newslot(v,-3,SQFalse);}
+        sq_settop(v,top);
+    }
+}
+// Root globals the kernel rewrites every tick before input; pinned like the recorder.
+static void write_engine_globals(HSQUIRRELVM v){
+    SQInteger top=sq_gettop(v);sq_pushroottable(v);
+    sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);
+    const char *keys[4]={"_CLIENT_WIDTH","_CLIENT_HEIGHT","_SCREEN_WIDTH","_SCREEN_HEIGHT"};const int values[4]={1280,720,1920,1080};
+    for(int i=0;i<4;i++){sq_pushstring(v,keys[i],-1);sq_pushinteger(v,values[i]);sq_rawset(v,-3);}
+    sq_settop(v,top);
+}
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
+    auto &replay=th175_trace::state();
     for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i]){
+        if(replay.replay){if(!replay.unfocused && key>=0 && key<256 && replay.held[key])down=true;continue;}
         SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
         if(key>=65 && key<=90)scan=(SDL_Scancode)(SDL_SCANCODE_A+key-65);
         else if(key==38)scan=SDL_SCANCODE_UP;else if(key==40)scan=SDL_SCANCODE_DOWN;else if(key==37)scan=SDL_SCANCODE_LEFT;else if(key==39)scan=SDL_SCANCODE_RIGHT;
@@ -1030,7 +1244,7 @@ static void update_input(HSQUIRRELVM v){
         h.input_frames[i]=down?h.input_frames[i]+1:0;int n=h.input_frames[i];h.input_states[i]=n;
         if(h.input_hold[i] && n>h.hold_max)h.input_states[i]=1+(n-h.hold_max)%5;
     }
-    SQInteger top=sq_gettop(v);sq_pushroottable(v);sq_pushstring(v,"_vpad1",-1);if(SQ_SUCCEEDED(sq_rawget(v,-2))){for(int i=0;i<12;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,h.input_states[pad_actions[i]]);sq_rawset(v,-3);}}sq_settop(v,top);
+    write_pads(v,h.input_states);
 }
 static SQInteger system_time(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(SDL_GetTicks()&0x7fffffff));return 1;}
 static SQInteger master_volume(HSQUIRRELVM v) {
@@ -1043,6 +1257,8 @@ static SQInteger fullscreen(HSQUIRRELVM v) {
     if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&value)))return sq_throwerror(v,"fullscreen expects bool");
     try {host(v).sdl->fullscreen(value!=0);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
+// system.avs: records the swap interval request; returns nothing.
+static SQInteger enable_vsync(HSQUIRRELVM v){SQBool on;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&on)))return sq_throwerror(v,"_system_enable_vsync(bool)");return 0;}
 static SQInteger is_fullscreen(HSQUIRRELVM v) {
     if(sq_gettop(v)!=1)return sq_throwerror(v,"is_fullscreen()");
     sq_pushbool(v,host(v).sdl->is_fullscreen());return 1;
@@ -1163,6 +1379,7 @@ static void browser_frame(void *argument){
 int main(int argc,char **argv) {
     if(argc<2){fprintf(stderr,"usage: entry_probe mount.tsv [entry] [--bare|--metadata|--sdl]\n");return 2;}
     if(sizeof(SQInteger)!=4 || sizeof(SQFloat)!=4 || sizeof(SQChar)!=1)return 2;
+    th175_trace::configure(argc,argv);
     std::unique_ptr<Host> owned_host(new Host);Host &h=*owned_host;std::ifstream mounts(argv[1]);if(!mounts)return 2;
     std::string line;
     while(std::getline(mounts,line)) {
@@ -1172,8 +1389,8 @@ int main(int argc,char **argv) {
     }
     HSQUIRRELVM v=sq_open(4096);sq_setforeignptr(v,&h);sq_setsharedforeignptr(v,&h);h.objects.initialize(v);h.space.initialize(v);sq_setprintfunc(v,output,output);
     sqstd_seterrorhandlers(v);sq_pushroottable(v);
-    sqstd_register_mathlib(v);sqstd_register_stringlib(v);sq_pop(v,1);
-    bool bare=false,metadata=false,invoke_main=false,sdl=false,show_window=false,canvas_flush=false;
+    sqstd_register_mathlib(v);sqstd_register_stringlib(v);sq_pop(v,1);register_msvc_rand(v);
+    bool bare=false,metadata=false,invoke_main=false,startup=false,sdl=false,show_window=false,canvas_flush=false;
     std::string selftest_png,selftest_wav,canvas_capture;
     unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
     for(int i=3;i<argc;++i) {
@@ -1181,6 +1398,7 @@ int main(int argc,char **argv) {
         if(option=="--bare")bare=true;
         else if(option=="--metadata")metadata=true;
         else if(option=="--invoke-main")invoke_main=true;
+        else if(option=="--startup")startup=true;
         else if(option=="--sdl")sdl=true;
         else if(option=="--canvas-flush")canvas_flush=true;
         else if(option=="--canvas-capture" && i+1<argc){canvas_capture=argv[++i];canvas_flush=true;}
@@ -1194,6 +1412,7 @@ int main(int argc,char **argv) {
         }
         else if(option=="--backend-test" && i+2<argc){selftest_png=argv[++i];selftest_wav=argv[++i];}
         else if(option=="--user-data" && i+1<argc)h.user_data=argv[++i];
+        else if((option=="--trace" || option=="--replay") && i+1<argc)++i;   // handled by th175_trace::configure
         else {fprintf(stderr,"unknown option: %s\n",argv[i]);close_vm(v);return 2;}
     }
 #ifdef TH175_SDL
@@ -1216,13 +1435,15 @@ int main(int argc,char **argv) {
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
         reg(v,"_liquid_clear_statics",liquid_clear_statics);reg(v,"_liquid_clear_dynamics",liquid_clear_dynamics);reg(v,"_liquid_setworldmetrics",liquid_metrics);reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
         reg(v,"_input_clear",input_clear);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
-        sq_pushroottable(v);sq_pushstring(v,"_vpad1",-1);sq_newtable(v);for(int i=0;i<12;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);
+        sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
         reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
-        reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
-        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
-        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,720);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
+        reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
+        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,th175_trace::state().on?1920:1280);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,th175_trace::state().on?1080:720);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_CLIENT_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_CLIENT_HEIGHT",-1);sq_pushinteger(v,720);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
     }
 #else
     if(sdl){fprintf(stderr,"SDL backend not compiled in\n");close_vm(v);return 2;}
@@ -1232,7 +1453,8 @@ int main(int argc,char **argv) {
 #define REGISTER_OBJECT(name) reg(v,"_gameobject_" #name,object_##name)
         REGISTER_OBJECT(clear);REGISTER_OBJECT(interactive);REGISTER_OBJECT(plot);REGISTER_OBJECT(get_root);REGISTER_OBJECT(remove);REGISTER_OBJECT(detach);REGISTER_OBJECT(get_child);REGISTER_OBJECT(get_parent);REGISTER_OBJECT(get_next);REGISTER_OBJECT(get_prev);REGISTER_OBJECT(get_nextrecursive);
 #undef REGISTER_OBJECT
-        reg(v,"_gameobject_regist_classfactory",register_factory);reg(v,"_exec",native_exec);reg(v,"_dump",dump_table);reg(v,"_restore",restore_table);reg(v,"_composition_enable_resourcecache",enable_cache);reg(v,"_system_touch",touch_user_file);}
+        reg(v,"_gameobject_regist_classfactory",register_factory);reg(v,"_exec",native_exec);reg(v,"_dump",dump_table);reg(v,"_restore",restore_table);reg(v,"_composition_enable_resourcecache",enable_cache);reg(v,"_system_touch",touch_user_file);
+        reg(v,"_regex_match",regex_match);reg(v,"_regex_search",regex_search);}
     if(!bare){reg(v,"_system_get_fileattributesraw",file_attributes);reg(v,"_system_find_file",find_file);reg(v,"_system_get_filename",find_filename);reg(v,"_system_find_next",find_advance);reg(v,"_system_find_close",find_close);register_file(v);}
     if(!bare) {
         reg(v,"_cgs_compile",cgs_compile);reg(v,"_cgs_compile_file",cgs_compile_file);
@@ -1240,12 +1462,13 @@ int main(int argc,char **argv) {
     }
     if(metadata || sdl) {
         reg(v,"_composition_create_canvas",create_canvas);reg(v,"_composition_create_dot",create_dot);
-        reg(v,"_composition_create_resource",create_resource);
+        reg(v,"_composition_create_resource",create_resource);reg(v,"_composition_create_framepointer",create_framepointer);
     }
+    if(th175_trace::state().replay && th175_trace::state().streams.count("_liquid_hitcount"))register_liquid_replay(v);
     if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);}
     std::string entry=argc>2?argv[2]:"lib/script/boot.nut";
-    SQRESULT result=execute(v,normalize(entry),0);
-    if(SQ_SUCCEEDED(result) && invoke_main) {
+    SQRESULT result=startup?run_startup_config(v):execute(v,normalize(entry),0);
+    if(SQ_SUCCEEDED(result) && invoke_main && !startup) {
         sq_settop(v,0);sq_pushroottable(v);sq_pushstring(v,"main",-1);
         result=sq_get(v,-2);
         if(SQ_SUCCEEDED(result)) {
@@ -1264,13 +1487,23 @@ int main(int argc,char **argv) {
 #endif
     if(SQ_SUCCEEDED(result) && frame_limit){
         try{if(!h.sdl)throw std::runtime_error("--frames requires --sdl");h.frame_pumping=true;
+            // The kernel resumes the VM once right after the startup SqFunction suspends,
+            // before its first tick (oracle: one wake in frame 0, no engine writes before it).
+            if(startup && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             while(SQ_SUCCEEDED(result) && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED && rendered_frames<frame_limit){
                 Uint64 begin=SDL_GetTicksNS();
                 h.composition.trace_prefix=rendered_frames+1==trace_frame?trace_prefix:"";h.composition.trace_index=0;h.composition.flush(*h.sdl);
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
-                h.sdl->present();update_input(v);if(h.sdl->quit())break;
+                h.sdl->present();
+                // A traced frame is one resume, as in the original (one avs_pre_interactive).
+                if(th175_trace::state().on && rendered_frames>=frame_limit)break;
+                if(rendered_frames<frame_limit){th175_trace::begin_frame();if(th175_trace::state().on)write_engine_globals(v);}
+                // Startup and the first resume run on the kernel's main thread; ticks run on the
+                // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread).
+                if(startup && rendered_frames==1)msvc_holdrand=1;
+                update_input(v);if(h.sdl->quit())break;
                 if(show_window){Uint64 elapsed=SDL_GetTicksNS()-begin;if(elapsed<16666667)SDL_DelayNS(16666667-elapsed);}
                 if(rendered_frames<frame_limit)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             }
@@ -1299,5 +1532,6 @@ int main(int argc,char **argv) {
 #else
     bool finished_frames=false;
 #endif
+    th175_trace::finish();
     close_vm(v);return SQ_FAILED(result)?1:suspended && !finished_frames?3:0;
 }

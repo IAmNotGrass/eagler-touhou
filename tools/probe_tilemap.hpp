@@ -17,7 +17,9 @@ inline void require(bool yes,const char *message){if(!yes)throw std::runtime_err
 inline uint32_t u32(const Bytes &b,size_t p){require(p<=b.size()&&b.size()-p>=4,"truncated tilemap integer");return (uint8_t)b[p]|(uint8_t)b[p+1]<<8|(uint8_t)b[p+2]<<16|(uint32_t)(uint8_t)b[p+3]<<24;}
 inline uint16_t u16(const Bytes &b,size_t p){require(p<=b.size()&&b.size()-p>=2,"truncated tilemap cell");return (uint8_t)b[p]|(uint8_t)b[p+1]<<8;}
 inline float f32(const Bytes &b,size_t p){uint32_t bits=u32(b,p);float f;memcpy(&f,&bits,4);require(std::isfinite(f),"nonfinite tile sprite parameter");return f;}
-struct Sprite {std::string path;std::array<float,6> rect={{0,0,0,0,0,0}};};
+// animated: the Sprite wraps a Frameset (composition 0f37e0e0), which reloads
+// every frame from the named GIF; the serialized pattern after the name is unused.
+struct Sprite {std::string path;std::array<float,6> rect={{0,0,0,0,0,0}};bool animated=false;};
 struct Chip {std::array<int32_t,27> fields={{}};Sprite sprite;};
 struct State {
     int cols=0,rows=0,grid=0;bool destroyed=false;
@@ -31,13 +33,15 @@ inline Sprite sprite(const Bytes &b,size_t start,size_t length){
     require(length>=52&&start<=b.size()&&length<=b.size()-start,"truncated tile resource");
     static const unsigned char sprite_id[]={0xc1,0x24,0x07,0x7b,0xf6,0xd3,0x69,0x4f,0xa2,0x7a,0xb7,0x7d,0xb0,0x7d,0xd7,0x08};
     static const unsigned char image_id[]={0x24,0x06,0x90,0xef,0x75,0x88,0x26,0x4b,0x8e,0x36,0x85,0x7a,0xe8,0x59,0xc6,0x13};
+    static const unsigned char frameset_id[]={0x8b,0x0f,0xbe,0x58,0xc9,0x37,0x5b,0x41,0x94,0x4c,0xda,0x1d,0x58,0x7a,0xaa,0x93};
     require(u32(b,start)==length&&!memcmp(b.data()+start+4,sprite_id,16),"unsupported tile resource type");
     uint32_t child=u32(b,start+20);require(child>=33&&child<=length-52,"invalid nested tile resource length");
-    require(!memcmp(b.data()+start+24,image_id,16),"animated/unknown tile resource is not implemented");
+    bool image=!memcmp(b.data()+start+24,image_id,16),frameset=!memcmp(b.data()+start+24,frameset_id,16);
+    require(image||frameset,"unknown tile resource type");
     require((uint8_t)b[start+44]<2&&b[start+45]==0,"unsupported tile image serialization");
-    uint32_t n=u32(b,start+48);require(n>1&&n<=4096&&n==child-32,"invalid tile image filename length");
+    uint32_t n=u32(b,start+48);require(n>1&&n<=4096&&(image?n==child-32:n<=child-32),"invalid tile image filename length");
     size_t name=start+52;require(b[name+n-1]==0&&!memchr(b.data()+name,0,n-1),"invalid tile image filename");
-    Sprite result;result.path.assign(b.data()+name,n-1);size_t parameters=start+20+child;
+    Sprite result;result.path.assign(b.data()+name,n-1);result.animated=frameset;size_t parameters=start+20+child;
     require(length==20+child+32&&(uint8_t)b[parameters+4]<2,"unsupported tile sprite serialization");
     for(int i=0;i<6;++i)result.rect[i]=f32(b,parameters+8+i*4);return result;
 }

@@ -16,10 +16,12 @@
 
 namespace probe_text {
 inline void ft_check(FT_Error error,const char *operation){if(error)throw std::runtime_error(std::string(operation)+": FreeType error "+std::to_string(error));}
-struct UniformText {std::string text;std::array<float,3> tint={{1,1,1}};};
-inline UniformText uniform_color_text(const std::string &text){
+// Text with \C[r,g,b] commands removed. tints[i] is the colour in effect at byte i
+// of `text`; a command before the first visible character sets the initial colour.
+struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::array<float,3> tint={{1,1,1}};};
+inline ColoredText colored_text(const std::string &text){
     if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
-    UniformText out;bool visible=false;
+    ColoredText out;std::array<float,3> current={{1,1,1}};
     for(size_t i=0;i<text.size();){
         if(text.compare(i,3,"\\C[")==0){
             i+=3;std::array<float,3> tint;
@@ -30,10 +32,12 @@ inline UniformText uniform_color_text(const std::string &text){
                 if(!digits || i>=text.size() || text[i++]!=(component==2?']':','))throw std::runtime_error("invalid textbox color command");
                 tint[component]=value/255.0f;
             }
-            if(visible && tint!=out.tint)throw std::runtime_error("mixed textbox colors are not implemented");
-            out.tint=tint;
-        }else{unsigned char c=text[i++];out.text.push_back(c);if(c!=' ' && c!='\n' && c!='\t' && c!='\r')visible=true;}
+            current=tint;
+        }else{out.text.push_back(text[i++]);out.tints.push_back(current);}
     }
+    // The resource tint is the first visible character's colour (or the last command).
+    out.tint=current;
+    for(size_t i=0;i<out.text.size();++i){char c=out.text[i];if(c!=' ' && c!='\n' && c!='\t' && c!='\r'){out.tint=out.tints[i];break;}}
     return out;
 }
 struct Codepoint {uint32_t value;unsigned bytes;};
@@ -86,6 +90,9 @@ struct Glyph {
 struct LayoutGlyph {uint32_t codepoint;float x,y;int width,height;};
 struct Bitmap {
     std::array<float,3> tint={{1,1,1}};
+    // More than one colour: the same atlas split per colour, drawn once each.
+    struct Layer {std::array<float,3> tint;std::vector<unsigned char> rgba;};
+    std::vector<Layer> layers;
     std::vector<LayoutGlyph> glyphs;
     int width=0,height=0; // logical layout dimensions
     int texture_width=0,texture_height=0,origin_x=0,origin_y=0;
@@ -145,21 +152,25 @@ public:
     }
     Bitmap render(const std::string &text,const Options &o){
         if(o.size<1 || o.size>256 || o.weight<100 || o.weight>900 || o.margin<0 || o.margin>128)throw std::runtime_error("invalid textbox raster options");
-        auto formatted=uniform_color_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
+        auto formatted=colored_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
+        // Colour of each decoded codepoint; an escaped \n/\r/\t spans two bytes.
+        std::vector<std::array<float,3>> glyph_tints;{const std::string &t=formatted.text;size_t byte=0;
+            for(auto cp:codepoints){glyph_tints.push_back(formatted.tints.empty()?out.tint:formatted.tints[std::min(byte,formatted.tints.size()-1)]);
+                bool escaped=byte+1<t.size() && t[byte]=='\\' && (t[byte+1]=='n'||t[byte+1]=='r'||t[byte+1]=='t');byte+=escaped?2:cp.bytes;}}
         if(codepoints.empty())return out; // Empty text needs neither a face nor a placeholder texture.
         if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
         if(o.wordwrap!=0)throw std::runtime_error("textbox automatic wordwrap is not implemented");
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
-        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;};std::vector<Placement> placed;
+        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;};std::vector<Placement> placed;
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
         size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size;
         auto finish=[&](bool newline){int w=x;if(!newline && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;y+=line_height+o.line_spacing;line_height=o.size;};
-        for(auto cp:codepoints){
+        for(size_t ci=0;ci<codepoints.size();++ci){auto cp=codepoints[ci];
             if(cp.value=='\n'){finish(true);continue;}
             if(cp.value=='\r'||cp.value=='\t')throw std::runtime_error("textbox CR/tab layout is not implemented");
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
             Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");line_height=std::max(line_height,g.cell_height);
-            placed.push_back({std::move(g),x,0,cp.value});x+=placed.back().glyph.advance+o.char_spacing;
+            placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci]});x+=placed.back().glyph.advance+o.char_spacing;
             if(std::abs(x)>32768 || std::abs(y)>32768)throw std::runtime_error("textbox layout exceeds prototype limit");
         }
         if(codepoints.back().value!='\n')finish(false);
@@ -180,11 +191,19 @@ public:
         out.texture_width=max_x-min_x+o.margin*2;out.texture_height=max_y-min_y+o.margin*2;
         if(out.texture_width<=0 || out.texture_height<=0)return out;
         if(out.texture_width>8192 || out.texture_height>8192 || (size_t)out.texture_width*out.texture_height>16*1024*1024)throw std::runtime_error("textbox bitmap exceeds prototype limit");
-        out.rgba.resize((size_t)out.texture_width*out.texture_height*4);
-        for(size_t i=3;i<out.rgba.size();i+=4)out.rgba[i]=255;
-        for(auto &p:placed)for(int gy=0;gy<p.glyph.height;++gy)for(int gx=0;gx<p.glyph.width;++gx){
+        auto blank=[&]{std::vector<unsigned char> rgba((size_t)out.texture_width*out.texture_height*4);for(size_t i=3;i<rgba.size();i+=4)rgba[i]=255;return rgba;};
+        auto stamp=[&](std::vector<unsigned char> &rgba,const Placement &p){for(int gy=0;gy<p.glyph.height;++gy)for(int gx=0;gx<p.glyph.width;++gx){
             size_t index=((size_t)(p.y+gy-out.origin_y)*out.texture_width+p.x+gx-out.origin_x)*4;
-            unsigned a=p.glyph.alpha[(size_t)gy*p.glyph.width+gx],old=out.rgba[index];out.rgba[index]=a+(old*(255-a)+127)/255;}
+            unsigned a=p.glyph.alpha[(size_t)gy*p.glyph.width+gx],old=rgba[index];rgba[index]=a+(old*(255-a)+127)/255;}};
+        out.rgba=blank();
+        for(auto &p:placed)stamp(out.rgba,p);
+        for(auto &p:placed){
+            if(!p.glyph.width || !p.glyph.height)continue;
+            auto layer=std::find_if(out.layers.begin(),out.layers.end(),[&](const Bitmap::Layer &l){return l.tint==p.tint;});
+            if(layer==out.layers.end()){out.layers.push_back({p.tint,blank()});layer=out.layers.end()-1;}
+            stamp(layer->rgba,p);
+        }
+        if(out.layers.size()<2)out.layers.clear();
         return out;
     }
 };

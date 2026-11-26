@@ -1,0 +1,362 @@
+// Port-side oracle trace: the same binary format and pinning rules as the
+// original-game recorder (tools/recorder/recorder.c, decoded by
+// tools/rectrace.py), so `rectrace.py compare --port` can line this host up
+// against a recording of th175 itself.
+//
+// Include right after the Squirrel headers and before any host code: the
+// macros at the end route the host's sq_newclosure/set/rawset/newslot/
+// arrayappend/call/wakeupvm through the tracer, matching the SquirrelAPI slots
+// the recorder patches in the original. Squirrel's own sources and sqstdlib
+// are separate translation units and stay untraced, like lang_squirrel.
+#pragma once
+#include <squirrel.h>
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <strings.h>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace th175_trace {
+
+enum {
+    TAG_FRAME = 1, TAG_MODULE, TAG_NATIVE_DEF, TAG_EXPORT, TAG_EXPORT_DEF,
+    TAG_NCALL, TAG_NRET, TAG_SET, TAG_CALL, TAG_CALLRET, TAG_WAKE, TAG_WAKERET,
+};
+enum : unsigned { NF_CLOCK = 2, NF_CONST = 4, NF_STREAM = 16, NF_RESOURCE = 32, NF_LOADCLEAR = 64 };
+
+struct Native { SQFUNCTION fn; std::string name; unsigned flags; int value; };
+struct Stream { std::vector<unsigned> bits; std::vector<char> types; size_t cursor = 0; };
+struct KeyEvent { unsigned frame, vk, hold; };
+
+struct State {
+    bool on = false, replay = false;
+    FILE *out = nullptr;
+    std::vector<unsigned char> buf;
+    unsigned frame = 0;
+    int depth = 0;
+    std::vector<Native> natives;
+    std::map<std::pair<SQFUNCTION, std::string>, unsigned> wrapped;   // the host re-registers per instance class
+    int unnamed = -1;                       // last native created without a name on the stack
+    int transparent_scope = 0;              // >0 while registering lang_squirrel-equivalent natives
+    std::unordered_map<uintptr_t, unsigned> ids;
+    unsigned next_id = 1;
+    int resource_requests = 0;
+    // Replay input (same script format as tools/run_recorder.py --input).
+    std::vector<KeyEvent> keys;
+    bool held[256] = {};
+    bool unfocused = false;
+    std::unordered_map<std::string, Stream> streams;
+};
+inline State &state() { static State s; return s; }
+
+// Natives that lang_squirrel3.1.avs registers itself: the recorder never wraps
+// them, so they are transparent here (their inner API calls still count).
+inline bool transparent(const std::string &name) {
+    static const std::set<std::string> names = {"_copy_table", "_dump", "_exec", "_force_release", "_get_refcount", "newthread", "_restore"};
+    return names.count(name) != 0;
+}
+
+// Audio-clock natives get recorded results ("S" lines) or a constant; liquid
+// queries only ever get recorded results. Same table as the recorder.
+struct StreamRule { const char *name; char type; unsigned pinned; bool pin; };
+inline const std::vector<StreamRule> &stream_rules() {
+    static const std::vector<StreamRule> rules = {
+        {"_audio_get_position", 'f', 0x00000000u, true},
+        {"_audio_get_freqamount", 'f', 0xC2C80000u, true},
+        {"_audio_get_looptimes", 'i', 0, true},
+        {"_liquid_hitcount", 'i', 0, false},
+        {"_liquid_kill", 'i', 0, false},
+        {"_liquid_hittest", 'i', 0, false},
+        {"_liquid_get_dynamiccount", 'i', 0, false},
+        {"_liquid_get_staticcount", 'i', 0, false},
+    };
+    return rules;
+}
+
+inline void flush() {
+    auto &s = state();
+    if (s.out && !s.buf.empty()) fwrite(s.buf.data(), 1, s.buf.size(), s.out);
+    s.buf.clear();
+}
+inline void raw(const void *p, size_t n) {
+    auto &s = state();
+    const unsigned char *b = (const unsigned char *)p;
+    s.buf.insert(s.buf.end(), b, b + n);
+    if (s.buf.size() > (4u << 20)) flush();
+}
+inline void u8(unsigned v) { unsigned char b = (unsigned char)v; raw(&b, 1); }
+inline void u16(unsigned v) { unsigned short b = (unsigned short)v; raw(&b, 2); }
+inline void u32(unsigned v) { raw(&v, 4); }
+inline void str(const char *p, size_t cap) {
+    size_t n = 0; if (p) while (p[n] && n < cap) ++n;
+    u16((unsigned)n); raw(p, n);
+}
+
+inline unsigned obj_id(uintptr_t p) {
+    auto &s = state();
+    auto it = s.ids.find(p);
+    if (it != s.ids.end()) return it->second;
+    s.ids[p] = s.next_id;
+    return s.next_id++;
+}
+inline void forget(void *p) { if (state().on && p) state().ids.erase((uintptr_t)p); }
+
+inline void value(HSQUIRRELVM v, SQInteger i) {
+    unsigned ty = (unsigned)sq_gettype(v, i) & 0xFFFFFF;
+    switch (ty) {
+    case 0x1: u8(0); return;
+    case 0x2: { SQInteger x = 0; sq_getinteger(v, i, &x); u8(1); u32((unsigned)x); return; }
+    case 0x4: { SQFloat x = 0; sq_getfloat(v, i, &x); unsigned b; memcpy(&b, &x, 4); u8(2); u32(b); return; }
+    case 0x8: { SQBool x = 0; sq_getbool(v, i, &x); u8(3); u8(x != 0); return; }
+    case 0x10: { const SQChar *x = nullptr; sq_getstring(v, i, &x); u8(4); str(x, 240); return; }
+    default: {
+        HSQOBJECT o; sq_resetobject(&o);
+        if (SQ_FAILED(sq_getstackobj(v, i, &o))) { u8(6); u32(ty); return; }
+        u8(5); u32(ty); u32(obj_id((uintptr_t)o._unVal.pRefCounted));
+        return;
+    }
+    }
+}
+
+inline void def(unsigned id, const std::string &name) {
+    u8(TAG_NATIVE_DEF); u16(id); u8(0); u32(0); str(name.c_str(), 80);
+}
+
+inline SQInteger dispatch(size_t i, HSQUIRRELVM v);
+template <size_t I> SQInteger trampoline(HSQUIRRELVM v) { return dispatch(I, v); }
+template <size_t... I> std::array<SQFUNCTION, sizeof...(I)> make_trampolines(std::index_sequence<I...>) { return {{&trampoline<I>...}}; }
+inline const std::array<SQFUNCTION, 2048> &trampolines() {
+    static const auto table = make_trampolines(std::make_index_sequence<2048>{});
+    return table;
+}
+
+inline void push_override(HSQUIRRELVM v, char type, unsigned bits) {
+    sq_pop(v, 1);
+    if (type == 'f') { SQFloat f; memcpy(&f, &bits, 4); sq_pushfloat(v, f); }
+    else if (type == 'b') sq_pushbool(v, bits != 0);
+    else sq_pushinteger(v, (SQInteger)bits);
+}
+
+inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
+    auto &s = state();
+    // Copy: the native may register natives and reallocate s.natives.
+    const SQFUNCTION fn = s.natives[i].fn;
+    SQInteger top = sq_gettop(v);
+    u8(TAG_NCALL); u16((unsigned)i); u8((unsigned)s.depth); u8((unsigned)top);
+    for (SQInteger k = 1; k <= top && k <= 32; ++k) value(v, k);
+    ++s.depth;
+    SQInteger r = fn(v);
+    --s.depth;
+    const unsigned flags = s.natives[i].flags;
+    const int val = s.natives[i].value;
+    if (r == 1 && (flags & NF_CLOCK)) push_override(v, 'i', 1000000u + s.frame * 50u / 3u);
+    else if (r == 1 && (flags & NF_CONST)) push_override(v, 'i', (unsigned)val);
+    else if (r == 1 && (flags & NF_STREAM)) {
+        const StreamRule &rule = stream_rules()[(size_t)val];
+        auto found = s.streams.find(rule.name);
+        if (found != s.streams.end() && found->second.cursor < found->second.bits.size()) {
+            Stream &st = found->second;
+            push_override(v, st.types[st.cursor], st.bits[st.cursor]);
+            ++st.cursor;
+        } else if (rule.pin) push_override(v, rule.type, rule.pinned);
+    }
+    if (flags & NF_RESOURCE) ++s.resource_requests;
+    if (flags & NF_LOADCLEAR) s.resource_requests = 0;
+    u8(TAG_NRET); u16((unsigned)i); u32((unsigned)r);
+    if (r == 1) value(v, -1);
+    return r;
+}
+
+inline unsigned flags_for(const std::string &name, int &val) {
+    unsigned f = 0;
+    if (name == "_system_get_time") f |= NF_CLOCK;
+    if (name == "_system_get_updatefps" || name == "_system_get_renderfps") { f |= NF_CONST; val = 60; }
+    if (name == "_composition_create_resource") f |= NF_RESOURCE;
+    if (name == "_composition_clear_delayloadstatus") f |= NF_LOADCLEAR;
+    const auto &rules = stream_rules();
+    for (size_t k = 0; k < rules.size(); ++k) if (name == rules[k].name) { f |= NF_STREAM; val = (int)k; }
+    return f;
+}
+
+// ---- traced Squirrel API (the macros below route host code here) ----
+
+inline void newclosure(HSQUIRRELVM v, SQFUNCTION fn, SQUnsignedInteger nfree) {
+    auto &s = state();
+    if (!s.on) { sq_newclosure(v, fn, nfree); return; }
+    std::string name;
+    if (((unsigned)sq_gettype(v, -1) & 0xFFFFFF) == 0x10) { const SQChar *p = nullptr; sq_getstring(v, -1, &p); if (p) name = p; }
+    if (s.transparent_scope || transparent(name)) { sq_newclosure(v, fn, nfree); return; }
+    if (!name.empty()) {
+        auto known = s.wrapped.find({fn, name});
+        if (known != s.wrapped.end()) { s.unnamed = -1; sq_newclosure(v, trampolines()[known->second], nfree); return; }
+    }
+    if (s.natives.size() >= trampolines().size()) {
+        fprintf(stderr, "th175_trace: native table full, %s is untraced\n", name.c_str());
+        sq_newclosure(v, fn, nfree); return;
+    }
+    int val = 0;
+    unsigned id = (unsigned)s.natives.size();
+    s.natives.push_back({fn, name, flags_for(name, val), val});
+    if (!name.empty()) s.wrapped[{fn, name}] = id;
+    s.unnamed = name.empty() ? (int)id : -1;
+    def(id, name);
+    sq_newclosure(v, trampolines()[id], nfree);
+}
+
+inline void write(unsigned kind, HSQUIRRELVM v, SQInteger idx, bool has_key) {
+    auto &s = state();
+    if (!s.on) return;
+    // A native created without a name gets the key it is first stored under.
+    if (has_key && s.unnamed >= 0 && ((unsigned)sq_gettype(v, -1) & 0xFFFFFF) == 0x200 &&
+        ((unsigned)sq_gettype(v, -2) & 0xFFFFFF) == 0x10) {
+        const SQChar *k = nullptr; sq_getstring(v, -2, &k);
+        Native &e = s.natives[(size_t)s.unnamed];
+        e.name = k ? k : "";
+        s.wrapped[{e.fn, e.name}] = (unsigned)s.unnamed;
+        int val = 0; e.flags = flags_for(e.name, val); e.value = val;
+        if (transparent(e.name)) e.flags = 0;
+        def((unsigned)s.unnamed, e.name);
+        s.unnamed = -1;
+    }
+    u8(TAG_SET); u8(kind); u8((unsigned)s.depth);
+    value(v, idx);
+    if (has_key) value(v, -2);
+    value(v, -1);
+}
+inline SQRESULT set(HSQUIRRELVM v, SQInteger idx) { write(0, v, idx, true); return sq_set(v, idx); }
+inline SQRESULT rawset(HSQUIRRELVM v, SQInteger idx) { write(1, v, idx, true); return sq_rawset(v, idx); }
+inline SQRESULT newslot(HSQUIRRELVM v, SQInteger idx, SQBool st) { write(2, v, idx, true); return sq_newslot(v, idx, st); }
+inline SQRESULT arrayappend(HSQUIRRELVM v, SQInteger idx) { write(3, v, idx, false); return sq_arrayappend(v, idx); }
+
+inline SQRESULT call(HSQUIRRELVM v, SQInteger params, SQBool retval, SQBool raise) {
+    auto &s = state();
+    if (!s.on) return sq_call(v, params, retval, raise);
+    u8(TAG_CALL); u8((unsigned)s.depth); value(v, -(params + 1)); u8((unsigned)params);
+    for (SQInteger i = params; i >= 1 && i <= 32; --i) value(v, -i);
+    SQRESULT r = sq_call(v, params, retval, raise);
+    u8(TAG_CALLRET); u32((unsigned)r); u8(retval && SQ_SUCCEEDED(r));
+    if (retval && SQ_SUCCEEDED(r)) value(v, -1);
+    return r;
+}
+inline SQRESULT wakeupvm(HSQUIRRELVM v, SQBool resumedret, SQBool retval, SQBool raise, SQBool throwerror) {
+    auto &s = state();
+    if (!s.on) return sq_wakeupvm(v, resumedret, retval, raise, throwerror);
+    u8(TAG_WAKE); u8(resumedret != 0);
+    if (resumedret) value(v, -1);
+    SQRESULT r = sq_wakeupvm(v, resumedret, retval, raise, throwerror);
+    u8(TAG_WAKERET); u32((unsigned)r);
+    return r;
+}
+
+// ---- frames and replay input ----
+
+// Natives registered inside this scope stand in for lang_squirrel's own
+// (e.g. the sqstdio `file` class) and stay untraced, as in the original.
+struct TransparentScope {
+    TransparentScope() { ++state().transparent_scope; }
+    ~TransparentScope() { --state().transparent_scope; }
+};
+
+inline void begin_frame() {
+    auto &s = state();
+    ++s.frame;
+    if (s.replay) {
+        memset(s.held, 0, sizeof s.held);
+        s.unfocused = false;
+        for (const auto &k : s.keys) {
+            if (s.frame < k.frame || s.frame >= k.frame + k.hold) continue;
+            if (k.vk == 0x100) s.unfocused = true; else s.held[k.vk & 0xFF] = true;
+        }
+    }
+    if (!s.on) return;
+    u8(TAG_FRAME); u32(s.frame);
+    if (s.frame % 600 == 0) { flush(); fflush(s.out); }
+}
+
+inline unsigned key_code(const std::string &k) {
+    static const std::pair<const char *, unsigned> names[] = {
+        {"UP", 0x26}, {"DOWN", 0x28}, {"LEFT", 0x25}, {"RIGHT", 0x27}, {"ENTER", 0x0D}, {"ESC", 0x1B},
+        {"SPACE", 0x20}, {"SHIFT", 0x10}, {"LSHIFT", 0xA0}, {"CTRL", 0x11}, {"TAB", 0x09}, {"UNFOCUS", 0x100},
+    };
+    if (k.size() == 1 && isalnum((unsigned char)k[0])) return (unsigned)toupper((unsigned char)k[0]);
+    if (k.size() > 2 && k[0] == '0' && k[1] == 'x') return (unsigned)strtoul(k.c_str() + 2, nullptr, 16) & 0xFF;
+    if ((k[0] == 'F' || k[0] == 'f') && k.size() <= 3) { unsigned x = (unsigned)atoi(k.c_str() + 1); if (x >= 1 && x <= 12) return 0x6F + x; }
+    for (const auto &n : names) if (strcasecmp(k.c_str(), n.first) == 0) return n.second;
+    return 0;
+}
+
+inline bool load_replay(const char *path) {
+    auto &s = state();
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char a[64] = {}, b[64] = {}, c[64] = {}, d[64] = {};
+        int n = sscanf(line, "%63s %63s %63s %63s", a, b, c, d);
+        if (n < 2 || a[0] == '#') continue;
+        if (strcmp(a, "S") == 0 && n == 4) {
+            Stream &st = s.streams[b];
+            st.types.push_back(c[0]);
+            st.bits.push_back(c[0] == 'f' ? (unsigned)strtoul(d, nullptr, 16) : (unsigned)strtol(d, nullptr, 10));
+            continue;
+        }
+        if (strcasecmp(b, "PAD") == 0) continue;   // controller replay is not wired into the host yet
+        unsigned vk = key_code(b);
+        if (vk) s.keys.push_back({(unsigned)strtoul(a, nullptr, 10), vk, n >= 3 ? (unsigned)strtoul(c, nullptr, 10) : 2u});
+    }
+    fclose(f);
+    s.replay = true;
+    return true;
+}
+
+// Scan argv for --trace PATH / --replay PATH before the VM exists, so every
+// native is wrapped at registration.
+inline void configure(int argc, char **argv) {
+    auto &s = state();
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (!strcmp(argv[i], "--trace")) {
+            s.out = fopen(argv[i + 1], "wb");
+            if (!s.out) { fprintf(stderr, "cannot open trace %s\n", argv[i + 1]); continue; }
+            s.on = true;
+            raw("TH175REC", 8); u32(1);
+            u8(TAG_MODULE); u8(0); u32(0); u32(0); str("host", 39);
+        } else if (!strcmp(argv[i], "--replay")) {
+            if (!load_replay(argv[i + 1])) fprintf(stderr, "cannot read replay %s\n", argv[i + 1]);
+        }
+    }
+}
+inline void finish() {
+    auto &s = state();
+    if (!s.out) return;
+    flush(); fclose(s.out); s.out = nullptr;
+}
+
+} // namespace th175_trace
+
+// Object ids name lifetimes: Squirrel is built with SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS
+// and frees through here, so a reused address gets a fresh id.
+#ifdef SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS
+void *sq_vm_malloc(SQUnsignedInteger size) { return malloc(size); }
+void *sq_vm_realloc(void *p, SQUnsignedInteger, SQUnsignedInteger size) {
+    void *q = realloc(p, size);
+    if (q != p) th175_trace::forget(p);
+    return q;
+}
+void sq_vm_free(void *p, SQUnsignedInteger) { th175_trace::forget(p); free(p); }
+#endif
+
+#define sq_newclosure th175_trace::newclosure
+#define sq_set th175_trace::set
+#define sq_rawset th175_trace::rawset
+#define sq_newslot th175_trace::newslot
+#define sq_arrayappend th175_trace::arrayappend
+#define sq_call th175_trace::call
+#define sq_wakeupvm th175_trace::wakeupvm

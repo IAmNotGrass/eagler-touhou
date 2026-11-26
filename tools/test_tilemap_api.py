@@ -31,14 +31,15 @@ def main():
  case('missing_definition','if(_tilemap_restorefile("absent.tiledef","data/test.tilemap")!=null)throw "missing definition";')
  case('missing_map','if(_tilemap_restorefile("data/test.tiledef","absent.tilemap")!=null)throw "missing map";')
  case('properties',prefix+'if(m.rows!=2||m.cols!=3||m.gridsize!=4||m.numlayer!=1||m.layer.len()!=1)throw "dimensions";local c=m.chip[1];if(c.left!=4||c.width!=4||c.height!=4||c.barrier!=15||c.source_file!="data/atlas.png"||m.chip[65535]!=null)throw "chip";')
- case('default_delegates',prefix+'foreach(o in [m,m.layer,m.chip,m.layer[0],m.chip[0]]){local w=o.weakref();if(typeof w!="weakref"||w.ref()!=o||typeof o.tostring()!="string"||typeof o.getclass()!="class")throw "delegate";}')
+ # The map itself is a table (native: shared delegate + layer/chip newslots).
+ case('default_delegates',prefix+'if(typeof m!="table"||typeof m.weakref()!="weakref"||m.weakref().ref()!=m||typeof m.tostring()!="string")throw "map delegate";foreach(o in [m.layer,m.chip,m.layer[0],m.chip[0]]){local w=o.weakref();if(typeof w!="weakref"||w.ref()!=o||typeof o.tostring()!="string"||typeof o.getclass()!="class")throw "delegate";}')
  case('weakref_release',prefix+'local w=m.weakref();m=null;collectgarbage();if(w.ref()!=null)throw "weakref retained map";')
  case('grid',prefix+'local l=m.layer[0];if(l.get(0,0)!=0||l.get(1,0)!=1||l.get(2,0)!=65535||l.get(-1,0)!=65535||l.get(3,0)!=65535)throw "get";l.put(0,0,-1);if(l.get(0,0)!=65535)throw "empty";l.clear();if(l.get(1,1)!=65535)throw "clear";')
  case('chip_set',prefix+'local c=m.chip[0];c.width=3;c.flag9=-7;c.value9=123;if(c.width!=3||c.flag9!=-7||c.value9!=123)throw "set";')
  case('bad_layer',prefix+'local l=m.layer[1];','layer not found')
  case('bad_index',prefix+'local c=m.chip["bad"];',"the index 'bad' does not exist")
- case('bad_property',prefix+'local x=m.absent;',"the index 'absent' does not exist")
- case('readonly_map',prefix+'m.cols=7;','read-only')
+ case('bad_property',prefix+'local x=m.absent;','index not found')
+ case('readonly_map',prefix+'m.cols=7;',"can't set value")
  case('released',prefix+'_tilemap_destroy(m);local x=m.cols;','released tilemap')
  case('layer_lease',prefix+'local l=m.layer[0];m=null;collectgarbage();if(l.get(0,0)!=0)throw "lost map";')
  case('bad_ATM_magic','_tilemap_restorefile("data/test.tiledef","data/test.tilemap");','ATM1 header',m=b'BAD!'+map[4:])
@@ -49,7 +50,7 @@ def main():
  case('trailing_def',prefix,'trailing ATD1',d=definition+b'x')
  case('undefined_chip',prefix,'undefined chip',m=map[:-2]+struct.pack('<H',5))
  bad=bytearray(definition);struct.pack_into('<I',bad,20+110,0xffffffff);case('bad_blob_size',prefix,'resource length',d=bytes(bad))
- bad=bytearray(definition);bad[20+110+24]=0;case('unknown_child_type',prefix,'animated/unknown tile resource',d=bytes(bad))
+ bad=bytearray(definition);bad[20+110+24]=0;case('unknown_child_type',prefix,'unknown tile resource type',d=bytes(bad))
  for name,suffix in [('active_area','local c=_composition_create_canvas(16);c.clear();_tilemap_set_activearea(m,4,0,0,0);m.layer[0].plot(c);c.publish();'),('canvas_tiles','local c=_composition_create_canvas(16);c.clear();c.plot(m.layer[0]).clipping(2,1,0,9,7,0);c.publish();m=null;collectgarbage();'),('immediate_layer','local c=_composition_create_canvas(16);c.clear();m.layer[0].plot(c);c.publish();m=null;collectgarbage();')]:case(name,'_system_set_clientrect(32,24);'+prefix+suffix,gpu=True)
  results=[]
  with tempfile.TemporaryDirectory(prefix='th175-tile-') as directory:

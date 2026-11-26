@@ -21,8 +21,9 @@ def build(vendor, work, source, sdl_root=None, giflib=None):
     units += [vendor / 'sqstdlib' / f'{name}.cpp' for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]
     if not units or not (includes / 'squirrel.h').is_file() or any(not p.is_file() for p in units):
         raise ValueError('Squirrel v3.1 source tree is incomplete; see notes/03-native-api-and-entry.md')
-    files = [Path(__file__),source,source.with_name("probe_cgs.hpp"),source.with_name("probe_save.hpp"),source.with_name("probe_gameobject.hpp"),source.with_name("probe_vspace.hpp")] + units + sorted(vendor.rglob('*.h'))
-    flags = ['-std=c++11','-m32','-O2','-fno-strict-aliasing']
+    files = [Path(__file__),source,source.with_name("probe_trace.hpp"),source.with_name("probe_cgs.hpp"),source.with_name("probe_save.hpp"),source.with_name("probe_gameobject.hpp"),source.with_name("probe_vspace.hpp")] + units + sorted(vendor.rglob('*.h'))
+    # SSE2 float math, as the original (MSVC/clang-cl x86) and wasm: x87 extended precision rounds differently.
+    flags = ['-std=c++17','-m32','-msse2','-mfpmath=sse','-O2','-fno-strict-aliasing','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS']
     link=[]
     if sdl_root is not None:
         library=sdl_root/'usr/lib32'
@@ -95,6 +96,9 @@ def main():
     parser.add_argument('--main', action='store_true', help='invoke the root main function after boot')
     parser.add_argument('--timeout', type=float, help='execution limit in seconds (default 20; --title has no limit)')
     parser.add_argument('--build-only', action='store_true')
+    parser.add_argument('--trace',type=Path,help='write an oracle trace (tools/rectrace.py format)')
+    parser.add_argument('--replay',type=Path,help='replay input script/streams from tools/rectrace.py input')
+    parser.add_argument('--saves-from',type=Path,help='start from these save.dat/system.dat in a fresh userdata dir (e.g. work/oracle/fixture)')
     args = parser.parse_args()
     if args.title:
         args.mode='sdl';args.main=True;args.show_window=True
@@ -111,7 +115,15 @@ def main():
             return 0
         mounts = work / 'mount.tsv'
         count = mount_table(args.extract.resolve(), mounts)
-        user_data = work / 'userdata';user_data.mkdir(exist_ok=True)
+        user_data = work / 'userdata'
+        if args.saves_from:
+            import shutil
+            user_data = work / 'userdata-oracle'
+            if user_data.exists():shutil.rmtree(user_data)
+            user_data.mkdir()
+            for name in ('save.dat','system.dat'):
+                if (args.saves_from/name).exists():shutil.copy2(args.saves_from/name,user_data/name)
+        user_data.mkdir(exist_ok=True)
         command = [str(binary),str(mounts),args.entry]
         if args.mode != 'filesystem':command.append('--' + args.mode)
         command += ['--user-data',str(user_data)]
@@ -130,6 +142,9 @@ def main():
         if args.canvas_flush:command.append('--canvas-flush')
         if args.canvas_capture:command+=['--canvas-capture',str(args.canvas_capture.resolve())]
         if args.backend_test:command+=['--backend-test',*args.backend_test]
+        # Traced runs use the kernel's own startup SqFunction, as the original does.
+        if args.trace:args.trace.parent.mkdir(parents=True,exist_ok=True);command+=['--trace',str(args.trace.resolve()),'--startup']
+        if args.replay:command+=['--replay',str(args.replay.resolve())]
         env=os.environ.copy()
         if args.mode=='sdl':
             env.setdefault('SDL_RENDER_DRIVER','opengl')

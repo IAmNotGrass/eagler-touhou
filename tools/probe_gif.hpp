@@ -29,40 +29,30 @@ inline Image decode(const std::vector<char> &bytes) {
     if(DGifSlurp(file.get())!=GIF_OK)throw error(file->Error);
     if(file->ImageCount<=0 || (size_t)width*height*file->ImageCount>64*1024*1024)throw std::runtime_error("GIF frame size limit");
     Image result;result.width=width;result.height=height;
-    std::vector<unsigned char> canvas((size_t)width*height*4,0),previous;
-    auto background=[&](int transparent) {
-        std::vector<unsigned char> color(4,0);int index=file->SBackGroundColor;
-        if(transparent==NO_TRANSPARENT_COLOR && file->SColorMap && index>=0 && index<file->SColorMap->ColorCount) {
-            GifColorType c=file->SColorMap->Colors[index];color={c.Red,c.Green,c.Blue,255};
-        }
-        return color;
-    };
-    GraphicsControlBlock first={0,false,0,NO_TRANSPARENT_COLOR};DGifSavedExtensionToGCB(file.get(),0,&first);
-    auto initial=background(first.TransparentColor);
-    for(size_t p=0;p<canvas.size();p+=4)std::copy(initial.begin(),initial.end(),canvas.begin()+p);
+    // Native AnimationSet_GIF decodes every frame on its own: rows start at the
+    // canvas origin (Left/Top are ignored), disposal modes are not applied, and a
+    // pixel is its palette colour with alpha 0 when it is the transparent index.
+    // A graphic control extension sets delay and transparency; frames without one
+    // keep the previous frame's values (the native reader reuses one record).
+    int transparent=-1;unsigned delay=0;
     for(int frame=0;frame<file->ImageCount;++frame) {
         const SavedImage &saved=file->SavedImages[frame];const GifImageDesc &desc=saved.ImageDesc;
         if(desc.Left<0 || desc.Top<0 || desc.Width<=0 || desc.Height<=0 || desc.Left+desc.Width>width || desc.Top+desc.Height>height)
             throw std::runtime_error("GIF frame outside canvas");
         ColorMapObject *palette=desc.ColorMap?desc.ColorMap:file->SColorMap;
         if(!palette)throw std::runtime_error("GIF palette missing");
-        GraphicsControlBlock control={0,false,0,NO_TRANSPARENT_COLOR};DGifSavedExtensionToGCB(file.get(),frame,&control);
-        if(control.DisposalMode==DISPOSE_PREVIOUS)previous=canvas;
+        for(int e=0;e<saved.ExtensionBlockCount;++e){const ExtensionBlock &block=saved.ExtensionBlocks[e];
+            if(block.Function==GRAPHICS_EXT_FUNC_CODE && block.ByteCount==4){
+                transparent=(block.Bytes[0]&1)?block.Bytes[3]:-1;delay=block.Bytes[1]|(block.Bytes[2]<<8);}
+        }
+        std::vector<unsigned char> rgba((size_t)width*height*4,0);
         for(int y=0;y<desc.Height;++y)for(int x=0;x<desc.Width;++x) {
             int index=saved.RasterBits[(size_t)y*desc.Width+x];
-            if(index==control.TransparentColor)continue;
             if(index>=palette->ColorCount)throw std::runtime_error("GIF palette index outside table");
-            GifColorType color=palette->Colors[index];size_t p=((size_t)(desc.Top+y)*width+desc.Left+x)*4;
-            canvas[p]=color.Red;canvas[p+1]=color.Green;canvas[p+2]=color.Blue;canvas[p+3]=255;
+            GifColorType color=palette->Colors[index];size_t p=((size_t)y*width+x)*4;
+            rgba[p]=color.Red;rgba[p+1]=color.Green;rgba[p+2]=color.Blue;rgba[p+3]=index==transparent?0:255;
         }
-        result.frames.push_back({canvas,control.DelayTime*10});
-        if(control.DisposalMode==DISPOSE_PREVIOUS)canvas.swap(previous);
-        else if(control.DisposalMode==DISPOSE_BACKGROUND) {
-            auto clear=background(control.TransparentColor);
-            for(int y=0;y<desc.Height;++y)for(int x=0;x<desc.Width;++x) {
-                size_t p=((size_t)(desc.Top+y)*width+desc.Left+x)*4;std::copy(clear.begin(),clear.end(),canvas.begin()+p);
-            }
-        }
+        result.frames.push_back({std::move(rgba),(int)delay*10});
     }
     return result;
 }

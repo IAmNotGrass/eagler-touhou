@@ -10,7 +10,9 @@
 #include "probe_tilemap.hpp"
 
 namespace probe_canvas {
-struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;std::array<float,3> tint={{1,1,1}};};
+struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;std::array<float,3> tint={{1,1,1}};
+    // Mixed-colour text: one texture per colour, same size and origin as `image`.
+    std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;};
 using TileImages=std::map<uint16_t,std::shared_ptr<ProbeSDL::Image>>;
 struct TileLayer {std::shared_ptr<probe_tilemap::State> map;std::shared_ptr<TileImages> images;size_t index=0;};
 struct Canvas {
@@ -26,6 +28,8 @@ struct Canvas {
         bool sprite=false;std::array<float,6> sprite_rect={{0,0,0,0,0,0}};
         std::array<float,4> color={{1,1,1,1}};
         int blend=1;
+        size_t frame=0;                                  // GIF frame drawn (FramePointer)
+        std::array<float,2> frame_offset={{0,0}};        // keyframe offset; center() subtracts it
     };
     size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
     std::vector<Command> commands;
@@ -46,7 +50,8 @@ struct Canvas {
     void clear(){append(Clear);}
     void origin(int x,int y){append(Origin).transform.translate={{(float)x,(float)y}};}
     Command &plot(const std::shared_ptr<ProbeSDL::Image> &image){
-        if(!image || image->frames.size()!=1)throw std::runtime_error("canvas.plot requires a single-frame image");
+        // Multi-frame GIFs reach here only through a FramePointer (frame set by the caller).
+        if(!image || image->frames.empty())throw std::runtime_error("canvas.plot requires an image");
         Command &command=append(Draw);command.image=image;return command;
     }
     Command *last_draw(){return last!=(size_t)-1 && commands[last].kind==Draw?&commands[last]:nullptr;}
@@ -123,13 +128,21 @@ public:
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
-                std::vector<SDL_Texture*> sources={image->frames[0]};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
+                std::vector<SDL_Texture*> sources={image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
                 // Geometry is normalized against the screen; preserve its pixel
                 // coordinates when the selected offscreen target is smaller.
                 int viewport_width=screen_width,viewport_height=screen_height;
                 // Browser CSS/DPR can resize the window framebuffer independently
                 // of game coordinates. Offscreen targets still keep pixel units.
                 if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
+                if(command.text && !command.text->layers.empty()){
+                    for(auto &layer:command.text->layers){
+                        auto color=command.color;for(int i=0;i<3;++i)color[i]*=layer.second[i];
+                        sources[0]=layer.first->frames.at(0);
+                        backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
+                    }
+                    return;
+                }
                 auto color=command.color;if(command.text)for(int i=0;i<3;++i)color[i]*=command.text->tint[i];
                 backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
                 };

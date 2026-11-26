@@ -116,7 +116,7 @@ def main():
             log=run({'data/test.nut':'local t=newthread(function(){if(_system_get_time()<0)throw "clock";_input_clear();_input_assign(16,90);_input_set_hold_maxframe(30);_input_set_hold_groupmask(1);_input_enable_hold(16,true);if(_input_getstate(16)!=0 || _input_get_activedevice()!=0 || _input_get_devicename()!="Keyboard")throw "input";});t.call();print("PASS_SHARED_HOST");'},flags=('--sdl',))
             assert 'PASS_SHARED_HOST' in log
             run({'data/test.nut':'_input_assign(32,90);'},flags=('--sdl',),expected=1)
-            log=run({'data/test.nut':'::main<-function(){for(local i=0;i<3;i++){if(_vpad1.down!=0 || _vpad1.bottom!=0 || _vpad1.button1!=0)throw "pad";print("TICK "+i+"\\n");suspend();}throw "resumed past requested limit";};'},flags=('--sdl','--invoke-main','--frames','3'))
+            log=run({'data/test.nut':'::main<-function(){for(local i=0;i<3;i++){if(_vpad1.down!=0 || "bottom" in _vpad1 || _vpad1.button1!=0 || _vpad1.button16!=0)throw "pad";print("TICK "+i+"\\n");suspend();}throw "resumed past requested limit";};'},flags=('--sdl','--invoke-main','--frames','3'))
             assert log.count('TICK ')==3 and 'FRAME_PUMP frames=3' in log
             out=io.BytesIO()
             with wave.open(out,'wb') as wav:

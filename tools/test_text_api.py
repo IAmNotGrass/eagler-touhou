@@ -67,7 +67,9 @@ def main():
         run(prefix+'t.settext("\\\\C[255,0,0]A\\\\C[255,0,0]B");')
         run(prefix+'t.settext("\\\\C[256,0,0]A");',1,'outside RGB byte range')
         run(prefix+'t.settext("\\\\C[1,2]A");',1,'invalid textbox color command')
-        run(prefix+'t.settext("A\\\\C[255,0,0]B");',1,'mixed textbox colors')
+        # Mixed colours render as per-colour layers (story stage list: red line, then white lines).
+        run(prefix+'t.settext("A\\\\C[255,0,0]B");')
+        run(prefix+'t.settext("\\\\C[220,0,0]A\\n\\\\C[255,255,255]B\\n");')
         run(prefix+'t.settext(format("%c%c%c",237,160,128));',1,'invalid UTF-8 codepoint')
         run('_composition_addfont("missing","test");',1,'font resource not mounted')
         bad=root/'bad.font';bad.write_bytes(b'NOT A FONT')

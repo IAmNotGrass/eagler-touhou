@@ -31,8 +31,15 @@ int main(int argc,char **argv) {
         frame(data,1,0,1,1,{3},2,3);frame(data,2,0,1,1,{2});byte(data,0x3b);
         auto image=probe_gif::decode(data);
         if(image.frames.size()!=4 || image.frames[0].delay_ms!=50 || image.frames[1].delay_ms!=20)throw std::runtime_error("GIF frame timing/count mismatch");
-        check(image.frames[0],0,255,0,0,255);check(image.frames[1],0,0,255,0,255);check(image.frames[2],0,255,0,0,255);
-        check(image.frames[2],1,0,0,255,255);check(image.frames[3],0,255,0,0,255);check(image.frames[3],1,0,0,0,0);check(image.frames[3],2,0,255,0,255);
+        // Native AnimationSet_GIF semantics: every frame stands alone at the canvas
+        // origin (Left/Top and disposal ignored), uncovered pixels stay zero.
+        check(image.frames[0],0,255,0,0,255);check(image.frames[0],2,255,0,0,255);
+        check(image.frames[1],0,0,255,0,255);check(image.frames[1],1,0,0,0,0);
+        check(image.frames[2],0,0,0,255,255);check(image.frames[2],1,0,0,0,0);
+        check(image.frames[3],0,0,255,0,255);check(image.frames[3],2,0,0,0,0);
+        // The transparent index keeps its palette colour with alpha 0.
+        data=header(2,1);frame(data,0,0,2,1,{0,1});byte(data,0x3b);image=probe_gif::decode(data);
+        check(image.frames[0],0,0,0,0,0);check(image.frames[0],1,255,0,0,255);
         data=header(1,4);frame(data,0,0,1,4,{1,2,3,1},1,1,true,true);byte(data,0x3b);image=probe_gif::decode(data);
         check(image.frames[0],0,0,0,255,255);check(image.frames[0],1,255,0,0,255);check(image.frames[0],2,0,255,0,255);
         bool rejected=false;try{probe_gif::decode(Bytes({'G','I','F','8','9','a'}));}catch(const std::exception&){rejected=true;}
@@ -46,7 +53,7 @@ int main(int argc,char **argv) {
                 ++assets;frames+=decoded.frames.size();maximum=std::max(maximum,(int)decoded.frames.size());
             }
         }
-        std::cout<<"GIF_CHECK synthetic=3 assets="<<assets<<" frames="<<frames<<" max_frames="<<maximum<<"\n";
+        std::cout<<"GIF_CHECK synthetic=4 assets="<<assets<<" frames="<<frames<<" max_frames="<<maximum<<"\n";
         return 0;
     }catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 1;}
 }

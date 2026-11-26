@@ -130,7 +130,8 @@ inline void push(HSQUIRRELVM vm,const Value &value){
         for(size_t i=0;i<value.children.size();++i){
             if(value.tag==OT_TABLE)sq_pushstring(vm,value.keys[i].data(),value.keys[i].size());
             push(vm,value.children[i]);
-            SQRESULT result=value.tag==OT_TABLE?sq_rawset(vm,index):sq_arrayappend(vm,index);
+            // lang_squirrel's _restore creates table slots with newslot.
+            SQRESULT result=value.tag==OT_TABLE?sq_newslot(vm,index,SQFalse):sq_arrayappend(vm,index);
             check(SQ_SUCCEEDED(result),"cannot populate restored container");
         }
     }

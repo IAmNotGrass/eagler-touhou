@@ -411,3 +411,24 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 最终验证work/web-vspace-tests/result.json success=true：标题1809→角色2253→魔理沙2509→灵梦2769→返回3029，重进教程3480帧首错_liquid_generate_static；教程仍不可玩。44份shader转换/布局/ESSL约898ms，44链接/11组2777088通道最大误差1，Canvas29组通过；音频RMS0.0797795，1480字节存档重载摘要不变。最终bare分支另由work/web-vspace-binding-tests/result.json通过，对应2,583,755字节Wasm和44项源码摘要，验证GC/重入/模式隔离；native API共22项通过。原版存档未变，原版exe未启动。
 
 液体核心进一步定位：Engine虚表0f438218，静态生成0f422780(type2粒子+静态链)，清理0f422880走命令队列；证据liquid-static-core.txt。Ghidra误判生成无参数，汇编实际读取两栈float、向0f423900用XMM传坐标，后续原版对照必须核实ABI。
+
+## 30. 原版录制器与确定性对照（2026-11-25，当前）
+
+方向调整：行为还原缺少基准。原版没有录像，现用外部录制器做 oracle，后续行为反编译与静态重编译都以它验收。`tools/recorder/` 生成 `th175rec.exe`（入口点停驻后注入）和 `th175rec.dll`。DLL 只改数据：game.exe IAT、装载器 `0x414020` 解析插件导入时交出的包装函数、插件导出表，以及 `lang_squirrel+0x77df8` 指向的 SquirrelAPI 对象（槽位等于 squirrel.h 顺序加一）。265 个插件原生函数、引擎对 VM 的写入、原生调用脚本闭包和协程唤醒全部记入 `work/oracle/runs/<名称>/trace.bin`。
+
+固定的不确定来源：异步加载（等待资源管理对象 active 为 0，finished=total）、`is_skipframe`、`_CLIENT_*`/`_SCREEN_*`、`_system_get_time`（按帧号）、两个 fps 计数、random.avs 的 QPC 种子，以及合成输入。steam_api.avs 默认换成空实现，Steam 未运行也能跑。模块基址每次启动都不同；看门狗子进程以调试器身份附着在主进程上。
+
+结果：空闲 1,800 帧两次一致（1,082,354 条）；标题到教程关并移动 4,600 帧两次一致（3,906,105 条，含 7,488 次 `_liquid_generate_static`、151,530 次碰撞查询）；由录到的输入转换成脚本后重放，与原录制一致。还没有真人录制样本；音乐室的音频位置未固定。必须在 Steam Linux Runtime 容器里启动（运行脚本已默认这样做）：容器外渲染线程从不 Present，窗口全黑，但脚本流不受影响，有画面时重录的 `mash-c` 与无画面的 `mash-a` 一致。下一步是让 Wasm/Linux 宿主输出同格式 trace，用 `tools/rectrace.py compare` 找移植版与原版的第一处差异。详见 `notes/21-oracle-recorder.md`。
+
+2026-11-26 续：composition 的资源加载改为在线程池 Submit 处就地同步执行，加载状态按脚本的资源请求次数回报；音乐室的音频时钟和液体查询结果在回放时按调用顺序送回。真人录像 human-2（20,419 帧）在新规则下两次回放 26,883,164 条全部一致。液体引擎内部状态在运行之间有微小差异，原因未查明（单线程、无随机数、无计时、不用线程池）。当前版本录制的真人录像 human-3（9,004 帧）转换后重放，与录像 12,591,197 条全部一致。
+
+## 31. 移植版 trace 与原版逐条对照（2026-11-26，当前）
+
+`tools/probe_trace.hpp` 让 Linux/网页宿主输出与录制器同格式的 trace：宏重定向宿主代码里的 Squirrel 写入、调用和唤醒，原生函数用模板跳板包装，Squirrel 以 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译以便按生命周期编号。`run_entry_probe.py --trace/--replay/--saves-from` 加 `tools/run_port_oracle.py <录像>` 完成回放和对照，`rectrace.py compare --port` 处理两边的结构差异。
+
+第一次对照修正了 9 处行为差异，详见第 22 篇：真正的入口是 game.exe 内嵌的启动配置（ac407cde）里的 SqFunction；启动后先唤醒一次；每帧的 `is_skipframe`/窗口尺寸/4×32 vpad 写入；`_system_enable_vsync`；存档文件属性 0x20；vspace 两个设置函数返回 0；加载状态写入顺序与计数；`_restore` 用 newslot；MSVC CRT rand，包括加载 battle_stage.nut 时多调用一次、启动与 tick 分属两个线程的随机状态。human-3 回放前 10 帧 12,323 条与原版一致；第一处差异是第 10 帧 `bullet1.gif` 的动画资源（宿主未实现）。不带 trace 的标题回归和网页构建均通过。
+
+第二轮（同日）：GIF 资源挂 `animation` 对象、跳板按函数去重（此前到第 975 帧耗尽导致漏记）、多色文本框按颜色分层渲染、浮点 1 ULP 容忍（sin/cos 的 libm 差异，原因与后续方案见第 22 篇）。human-3 对齐到第 1,221 帧（873,028 条，覆盖标题到故事关卡列表），第一处差异是地下关卡地图的 Frameset 动画图块（宿主 tilemap 只支持单帧 Sprite）。文字/canvas 检查和网页构建通过。
+
+第三轮（同日）：tilemap 改为表加委托（`_get`/`_set` 报错文字与原版一致）；GIF 动画子系统 `tools/probe_animation.hpp`：AnimationSet_GIF 时间轴（延迟换算、零延迟帧合并、`<gif>.timeline`/`.ini` 关键帧参数）、`_composition_create_framepointer`、FramePointer 的 `_get`/`seek`/`step`、plot/blit 按记下的计数取帧并按 offset 居中；GIF 解码改成原版的逐帧独立规则；`_regex_match`/`_regex_search`；液体仅回放替身。human-3 对齐到 898,496 条（进入第一关加载），第一处差异是 `_plang_createvm`。回归全部通过，4 处过时测试预期已按原版改正，见第 22 篇。
+
