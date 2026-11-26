@@ -510,6 +510,28 @@ static SQRESULT run_startup_config(HSQUIRRELVM v) {
     sq_poptop(v);
     return result;
 }
+// lang_squirrel's math natives (05db28d0..05db2f60) widen the float argument to
+// double, call the double CRT function and round its result to float. A C++
+// build of sqstdmath picks the float overloads (sinf, ...) instead, which differ
+// in the last bit and drift over many frames; these replace it.
+#define TH175_MATH1(name) static SQInteger crt_##name(HSQUIRRELVM v){SQFloat f=0;sq_getfloat(v,2,&f);sq_pushfloat(v,(SQFloat)::name((double)f));return 1;}
+#define TH175_MATH2(name) static SQInteger crt_##name(HSQUIRRELVM v){SQFloat a=0,b=0;sq_getfloat(v,2,&a);sq_getfloat(v,3,&b);sq_pushfloat(v,(SQFloat)::name((double)a,(double)b));return 1;}
+TH175_MATH1(sqrt) TH175_MATH1(sin) TH175_MATH1(cos) TH175_MATH1(asin) TH175_MATH1(acos) TH175_MATH1(log) TH175_MATH1(log10)
+TH175_MATH1(tan) TH175_MATH1(atan) TH175_MATH1(floor) TH175_MATH1(ceil) TH175_MATH1(exp) TH175_MATH1(fabs)
+TH175_MATH2(atan2) TH175_MATH2(pow)
+#undef TH175_MATH1
+#undef TH175_MATH2
+static void register_crt_math(HSQUIRRELVM v){
+    th175_trace::TransparentScope crt;
+    struct F{const char *name;SQFUNCTION f;SQInteger n;const SQChar *check;};
+    sq_pushroottable(v);
+    for(F f:{F{"sqrt",crt_sqrt,2,".n"},F{"sin",crt_sin,2,".n"},F{"cos",crt_cos,2,".n"},F{"asin",crt_asin,2,".n"},F{"acos",crt_acos,2,".n"},
+             F{"log",crt_log,2,".n"},F{"log10",crt_log10,2,".n"},F{"tan",crt_tan,2,".n"},F{"atan",crt_atan,2,".n"},F{"atan2",crt_atan2,3,".nn"},
+             F{"pow",crt_pow,3,".nn"},F{"floor",crt_floor,2,".n"},F{"ceil",crt_ceil,2,".n"},F{"exp",crt_exp,2,".n"},F{"fabs",crt_fabs,2,".n"}}){
+        sq_pushstring(v,f.name,-1);sq_newclosure(v,f.f,0);sq_setparamscheck(v,f.n,f.check);sq_setnativeclosurename(v,-1,f.name);sq_newslot(v,-3,SQFalse);
+    }
+    sq_pop(v,1);
+}
 static void register_msvc_rand(HSQUIRRELVM v){
     th175_trace::TransparentScope crt;
     sq_pushroottable(v);
@@ -1512,7 +1534,7 @@ int main(int argc,char **argv) {
     }
     HSQUIRRELVM v=sq_open(4096);sq_setforeignptr(v,&h);sq_setsharedforeignptr(v,&h);h.objects.initialize(v);h.space.initialize(v);sq_setprintfunc(v,output,output);
     sqstd_seterrorhandlers(v);sq_pushroottable(v);
-    sqstd_register_mathlib(v);sqstd_register_stringlib(v);sq_pop(v,1);register_msvc_rand(v);
+    sqstd_register_mathlib(v);sqstd_register_stringlib(v);sq_pop(v,1);register_crt_math(v);register_msvc_rand(v);
     bool bare=false,metadata=false,invoke_main=false,startup=false,sdl=false,show_window=false,canvas_flush=false;
     std::string selftest_png,selftest_wav,canvas_capture;
     unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
