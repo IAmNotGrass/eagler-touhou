@@ -35,16 +35,16 @@ python3 -I tools/run_port_oracle.py <名称>
 | human-3（帧号 0–9,004）对齐 | 全部一致：12,591,449 条，浮点容忍 0（第 22 篇第六轮） |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
 | vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
-| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机未实测 |
+| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机验证进行中（`WINDOWS-CHECK.md`） |
 | libm 逐位一致 | Linux 宿主完成（按 double 调用再转 float，与原版相同）；网页版待 D 项确认 |
 
 ## 待办
 
 字母只是分组，不是严格的先后。当前节奏：
 
-1. B 新录像：human-3 已全部一致，主线要继续就需要覆盖更多内容的真人录像（第一关之后、其他角色、free battle 等），由用户来玩、来录。
+1. B 新录像：human-3 已全部一致，主线要继续就需要覆盖更多内容的真人录像（第一关之后、其他角色、free battle 等），由用户来玩，用录像 mod（`th175rec.exe`，第 25 篇）录，交回 `.th175r` 即可。
 2. D 网页版对照：A1 已完成，可以在浏览器里跑同一份对照，确认 wasm 的 libm 也一致。
-3. E 录像 mod：和 A–D 没有技术依赖（录制器本身已经确定性，第 21 篇），在单独的会话里并行做，改动在 `tools/recorder` 和 `tools/run_recorder.py`，不碰宿主。
+3. Windows 本机验证（`WINDOWS-CHECK.md`，交给 Windows 上的会话）：确认 Windows 上回放 human-3 与 Linux 逐帧相同后，B 项的录像就可以在 Windows 上录。E 项本身已完成。
 4. A 的其余各项，沿新录像的对照顺序推进。
 
 ### A. 主线：沿对照顺序补实现
