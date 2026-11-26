@@ -81,14 +81,24 @@ Squirrel 改用 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译，由 `probe_trace.hpp`
 
 比较报告里 `setposition` 有 1,107 串调用只是顺序不同。`talk.nut` 遍历以对象为键的表来更新说话对象的位置，顺序随堆地址变化，和音频那几串是同一类情况。
 
+## 第五轮：vspace 碰撞与输入保持
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 29 | vspace 查询：接触收集、单向 barrier、形状测试、四叉树候选顺序、推回、方向探测、接触列表，以及提交时由动画关键帧生成的子形状。规则见第 24 篇 | `tools/probe_vspace.hpp` 重写。306,913 次 `lookup_collisions`、20,840 次 `direction_test` 与原版全部一致后，去掉了这两个回放流 |
+| 30 | 输入的"保持"：游戏对象的保持组（`_input_set_hold_groupmask`，这里是 1）不活动时（例如 `_gameobject_limit_group(10, 24)` 冻结 10 帧），开启了保持的动作在冻结期间按下并按住不到 hold max 帧的，冻结结束时计数从 1 重新开始。宿主原来按"超过 30 帧后每 5 帧重复"猜测，是错的 | 照 input.avs 012f1a40 实现 |
+| 31 | vspace 的句柄参数不是整数时，原版以默认值 0 读取，找不到实体，静默返回 | 改为静默返回 |
+| 32 | 关闭 VM 时 plang 的 SqFunction 任务在引用表销毁后才释放线程，触发断言 | 关闭时跳过释放 |
+
 ## 当前对照结果
 
-用真人录像 `human-3`（当前版本录制，9,004 帧）驱动 Linux 宿主：
+用真人录像 `human-3`（当前版本录制，9,004 帧）驱动 Linux 宿主，宿主跑完全部 9,004 帧：
 
-- **2,462,824 条脚本记录与原版一致**，到第 2,684 帧。覆盖开场、标题、STORY MODE、难度和角色选择、故事关卡列表、第一关加载和第一段剧情对话（第 1,578–2,684 帧）。1,173 串调用只是顺序不同被接受（`setposition` 1,107、`_audio_set_volume` 65、`_audio_stop` 1），31 个浮点差 1 ULP。
-- 第一处差异：第 2,684 帧 `_vspace_commit` 时，对象的碰撞形状来自动画关键帧（GIF 的 `.ini` 碰撞参数），宿主报 "VSpace frameset collision shapes are not implemented"。之后还要 `_vspace_get_contact_list`、`_vspace_feedback_position`，以及真正的 `lookup_collisions`/`direction_test`。
+- **3,288,201 条脚本记录与原版一致**，到第 3,139 帧，即第一关的战斗过程中。vspace 碰撞全部由宿主自己计算。
+- 第一处差异：第 3,139 帧 `rotate` 的角度差 3 ULP（0.0352196**73** 对 0.0352196**84**），超出 1 ULP 的容忍。这是浮点问题，不是逻辑问题：Squirrel 的数学函数用 double 计算再转 float，单次差异只在最后一位；更可能是之前每帧都有的 1 ULP 差异（sin/cos 与 MSVC CRT 不同，见第二轮第 13 项）被累积放大。下一步需要让宿主的 libm 与原版逐位一致。
+- 液体仍用回放流（影子对照显示宿主替身与原版不一致，这是预期的，液体尚未实现）。
 
-回归：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、GIF 与时间轴检查、plang 规则检查全部通过；不带 trace 的标题 2,000 帧仍为 543/543、49 Canvas、356 resources；网页版重新编译通过（wasm 2,923,233 字节）。
+回归：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项、plang 与时间轴检查全部通过；不带 trace 的标题 2,000 帧仍为 543/543、49 Canvas、356 resources；网页版重新编译通过（wasm 2,944,987 字节）。vspace 的 3 处测试预期按原版改正：frameset 不再报"未实现"而是按原版报缺字段，新增 `frameset = null` 用例，非整数句柄静默返回。
 
 ## 用法
 
@@ -105,7 +115,6 @@ python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/por
 
 ## 下一步
 
-1. vspace：动画关键帧碰撞形状、`get_contact_list`、`feedback_position`，然后实现 `lookup_collisions`/`direction_test`，去掉这两个回放流。
+1. libm 逐位一致（当前的第一处差异）：让宿主的 sin/cos 等与原版 MSVC CRT 完全一致（Linux 宿主可直接加载原版代码，网页版需要静态重编译），然后把 `--ulps` 降回 0。
 2. 绘制：plang 气泡与立绘、`canvas.line`、tilemap 动画图块按时间轴取帧。液体放在最后（原版本身不逐位可复现，见第 21 篇）。
-3. libm 逐位一致：让宿主调用原版的 sin/cos 等实现（Linux 宿主可直接加载原版代码，网页版需要静态重编译），然后把 `--ulps` 降回 0。
-4. 网页版接入 `--trace`/`--replay`。
+3. 网页版接入 `--trace`/`--replay`。

@@ -436,3 +436,5 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第四轮（同日）：plang 剧情脚本 VM（`tools/probe_plang.hpp`，规则见第 23 篇）；`canvas.plot(vm)`、`canvas.line`、`_input_wait_release`、`_system_get_renderfps`、`_gameobject_overload(…, null)`；vspace 两个查询在回放时用录像结果。human-3 对齐到 2,462,824 条（第 2,684 帧，第一段剧情对话），第一处差异是 vspace 的动画碰撞形状。回归全部通过。
 
+第五轮（同日）：vspace 碰撞查询全部实现（`tools/probe_vspace.hpp`，规则见第 24 篇），30 多万次查询与原版一致后去掉了回放流；输入"保持"按 input.avs 原版逻辑重写；trace 增加影子对照。human-3 对齐到 3,288,201 条（第 3,139 帧，第一关战斗中），第一处差异是浮点 3 ULP（libm 累积）。回归全部通过。
+

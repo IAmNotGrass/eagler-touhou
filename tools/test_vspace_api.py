@@ -23,9 +23,12 @@ def main():
  case('space_id_ignored',fixture+'local h=_vspace_regist(o,0x28b,12345);_vspace_commit(h);o.width=0;_vspace_restore(h);if(o.width!=128)throw "third arg";')
  case('thread_shared_host',fixture+'local h=newthread(function(){return _vspace_regist(o,1);}).call();_vspace_commit(h);o.x=0;_vspace_restore(h);if(o.x!=800)throw "thread";')
  case('unregist_during_property_get','local C=class{handle=0;function _get(k){if(k=="x"){::_vspace_unregist(handle);return 5;}if(k=="y")return 6;throw "unknown";}};local o=C();local h=_vspace_regist(o,1);o.handle=h;_vspace_commit(h);_vspace_restore(h);')
- case('frameset_explicitly_unsupported','local h=_vspace_regist({},0x40);_vspace_commit(h);','frameset collision shapes are not implemented')
+ case('frameset_missing_field','local h=_vspace_regist({},0x40);_vspace_commit(h);','"frameset" is not found.')
+ # A frameset that is not a FramePointer clears the sub-shapes (commit 013274e0).
+ case('frameset_null','local h=_vspace_regist({frameset=null},0x40);_vspace_commit(h);if(_vspace_lookup_collisions(h))throw "contacts";')
  case('bad_regist_args','_vspace_regist({});','_vspace_regist(object, flags')
- case('bad_handle_type','_vspace_commit("wrong");','handle must be an integer')
+ # The native reads the handle with a default of 0, finds no entity and returns.
+ case('bad_handle_type','_vspace_commit("wrong");')
  case('bad_commit_args','_vspace_commit();','requires one handle')
  case('bad_numeric_property','_vspace_commit(_vspace_regist({x="bad",y=0},1));','integer property required: x')
  case('many_entities',fixture+'local hs=[];for(local i=0;i<1024;++i){local h=_vspace_regist(clone o,0x28b);_vspace_commit(h);hs.append(h);}foreach(h in hs)_vspace_unregist(h);')

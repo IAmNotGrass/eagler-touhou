@@ -368,11 +368,11 @@ def compare(a, b, until=None, context=6, port=False, ulps=0):
 
 
 # Natives whose recorded results a replay feeds back: the audio clock and liquid
-# queries (both sides), and vspace queries the port does not implement yet
-# (port only; the recorder ignores stream names it does not know).
+# queries. A port-only entry is possible too (the recorder ignores stream names
+# it does not know); the port then counts disagreements ("SHADOW" lines).
 STREAM_NATIVES = {'_audio_get_position', '_audio_get_freqamount', '_audio_get_looptimes',
                   '_liquid_hitcount', '_liquid_hittest', '_liquid_get_dynamiccount', '_liquid_get_staticcount',
-                  '_liquid_kill', '_vspace_lookup_collisions', '_vspace_direction_test'}
+                  '_liquid_kill'}
 
 
 def runs(frames):

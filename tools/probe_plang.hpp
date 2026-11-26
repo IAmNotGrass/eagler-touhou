@@ -515,10 +515,13 @@ inline int ext_row(Ext &ext, const char *text, std::vector<std::string> &argv) {
 // lang_squirrel 05dedf20: the code runs on a new thread of the main VM with
 // the root table as `this`; a thread left suspended becomes a task woken once
 // per step until it finishes.
+// Set while the VM closes: instances (and their tasks) are released after the
+// VM's reference table is gone, so tasks must not release their threads then.
+inline bool &closing() { static bool c = false; return c; }
 struct SqTask : Task {
     HSQUIRRELVM main, thread; HSQOBJECT handle;
     SqTask(HSQUIRRELVM m, HSQUIRRELVM t, HSQOBJECT h) : main(m), thread(t), handle(h) {}
-    ~SqTask() override { sq_release(main, &handle); }
+    ~SqTask() override { if (!closing()) sq_release(main, &handle); }
     int step() override {
         if (sq_getvmstate(thread) != SQ_VMSTATE_SUSPENDED) return 0;
         if (SQ_FAILED(sq_wakeupvm(thread, SQFalse, SQFalse, SQFalse, SQFalse))) return E_FAIL;

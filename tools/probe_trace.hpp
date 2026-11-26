@@ -54,6 +54,10 @@ struct State {
     bool held[256] = {};
     bool unfocused = false;
     std::unordered_map<std::string, Stream> streams;
+    // Shadow check: for natives the host implements, the recorded result still
+    // wins, but each disagreement with the host's own result is counted.
+    struct Shadow { unsigned long long calls = 0, mismatches = 0; unsigned first = 0; };
+    std::map<std::string, Shadow> shadow;
 };
 inline State &state() { static State s; return s; }
 
@@ -77,10 +81,6 @@ inline const std::vector<StreamRule> &stream_rules() {
         {"_liquid_hittest", 'i', 0, false},
         {"_liquid_get_dynamiccount", 'i', 0, false},
         {"_liquid_get_staticcount", 'i', 0, false},
-        // Port-only: the host has no vspace narrow phase yet, so a replay feeds the
-        // original's query results back (the recorder ignores these names).
-        {"_vspace_lookup_collisions", 'b', 0, false},
-        {"_vspace_direction_test", 'i', 0, false},
     };
     return rules;
 }
@@ -168,6 +168,12 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
         auto found = s.streams.find(rule.name);
         if (found != s.streams.end() && found->second.cursor < found->second.bits.size()) {
             Stream &st = found->second;
+            if (rule.type == 'b' || rule.type == 'i') {
+                SQInteger mine = 0; SQBool b = SQFalse;
+                if (sq_gettype(v, -1) == OT_BOOL) { sq_getbool(v, -1, &b); mine = b ? 1 : 0; } else sq_getinteger(v, -1, &mine);
+                auto &sh = s.shadow[rule.name]; ++sh.calls;
+                if ((unsigned)mine != st.bits[st.cursor]) { if (!sh.mismatches) sh.first = s.frame; ++sh.mismatches; }
+            }
             push_override(v, st.types[st.cursor], st.bits[st.cursor]);
             ++st.cursor;
         } else if (rule.pin) push_override(v, rule.type, rule.pinned);
@@ -339,6 +345,8 @@ inline void configure(int argc, char **argv) {
 }
 inline void finish() {
     auto &s = state();
+    for (auto &e : s.shadow)
+        fprintf(stderr, "SHADOW %s calls=%llu mismatches=%llu first_frame=%u\n", e.first.c_str(), e.second.calls, e.second.mismatches, e.second.first);
     if (!s.out) return;
     flush(); fclose(s.out); s.out = nullptr;
 }

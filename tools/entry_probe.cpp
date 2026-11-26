@@ -63,6 +63,7 @@ struct Host {
     std::map<int,std::vector<int>> input_assignments;
     int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     int wait_release[4]={0,0,0,0};
+    int16_t hold_count[32]={},hold_timer[32]={};int hold_frames=0;   // input.avs hold state (pad 1)
     std::vector<int> liquid_statics,liquid_dynamics;
     std::vector<float> liquid_metrics,liquid_activearea,vspace_metrics,vspace_viewport;
     unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true,liquid_paused=false;
@@ -1201,18 +1202,14 @@ static void register_liquid_replay(HSQUIRRELVM v){
     for(auto name:{"_liquid_hitcount","_liquid_kill","_liquid_hittest","_liquid_get_dynamiccount","_liquid_get_staticcount"})reg(v,name,liquid_replay_query);
     printf("LIQUID replay stand-ins registered (results come from the replay streams)\n");
 }
-// Same idea for the vspace narrow phase, which the host does not implement yet:
-// query results come from the replay streams; feedback_position has no result.
-static SQInteger vspace_replay_bool(HSQUIRRELVM v){sq_pushbool(v,SQFalse);return 1;}
 // system.avs: render rate of the frame loop. The host renders every update (60 Hz).
 static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
-static void register_vspace_replay(HSQUIRRELVM v){
-    reg(v,"_vspace_lookup_collisions",vspace_replay_bool);reg(v,"_vspace_direction_test",liquid_replay_query);
-    reg(v,"_vspace_feedback_position",liquid_replay_action);
-    printf("VSPACE replay stand-ins registered (lookup_collisions/direction_test from the replay streams)\n");
-}
-static SQInteger vspace_metrics(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_metrics,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
-static SQInteger vspace_viewport(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_viewport,4)<0)return SQ_ERROR;sq_pushinteger(v,0);return 1;}
+// vspace 013288f0 / 013289d0: integer arguments (floats truncate); world is
+// (width, height, depth, margin), viewport (x, y, width, height).
+static SQInteger vspace_metrics(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_metrics,4)<0)return SQ_ERROR;
+    SQInteger a[4]={0x780,0x438,4,4};for(int i=0;i<4;++i)sq_getinteger(v,i+2,&a[i]);host(v).space.world((int32_t)a[0],(int32_t)a[1],(int32_t)a[2],(int32_t)a[3]);sq_pushinteger(v,0);return 1;}
+static SQInteger vspace_viewport(HSQUIRRELVM v){if(set_metrics(v,host(v).vspace_viewport,4)<0)return SQ_ERROR;
+    SQInteger a[4]={0,0,0,0};for(int i=0;i<4;++i)sq_getinteger(v,i+2,&a[i]);host(v).space.viewport((int32_t)a[0],(int32_t)a[1],(int32_t)a[2],(int32_t)a[3]);sq_pushinteger(v,0);return 1;}
 static SQInteger clear_delayload(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"clear_delayloadstatus()");++host(v).delayload_revision;host(v).delayload_baseline=host(v).resources;host(v).delayload_requests=0;return 0;}
 static SQInteger get_delayload(HSQUIRRELVM v){
     if(sq_gettop(v)!=1)return sq_throwerror(v,"get_delayloadstatus()");
@@ -1274,8 +1271,8 @@ static void write_engine_globals(HSQUIRRELVM v){
     sq_settop(v,top);
 }
 static void update_input(HSQUIRRELVM v){
-    auto &h=host(v);h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
-    auto &replay=th175_trace::state();
+    auto &h=host(v);h.space.frame();h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
+    auto &replay=th175_trace::state();bool downs[32]={};
     for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i]){
         if(replay.replay){if(!replay.unfocused && key>=0 && key<256 && replay.held[key])down=true;continue;}
         SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
@@ -1284,9 +1281,28 @@ static void update_input(HSQUIRRELVM v){
         else if(key==13)scan=SDL_SCANCODE_RETURN;else if(key==8)scan=SDL_SCANCODE_BACKSPACE;else if(key==27)scan=SDL_SCANCODE_ESCAPE;else if(key==32)scan=SDL_SCANCODE_SPACE;
         if(focused && scan>0 && scan<length && keys[scan])down=true;
     }
-        h.input_frames[i]=down?h.input_frames[i]+1:0;int n=h.input_frames[i];h.input_states[i]=n;
-        if(h.input_hold[i] && n>h.hold_max)h.input_states[i]=1+(n-h.hold_max)%5;
+        downs[i]=down;
     }
+    // input.avs 012f1a40: while the hold group is not active in the gameobject
+    // system (e.g. _gameobject_limit_group freezes it), hold-enabled actions
+    // pressed during that time are tracked; when the group is active again, those
+    // held for less than the hold max frames restart their count at 1.
+    bool was_holding=h.hold_frames!=0,holding=false;uint32_t group=(uint32_t)h.hold_group;
+    if((h.objects.active_group()&group)!=group){++h.hold_frames;holding=true;}else h.hold_frames=0;
+    for(int i=0;i<32;i++){
+        int prev=h.input_frames[i];int n=downs[i]?(int)(uint16_t)(prev+1):0;h.input_frames[i]=n;
+        int16_t &held=h.hold_count[i],&timer=h.hold_timer[i];
+        if(holding && h.input_hold[i]){
+            if(n){if(held>=0)++held;}else if(held<0)held=0;
+            if(prev==0 && n){timer=(int16_t)h.hold_max;continue;}
+            if(--timer>0)continue;
+            timer=0;held=0;
+        }else{
+            if(was_holding && held>0)h.input_frames[i]=1;
+            held=-1;
+        }
+    }
+    for(int i=0;i<32;i++)h.input_states[i]=h.input_frames[i];
     write_pads(v,h.input_states);
 }
 static SQInteger system_time(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(SDL_GetTicks()&0x7fffffff));return 1;}
@@ -1374,13 +1390,75 @@ static SQInteger space_regist(HSQUIRRELVM v){try{
 static SQInteger space_handle_call(HSQUIRRELVM v,int operation){try{
     if(sq_gettop(v)!=2)throw std::runtime_error("VSpace operation requires one handle");
     if(operation==0&&sq_gettype(v,2)==OT_NULL)return 0;
-    SQInteger id;if(SQ_FAILED(sq_getinteger(v,2,&id)))throw std::runtime_error("VSpace handle must be an integer");
+    // The native reads the handle with sq_getinteger (default 0); a non-integer is a no-op.
+    SQInteger id=0;if(SQ_FAILED(sq_getinteger(v,2,&id)))return 0;
     if(operation==0)host(v).space.remove((uint32_t)id);else if(operation==1){host(v).space.commit(v,(uint32_t)id);auto e=host(v).space.get(id);if(e&&host(v).space.commits()<=3)printf("VSPACE commit flags=%u pos=%d,%d rect=%d,%d,%d,%d shape=%d mask=%u barrier=%u\n",e->flags,e->x,e->y,e->left,e->top,e->width,e->height,e->shape,e->mask,e->barrier);}else host(v).space.restore(v,(uint32_t)id);return 0;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger space_unregist(HSQUIRRELVM v){return space_handle_call(v,0);}
 static SQInteger space_commit(HSQUIRRELVM v){return space_handle_call(v,1);}
 static SQInteger space_restore(HSQUIRRELVM v){return space_handle_call(v,2);}
-static void close_vm(HSQUIRRELVM v){host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);sq_close(v);}
+// vspace queries (notes/24). Handles are integers; missing optional arguments
+// take the native defaults.
+static uint32_t space_arg(HSQUIRRELVM v,SQInteger i,SQInteger fallback){SQInteger x=fallback;if(i<=sq_gettop(v))sq_getinteger(v,i,&x);return (uint32_t)x;}
+static SQInteger space_lookup(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n<2||n>4)return sq_throwerror(v,"invalid arguments.");
+    bool hit=host(v).space.lookup_collisions(space_arg(v,2,0),space_arg(v,3,-1),space_arg(v,4,-1));sq_pushbool(v,hit?SQTrue:SQFalse);return 1;
+}
+struct ContactList {std::vector<uint32_t> ids;};
+static char contact_list_tag;
+static HSQOBJECT contact_list_class;static bool contact_list_ready=false;
+static SQInteger contact_list_release(SQUserPointer p,SQInteger){delete (ContactList*)p;return 0;}
+// _nexti/_get (01328ce0/01328e10) skip entities without a script object.
+static SQInteger contact_next(HSQUIRRELVM v){
+    SQUserPointer p=nullptr;if(SQ_FAILED(sq_getinstanceup(v,1,&p,&contact_list_tag))||!p)return sq_throwerror(v,"invalid instance");
+    auto &list=*(ContactList*)p;if(list.ids.empty())return 0;
+    SQInteger i=0;if(sq_gettype(v,2)!=OT_NULL){sq_getinteger(v,2,&i);++i;}
+    HSQOBJECT o;for(;i<(SQInteger)list.ids.size();++i)if(host(v).space.script_object(list.ids[i],o)){sq_pushinteger(v,i);return 1;}
+    return 0;
+}
+static SQInteger contact_get(HSQUIRRELVM v){
+    SQUserPointer p=nullptr;if(SQ_FAILED(sq_getinstanceup(v,1,&p,&contact_list_tag))||!p)return sq_throwerror(v,"invalid instance");
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger i=-1;sq_getinteger(v,2,&i);if(i<0)return sq_throwerror(v,"invalid arguments");
+    auto &list=*(ContactList*)p;HSQOBJECT o;
+    for(;i<(SQInteger)list.ids.size();++i)if(host(v).space.script_object(list.ids[i],o)){sq_pushobject(v,o);return 1;}
+    return 0;
+}
+static SQInteger space_contacts(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=2&&n!=3)return sq_throwerror(v,"invalid arguments.");
+    auto *list=new ContactList;for(auto *c:host(v).space.contact_list(space_arg(v,2,0),space_arg(v,3,-1)))list->ids.push_back(c?c->id:0);
+    if(!contact_list_ready){
+        sq_newclass(v,SQFalse);sq_settypetag(v,-1,&contact_list_tag);
+        sq_pushstring(v,"_nexti",-1);sq_newclosure(v,contact_next,0);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_get",-1);sq_newclosure(v,contact_get,0);sq_newslot(v,-3,SQFalse);
+        sq_resetobject(&contact_list_class);sq_getstackobj(v,-1,&contact_list_class);sq_addref(v,&contact_list_class);sq_pop(v,1);contact_list_ready=true;
+    }
+    sq_pushobject(v,contact_list_class);sq_createinstance(v,-1);sq_remove(v,-2);
+    sq_setinstanceup(v,-1,list);sq_setreleasehook(v,-1,contact_list_release);return 1;
+}
+// 01328570: writes the pushed-back position to the entity and to obj.x/obj.y.
+static SQInteger space_feedback(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=2&&n!=3)return sq_throwerror(v,"invalid arguments.");
+    uint32_t id=space_arg(v,2,0);auto *e=host(v).space.get(id);if(!e||!(e->flags&1))return 0;
+    HSQOBJECT o;if(!host(v).space.script_object(id,o))return 0;
+    int32_t x=0,y=0;host(v).space.feedback(id,space_arg(v,3,-1),x,y);host(v).space.move(id,x,y);
+    SQInteger top=sq_gettop(v);sq_pushobject(v,o);
+    sq_pushstring(v,"x",-1);sq_pushinteger(v,x);sq_set(v,-3);sq_pushstring(v,"y",-1);sq_pushinteger(v,y);sq_set(v,-3);
+    sq_settop(v,top);return 0;
+}
+// 01328720: (h, distance, mask[, submask]) or (h, dirs, distance, mask, submask).
+static SQInteger space_direction(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=4&&n!=5&&n!=6)return sq_throwerror(v,"invalid arguments.");
+    SQInteger i=3;uint32_t dirs=0xffffffffu;if(n==6){dirs=space_arg(v,3,-1);i=4;}
+    int32_t distance=(int32_t)space_arg(v,i,1);uint32_t mask=space_arg(v,i+1,0),submask=(n==5||n==6)?space_arg(v,i+2,-1):0xffffffffu;
+    sq_pushinteger(v,(SQInteger)host(v).space.direction_test(space_arg(v,2,0),dirs,distance,mask,submask));return 1;
+}
+static SQInteger space_offscreen(HSQUIRRELVM v){
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments");
+    SQBool on=SQFalse;sq_getbool(v,3,&on);host(v).space.enable_offscreen(space_arg(v,2,0),on==SQTrue);
+    sq_push(v,3);return 1;   // the native returns 1 without pushing: the last argument
+}
+static void close_vm(HSQUIRRELVM v){host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}
 #ifdef __EMSCRIPTEN__
 static std::string browser_scene_label(HSQUIRRELVM v){
     SQInteger top=sq_gettop(v);std::string result;
@@ -1516,8 +1594,15 @@ int main(int argc,char **argv) {
         reg(v,"_composition_create_resource",create_resource);reg(v,"_composition_create_framepointer",create_framepointer);
     }
     if(th175_trace::state().replay && th175_trace::state().streams.count("_liquid_hitcount"))register_liquid_replay(v);
-    if(th175_trace::state().replay && th175_trace::state().streams.count("_vspace_lookup_collisions"))register_vspace_replay(v);
-    if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);}
+    if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);
+        reg(v,"_vspace_lookup_collisions",space_lookup);reg(v,"_vspace_get_contact_list",space_contacts);reg(v,"_vspace_feedback_position",space_feedback);
+        reg(v,"_vspace_direction_test",space_direction);reg(v,"_vspace_enable_offscreen",space_offscreen);
+        // commit flag 0x40: keyframe collisions of the FramePointer in obj.frameset.
+        h.space.frameset_params=[](HSQUIRRELVM vm,SQInteger index)->const probe_animation::Params*{
+            SQUserPointer p=nullptr;if(SQ_FAILED(sq_getinstanceup(vm,index,&p,&render_type_tag))||!p)return nullptr;
+            auto &o=*(RenderMetadata*)p;if(o.kind!="framepointer"||!o.timeline)return nullptr;
+            return o.timeline->params_at(o.timeline->frame_at(o.pointer.tick));
+        };}
     std::string entry=argc>2?argv[2]:"lib/script/boot.nut";
     SQRESULT result=startup?run_startup_config(v):execute(v,normalize(entry),0);
     if(SQ_SUCCEEDED(result) && invoke_main && !startup) {

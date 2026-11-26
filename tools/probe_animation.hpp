@@ -21,6 +21,7 @@ struct Collision {int shape=0;float left=0,top=0,width=0,height=0,angle=0;};
 // One 400-byte native record: set flag, offset.x/y, collision count, 16 collisions.
 struct Params {bool set=false;float offset_x=0,offset_y=0;int count=0;std::array<Collision,16> collisions{};};
 struct Entry {int frame=-1;int duration=0;int start=0;};
+inline Entry entry(int frame,int duration,int start){Entry e;e.frame=frame;e.duration=duration;e.start=start;return e;}
 
 // GIF delay (1/100 s) to 60 Hz ticks, AnimationSet_GIF loader 0f37d3e0:
 // floor(cs*0.6), plus one when converting back to milliseconds does not round-trip.
@@ -59,13 +60,13 @@ struct TimeLine {
         if(index>=0 && entries[index].start==start)return false;
         if(entries.empty()){
             if(start!=0)throw std::runtime_error("timeline: first keyframe must start at 0");
-            entries.push_back({-1,start+duration,0});
+            entries.push_back(entry(-1,start+duration,0));
             if(!params.empty())params[0].set=true;else{Params p;p.set=true;params.push_back(p);}
             length=start+duration;return true;
         }
         if(index!=(int)entries.size()-1)throw std::runtime_error("timeline: keyframe insertion is not implemented");
         entries[index].duration=start-entries[index].start;
-        entries.push_back({-1,duration,start});params.push_back(Params());
+        entries.push_back(entry(-1,duration,start));params.push_back(Params());
         length=start+duration;return true;
     }
     // vtable +0x1c (0f3830a0): durations are recomputed from the starts.

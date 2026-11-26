@@ -32,9 +32,10 @@ python3 -I tools/run_port_oracle.py <名称>
 | --- | --- |
 | 录制器：确定性录制、回放脚本、对照工具 | 完成（第 21 篇） |
 | 移植版 trace 与对照 | 完成（第 22 篇） |
-| human-3（9,004 帧）对齐 | 2,462,824 条一致，到第 2,684 帧（第一关加载和第一段对话）；第一处差异是 vspace 的动画碰撞形状 |
+| human-3（9,004 帧）对齐 | 3,288,201 条一致，到第 3,139 帧（第一关战斗中）；第一处差异是浮点 3 ULP（libm） |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
-| vspace 碰撞 | 下一步 |
+| vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
+| libm 逐位一致 | 下一步 |
 
 ## 待办（按顺序）
 
@@ -42,7 +43,7 @@ python3 -I tools/run_port_oracle.py <名称>
 
 完成标准：human-3 全部 9,004 帧没有差异，然后换下一份录像。
 
-1. **vspace 碰撞**（vspace.avs）。当前第一处差异：`_vspace_commit` 遇到碰撞形状来自动画关键帧的对象（GIF `.ini` 的 collision 参数，`probe_animation.hpp` 已解析，见第 22 篇第 17 项）。然后是 `get_contact_list`（返回实例）、`feedback_position`。`lookup_collisions` 和 `direction_test` 目前在回放时用录像结果代替（第 22 篇第 28 项），实现后从 `rectrace.py` 的 `STREAM_NATIVES` 和宿主里去掉。
+1. **libm 逐位一致**（当前第一处差异）。宿主的 sin/cos 等与原版 MSVC CRT 差 1 ULP，每帧累积后在第 3,139 帧放大到 3 ULP。方案：Linux 宿主直接加载并调用原版 lang_squirrel 里的数学函数（纯函数，只读 .rdata 表），网页版用静态重编译同一段代码；做完把 `run_port_oracle.py` 的 `--ulps` 降到 0。原 C 项的内容并入这里。
 2. 绘制：plang 气泡和立绘（`canvas.plot(vm)` 目前只排队不画）、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不影响脚本对照，但影响画面，需要截图对照。
 3. 液体：真正的实现，并查明原版为什么不能逐位复现（第 21 篇）。在此之前回放时用录像里的查询结果。
 
@@ -52,8 +53,7 @@ python3 -I tools/run_port_oracle.py <名称>
 
 ### C. 精度
 
-- libm 逐位一致：宿主改用原版的 sin/cos 等实现，然后把 `--ulps` 降到 0。
-- 查清音频那几串调用为什么会换顺序（目前推测是遍历以对象为键的表）。
+- 查清音频和 `setposition` 那几串调用为什么会换顺序（推测是遍历以对象为键的表，顺序随堆地址变化）。
 
 ### D. 网页版
 
@@ -78,4 +78,5 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/21-oracle-recorder.md`：录制器、确定性固定项、录像格式。
 - `notes/22-port-trace.md`：宿主 trace、比较规则、每一轮发现的差异、当前结果和回归命令。
 - `notes/23-plang-vm.md`：剧情脚本 VM 的格式与执行规则。
+- `notes/24-vspace.md`：碰撞空间（几何、形状测试、四叉树顺序、推回、方向探测），以及"影子对照"的做法：先用录像结果驱动、统计宿主结果的不一致，降到 0 再切换。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。

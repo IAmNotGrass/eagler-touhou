@@ -1,5 +1,10 @@
 // Run original commit/restore wrappers and entity setters against the pinned VM.
 // The table-slot cache and quadtree unlink are adapters; no game process runs.
+// Standard headers first: sqpcheader.h defines a `type` macro.
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
 #include "sqpcheader.h"
 #include "sqvm.h"
 #include "probe_vspace.hpp"

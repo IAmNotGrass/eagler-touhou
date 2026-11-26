@@ -50,7 +50,7 @@ python3 -I tools/run_recorder.py mash-a --frames 4600 --input work/oracle/inputs
 python3 -I tools/rectrace.py compare work/oracle/runs/mash-a/trace.bin work/oracle/runs/mash-b/trace.bin
 ```
 
-移植版宿主可以用同一份录像回放并输出同格式 trace（`tools/probe_trace.hpp`），用 `python3 -I tools/run_port_oracle.py human-3` 和原版逐条对照。目前 2,462,824 条一致（开场到第一关的第一段剧情对话），第一处差异是 vspace 的动画碰撞形状。详见[第 22 篇](notes/22-port-trace.md)。
+移植版宿主可以用同一份录像回放并输出同格式 trace（`tools/probe_trace.hpp`），用 `python3 -I tools/run_port_oracle.py human-3` 和原版逐条对照。目前 3,288,201 条一致（开场到第一关战斗中），第一处差异是浮点运算差 3 ULP（宿主的 libm 与原版不同）。详见[第 22 篇](notes/22-port-trace.md)。
 
 ## 验证
 
@@ -79,6 +79,7 @@ python3 -I tools/run_finder_checks.py
 - [原版录制器与确定性对照](notes/21-oracle-recorder.md)
 - [移植版 trace 与原版逐条对照](notes/22-port-trace.md)
 - [plang 剧情脚本 VM](notes/23-plang-vm.md)
+- [vspace 碰撞空间](notes/24-vspace.md)
 - [移植计划与待办（接手先读）](PLAN.md)
 
 浏览器验收工具为 `tools/test_web_probe.mjs`；构建使用项目内 Emscripten 7.0.1，详情见第 15 篇笔记。
