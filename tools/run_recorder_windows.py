@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Run the original th175 natively on Windows with th175rec.dll injected.
+"""Run the original th175 natively on Windows through th175rec.exe.
 
-Windows counterpart of tools/run_recorder.py (which drives Proton on Linux),
-for the launcher that takes its options from TH175REC_* environment variables
-(notes/21). The game runs from an isolated folder, work/oracle/game-win:
-game.exe and steam_api.dll are copied from the Steam install, data.cga and
-data.cgb are NTFS hard links (copies when the repo is on another volume), and
-save.dat/system.dat come from the fixture folder. The Steam folder is only
-read. Results go to work/oracle/runs/<label>/.
+Windows counterpart of tools/run_recorder.py (which goes through Proton on
+Linux) and passes the launcher the same command line (notes/25). The game runs
+from an isolated folder, work/oracle/game-win: game.exe and steam_api.dll are
+copied from the Steam install, data.cga and data.cgb are NTFS hard links
+(copies when the repo is on another volume), and save.dat/system.dat come from
+the fixture folder (required when recording; a playback reads and writes the
+save embedded in the replay, under game-win/replays/playback). The Steam folder is
+only read. Results go to work/oracle/runs/<label>/.
 
-  python -I tools/run_recorder_windows.py win-a --input share/human-3/input.txt --frames 9005
+  python -I tools/run_recorder_windows.py win-a --play share/human-3/human-3.th175r
 """
 import argparse
 import hashlib
@@ -58,11 +59,14 @@ def prepare(game, game_dir, fixture):
         if dst.exists():
             dst.unlink()
         try:
-            os.link(src, dst)   # the game only reads the archives
+            os.link(src, dst)   # the game and the launcher only read the archives
         except OSError:
             shutil.copy2(src, dst)
     for name in SAVES:
-        shutil.copy2(fixture / name, game_dir / name)
+        if fixture is not None:
+            shutil.copy2(fixture / name, game_dir / name)
+        elif (game_dir / name).exists():
+            (game_dir / name).unlink()
     for name in ('th175rec.exe', 'th175rec.dll'):
         shutil.copy2(BUILD / name, game_dir / name)
     log = game_dir / 'game.exe.log'
@@ -76,12 +80,16 @@ def main():
     ap.add_argument('--game', type=Path, default=Path(os.environ.get('TH175_GAME', DEFAULT_GAME)),
                     help='Steam install of th175 (default: %(default)s, or TH175_GAME)')
     ap.add_argument('--fixture', type=Path, default=ORACLE / 'fixture',
-                    help='folder with the save.dat and system.dat every run starts from')
+                    help='folder with the save.dat and system.dat a recording starts from (optional with --play)')
+    ap.add_argument('--play', type=Path, help='play back a .th175r replay')
     ap.add_argument('--frames', type=int, default=0,
-                    help='stop when frame N starts: frames 0..N-1 run in full (0 = run until closed)')
-    ap.add_argument('--input', type=Path, help='input script from tools/rectrace.py input (synthetic input)')
-    ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
+                    help='stop when frame N starts (0 = the replay length, or until the window is closed)')
+    ap.add_argument('--input', type=Path, help='synthetic key script (tools/rectrace.py input)')
+    ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
+    ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (logs still go to the run folder)')
+    ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
+    ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     args = ap.parse_args()
 
     if os.name != 'nt':
@@ -94,30 +102,40 @@ def main():
     for name in COPIED + LINKED:
         if not (args.game / name).exists():
             sys.exit(f'missing {args.game / name}; pass --game <th175 folder>')
-    for name in SAVES:
-        if not (args.fixture / name).exists():
-            sys.exit(f'missing {args.fixture / name}; the save fixture is not in the repo (WINDOWS-CHECK.md)')
+    fixture = args.fixture if all((args.fixture / name).exists() for name in SAVES) else None
+    if fixture is None and not args.play:
+        sys.exit(f'missing {args.fixture}/save.dat or system.dat: a recording starts from a save fixture')
 
     game_dir = ORACLE / 'game-win'
-    prepare(args.game, game_dir, args.fixture)
+    prepare(args.game, game_dir, fixture)
     run_dir = ORACLE / 'runs' / args.label
     if run_dir.exists():
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
 
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('TH175REC_')}
-    env.update({
-        'TH175REC_DIR': str(run_dir.resolve()),
-        'TH175REC_FRAMES': str(args.frames),
-        'TH175REC_NOSTEAM': '0' if args.steam else '1',
-    })
+    opts = ['--batch']
+    if args.frames:
+        opts += ['--frames', str(args.frames)]
+    if args.play:
+        opts += ['--play', str(args.play.resolve())]
+    opts += ['--log-dir' if args.no_trace else '--trace', str(run_dir.resolve())]
+    if args.no_record:
+        opts.append('--no-record')
+    else:
+        opts += ['--record', str((run_dir / 'replay.th175r').resolve())]
     if args.input:
         shutil.copy2(args.input, run_dir / 'input.txt')
-        env['TH175REC_INPUT'] = str((run_dir / 'input.txt').resolve())
+        opts += ['--input', str((run_dir / 'input.txt').resolve())]
+    if args.pins:
+        opts += ['--pins', args.pins]
+    if args.steam:
+        opts.append('--steam')
+    (run_dir / 'launcher-args.txt').write_text(' '.join(opts) + '\n')
 
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('TH175REC_')}
     started = time.time()
     with open(run_dir / 'launcher-stdout.log', 'wb') as log:
-        proc = subprocess.Popen([str(game_dir / 'th175rec.exe')], cwd=game_dir, env=env,
+        proc = subprocess.Popen([str(game_dir / 'th175rec.exe')] + opts, cwd=game_dir, env=env,
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
             code = proc.wait(timeout=args.timeout)
@@ -129,14 +147,15 @@ def main():
     if (game_dir / 'game.exe.log').exists():
         shutil.copy2(game_dir / 'game.exe.log', run_dir / 'game.exe.log')
     print(f'{args.label}: exit {code} after {time.time() - started:.1f}s -> {run_dir}')
-    for name in ('launcher-stdout.log', 'launcher.log', 'recorder.log'):
+    for name in ('launcher-stdout.log', 'launcher.log', 'recorder.log', 'status.txt'):
         p = run_dir / name
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    trace = run_dir / 'trace.bin'
-    if trace.exists():
-        print(f'trace.bin {trace.stat().st_size} bytes')
+    for name in ('trace.bin', 'replay.th175r'):
+        f = run_dir / name
+        if f.exists():
+            print(f'{name} {f.stat().st_size} bytes')
 
 
 if __name__ == '__main__':
