@@ -44,6 +44,8 @@ SDL_AUDIO_DRIVER=dummy python3 -I tools/run_entry_probe.py --mode sdl --main --f
 
 原版没有录像，用 `tools/recorder/` 在 Proton 下注入录制器作为行为基准：记录脚本与原生函数之间的全部往来，固定加载、跳帧、时钟、帧率、窗口尺寸、随机种子和输入。同一输入跑两次，4,600 帧（含教程关碰撞与液体）的 3,906,105 条脚本记录逐条一致。详见[第 21 篇](notes/21-oracle-recorder.md)。
 
+录制器同时是给玩家用的录像 mod：把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，直接运行就录制，把 `.th175r` 录像拖到 exe 上就回放，不需要 Python 和 Steam 客户端。录像带游戏版本、起始存档和同步哈希，2 分 30 秒约 9 KB。`python3 -I tools/build_recorder.py --dist` 生成玩家下载的 zip。详见[第 25 篇](notes/25-replay-mod.md)。
+
 ```bash
 python3 -I tools/build_recorder.py
 python3 -I tools/run_recorder.py mash-a --frames 4600 --input work/oracle/inputs/story-mash.txt
@@ -80,6 +82,7 @@ python3 -I tools/run_finder_checks.py
 - [移植版 trace 与原版逐条对照](notes/22-port-trace.md)
 - [plang 剧情脚本 VM](notes/23-plang-vm.md)
 - [vspace 碰撞空间](notes/24-vspace.md)
+- [录像 mod](notes/25-replay-mod.md)
 - [移植计划与待办（接手先读）](PLAN.md)
 
 浏览器验收工具为 `tools/test_web_probe.mjs`；构建使用项目内 Emscripten 7.0.1，详情见第 15 篇笔记。

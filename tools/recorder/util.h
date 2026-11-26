@@ -43,9 +43,8 @@ static void fb_uint(fmtbuf *b, unsigned v, unsigned base, int width, char pad) {
     while (k < width) t[k++] = pad;
     while (k) fb_put(b, t[--k]);
 }
-static unsigned fmt(char *out, unsigned cap, const char *f, ...) {
+static unsigned vfmt(char *out, unsigned cap, const char *f, __builtin_va_list ap) {
     fmtbuf b = { out, cap, 0 };
-    __builtin_va_list ap; __builtin_va_start(ap, f);
     for (; *f; ++f) {
         if (*f != '%') { fb_put(&b, *f); continue; }
         ++f; int width = 0; char pad = ' ';
@@ -61,7 +60,12 @@ static unsigned fmt(char *out, unsigned cap, const char *f, ...) {
         default: fb_put(&b, *f); break;
         }
     }
-    __builtin_va_end(ap);
     if (cap) out[b.n < cap ? b.n : cap - 1] = 0;
     return b.n < cap ? b.n : cap - 1;
+}
+static unsigned fmt(char *out, unsigned cap, const char *f, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, f);
+    unsigned n = vfmt(out, cap, f, ap);
+    __builtin_va_end(ap);
+    return n;
 }

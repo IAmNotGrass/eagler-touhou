@@ -4,7 +4,12 @@
 The game runs from an isolated directory (work/oracle/game) whose game.exe,
 data.cga, data.cgb and steam_api.dll are symlinks to the Steam install. Every
 run starts from the same save.dat/system.dat fixture, so the Steam copies are
-never written. Results go to work/oracle/runs/<label>/."""
+never written. Results go to work/oracle/runs/<label>/: trace.bin (unless
+--no-trace), replay.th175r (unless --no-record), logs and status.txt.
+
+The launcher gets the same command line a Windows player would use
+(notes/25-replay-mod.md); --player runs it with no developer options at all,
+so the replay lands in work/oracle/game/replays/."""
 import argparse
 import os
 import shutil
@@ -61,6 +66,12 @@ def main():
     ap.add_argument('--frames', type=int, default=0, help='terminate after N frames (0 = run until closed)')
     ap.add_argument('--input', type=Path, help='synthetic key script: "<frame> <key> [hold]" per line')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
+    ap.add_argument('--play', type=Path, help='play back a .th175r replay')
+    ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
+    ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (player mode, logs still in the run folder)')
+    ap.add_argument('--player', action='store_true',
+                    help='launch exactly as a player would (only --batch and --play/--frames): replays go to game/replays')
+    ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
@@ -83,28 +94,39 @@ def main():
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
 
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('TH175REC_')}
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),
         'SteamAppId': APPID,
         'SteamGameId': APPID,
-        'TH175REC_DIR': winpath(run_dir),
-        'TH175REC_FRAMES': str(args.frames),
-        'TH175REC_NOSTEAM': '0' if args.steam else '1',
     })
-    if args.input:
-        shutil.copy2(args.input, run_dir / 'input.txt')
-        env['TH175REC_INPUT'] = winpath(run_dir / 'input.txt')
-    else:
-        env.pop('TH175REC_INPUT', None)
+    opts = ['--batch']
+    if args.frames:
+        opts += ['--frames', str(args.frames)]
+    if args.play:
+        opts += ['--play', winpath(args.play)]
+    if not args.player:
+        opts += ['--log-dir' if args.no_trace else '--trace', winpath(run_dir)]
+        if args.no_record:
+            opts.append('--no-record')
+        else:
+            opts += ['--record', winpath(run_dir / 'replay.th175r')]
+        if args.input:
+            shutil.copy2(args.input, run_dir / 'input.txt')
+            opts += ['--input', winpath(run_dir / 'input.txt')]
+        if args.pins:
+            opts += ['--pins', args.pins]
+        if args.steam:
+            opts.append('--steam')
+    (run_dir / 'launcher-args.txt').write_text(' '.join(opts) + '\n')
 
     started = time.time()
     with open(run_dir / 'proton.log', 'wb') as log:
-        exe = './game.exe' if args.no_inject else './th175rec.exe'
-        cmd = [str(PROTON), 'run', exe]
+        exe = ['./game.exe'] if args.no_inject else ['./th175rec.exe'] + opts
+        cmd = [str(PROTON), 'run'] + exe
         if not args.no_container:
-            cmd = [str(RUNTIME), '--verb=waitforexitandrun', '--', str(PROTON), 'waitforexitandrun', exe]
+            cmd = [str(RUNTIME), '--verb=waitforexitandrun', '--', str(PROTON), 'waitforexitandrun'] + exe
         proc = subprocess.Popen(cmd, cwd=game_dir, env=env,
                                 stdout=log, stderr=subprocess.STDOUT)
         shots = sorted(args.screenshot)
@@ -128,15 +150,21 @@ def main():
         subprocess.run(['kill', pid])
     if (game_dir / 'game.exe.log').exists():
         shutil.copy2(game_dir / 'game.exe.log', run_dir / 'game.exe.log')
+    log_dir = game_dir / 'replays' if args.player else run_dir
+    if args.player and log_dir.exists():
+        for name in ('launcher.log', 'recorder.log', 'status.txt'):
+            if (log_dir / name).exists():
+                shutil.copy2(log_dir / name, run_dir / name)
     print(f'{args.label}: exit {code} after {time.time() - started:.1f}s -> {run_dir}')
-    for name in ('launcher.log', 'recorder.log'):
+    for name in ('launcher.log', 'recorder.log', 'status.txt'):
         p = run_dir / name
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    trace = run_dir / 'trace.bin'
-    if trace.exists():
-        print(f'trace.bin {trace.stat().st_size} bytes')
+    for name in ('trace.bin', 'replay.th175r'):
+        f = run_dir / name
+        if f.exists():
+            print(f'{name} {f.stat().st_size} bytes')
 
 
 if __name__ == '__main__':

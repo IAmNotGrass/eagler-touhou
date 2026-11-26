@@ -1,0 +1,151 @@
+# 25 · 录像 mod（玩家用的录制与回放）
+
+2026-11-26。原版没有录像。第 21 篇的录制器已经能让同样的输入得到逐条一致的脚本 trace，本篇把它做成玩家可以直接用的录像 mod：玩的时候自动录下一个很小的录像文件，把录像文件拖到启动器上就能回放。录像同时可以拿回来做对照：`rectrace.py replay-input` 把它转成输入脚本，在本地重跑原版就能得到完整 trace（PLAN.md E）。
+
+游戏本身不改。`th175rec.exe` 启动原版 `game.exe` 并注入 `th175rec.dll`，固定规则与第 21 篇相同。只有原版模式下录的录像能用来验证反编译；在 mod 新增模式里录的录像只能验证 mod 自己。
+
+## 组成
+
+| 文件 | 作用 |
+| --- | --- |
+| `tools/recorder/launcher.c` | `th175rec.exe`：解析命令行、计算游戏版本哈希、检查录像、准备回放用的存档副本、启动并注入、结束后报告 |
+| `tools/recorder/recorder.c` | `th175rec.dll`：固定规则、trace、录制时捕获输入和结果流、回放时送回、同步哈希、存档重定向、DirectInput 手柄过滤 |
+| `tools/recorder/replay.h` | 录像格式常量、读写辅助、CRC-32、SHA-256，启动器和 DLL 共用 |
+| `tools/build_recorder.py` | 构建；`--dist` 打包玩家下载 `work/recorder/dist/th175-replay-mod.zip`（两个二进制和 README.txt） |
+| `tools/run_recorder.py` | Linux 下经 Proton 和 Steam Linux Runtime 容器运行，传给启动器的命令行与 Windows 玩家相同 |
+| `tools/rectrace.py` | `replay-info`（检查并显示录像）、`replay-from-trace`（由 trace 生成录像）、`replay-input`（录像转输入脚本）、`replay-diff`（比较两份录像的内容） |
+
+## 用法
+
+玩家（Windows，不需要 Python，也不需要 Steam 在运行）：
+
+1. 把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，和 `game.exe` 放在一起。
+2. **录制**：用 `th175rec.exe` 代替 `game.exe` 启动，正常游玩。关闭游戏后录像保存在 `replays\th175_<日期>_<时间>.th175r`。游戏运行中每 3,600 帧（约 1 分钟）重写一次录像，游戏崩溃时也能留下到最近一次的内容，文件标记为 partial。
+3. **回放**：把 `.th175r` 拖到 `th175rec.exe` 上，或者 `th175rec.exe 文件.th175r`。游戏按录像运行，到录像最后一帧自动关闭，然后弹窗报告结果。版本或存档不对时直接弹窗拒绝，不启动游戏。
+
+回放期间真实键盘和手柄不起作用，关窗口可以随时退出。回放使用录像自带的存档副本，玩家自己的存档不会被读写。
+
+开发者选项（`th175rec.exe --help`）：`--trace 目录` 写完整 trace 和日志，`--record 文件`、`--no-record`、`--play 文件`、`--frames N`、`--input 脚本`、`--pins 十六进制`、`--steam`、`--game-dir`、`--log-dir`、`--batch`（不弹窗）。回放时可以同时 `--record`，把回放重新录一遍，用来检查录制和回放是否互逆。
+
+Linux 下照旧用 `run_recorder.py`，默认同时写 trace 和录像：
+
+```bash
+python3 -I tools/build_recorder.py              # --dist 同时打包玩家下载
+python3 -I tools/run_recorder.py human-4         # 玩到关窗：runs/human-4/trace.bin 和 replay.th175r
+python3 -I tools/run_recorder.py human-4-play --play work/oracle/runs/human-4/replay.th175r
+python3 -I tools/run_recorder.py p1 --player     # 和玩家完全一样的命令行，录像在 work/oracle/game/replays/
+python3 -I tools/rectrace.py replay-info work/oracle/runs/human-4/replay.th175r --game-dir ~/.local/share/Steam/steamapps/common/th175
+python3 -I tools/rectrace.py replay-from-trace work/oracle/runs/human-3/trace.bin work/oracle/replays/human-3.th175r
+python3 -I tools/rectrace.py replay-input work/oracle/replays/human-3.th175r work/oracle/inputs/human-3-from-replay.txt
+python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
+```
+
+`--no-trace` 只写录像和日志；其他选项见第 21 篇。
+
+## 文件格式
+
+`TH175RPL` + u32 格式版本（1），后面是块：u32 标签（4 个 ASCII 字符）、u32 长度、内容。不认识的块跳过。最后一块是 `END `，内容是它之前所有字节的 CRC-32。整数小端；var 是无符号 LEB128；str 是 u16 长度 + 字节。`replay.h` 的文件头注释与这里一致。
+
+| 块 | 内容 |
+| --- | --- |
+| `INFO` | u32 录制器版本、u32 固定规则（下表）、u32 帧数、u32 标志、6×u16 开始录制的本地时间（年月日时分秒） |
+| `GAME` | u32 个数，每项 str 文件名、u64 大小、32 字节 SHA-256：`game.exe`、`data.cga`、`data.cgb` |
+| `SAVE` | u32 个数，每项 str 文件名、u32 大小（`0xFFFFFFFF` 表示文件不存在）、32 字节 SHA-256、u8 是否内嵌、内嵌时的文件内容：`save.dat`、`system.dat` |
+| `KEYS` | u32 个数，每项 var 起始帧与上一项之差、var 键（虚拟键码 0–255，`0x100` 表示游戏窗口不在前台）、var 持续帧数；按起始帧排序 |
+| `PADS` | u32 个数，每项 var 帧与上一项之差、u8 槽位 \| 已连接时 `0x80`、已连接时 16 字节 `XINPUT_STATE`。状态保持到同一槽位的下一项；四个槽位开始时都未连接 |
+| `STRM` | 每个原生函数一块：str 名字、u32 调用次数、u32 段数，每段 var 重复次数、u8 类型、值。类型 `i` zigzag var，`f` u32 浮点位，`b` u8，`s` str，`n` null，`k` 保留游戏自己的结果（不是普通值） |
+| `SYNC` | u32 间隔（60）、u32 个数、每间隔一个 u32 同步哈希 |
+| `END ` | u32 CRC-32 |
+
+标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）。
+
+游戏版本用 `game.exe`、`data.cga`、`data.cgb` 的 SHA-256 表示。22 个 `.avs` 插件不在磁盘上，它们在 `game.exe` 的内嵌包里，`game.exe` 的哈希已经覆盖；脚本字节码在 `data.cga`。启动器每次启动都计算这三个哈希（共 3.6 亿字节，这台机器在 Wine 下约 2.4 秒）。
+
+体积：`human-3`（9,004 帧，2 分 30 秒，键盘）转换后 8,781 字节；同样内容的文本输入脚本是 129,973 字节，完整 trace 2.65 亿字节。多数空间是液体查询结果（5,043 个值）。`_system_is_fullscreen` 每帧一次，按段压缩后只占几个字节。
+
+## 固定规则
+
+录像按录制时的固定规则回放（`INFO` 里的位），启动器的 `--pins` 只影响新录制。默认全开（`0xFF`）。
+
+| 位 | 名字 | 内容（详见第 21 篇） |
+| --- | --- | --- |
+| `0x01` | loads | composition 加载就地同步执行，等待 delayload 落定，加载状态按规范值回报 |
+| `0x02` | clock | `_system_get_time` = 1000000 + 帧号 × 1000 / 60 |
+| `0x04` | fps | 更新/渲染帧率固定 60 |
+| `0x08` | random | random.avs 的 QPC 按帧号给值 |
+| `0x10` | globals | `::is_skipframe` 为 false，窗口尺寸 1280×720 / 1920×1080 |
+| `0x20` | cursor | 录制时光标读数也是 0（回放本来就是 0） |
+| `0x40` | nodinput | DirectInput 游戏控制器对 input.avs 不可见 |
+| `0x80` | audio | 合成运行中没有录制值的音频流用固定值 |
+
+旧的 `TH175REC_SETTLE=0` 仍然等于关掉前五项和 audio。
+
+## 录下什么
+
+都在 DLL 里捕获，不需要 trace；规则与 `rectrace.py input` 从 trace 推出输入脚本的规则相同，所以两条路得到同一个文件（见验证）。
+
+- **键盘**：任何模块的 `GetAsyncKeyState`/`GetKeyState` 读到按下，就算这一帧按着；input.avs 本帧已经看到别的窗口在前台时不算。连续的帧合并为一段。
+- **窗口焦点**：input.avs 的 `GetForegroundWindow` 返回的不是游戏窗口，这一帧记为 `0x100` 段。回放时按段返回游戏窗口或 null，玩家切走窗口不影响回放。
+- **手柄**：input.avs 每帧轮询 XInput 四个槽位，四个都录，取每帧第一次读到的状态，只记变化。旧输入脚本只有槽位 0（`PAD`）；`PAD1`–`PAD3` 是新增的行，端口宿主会忽略这些行。
+- **结果流**：下列原生函数的结果按调用顺序录下，回放时送回。
+
+| 原生函数 | 原因 |
+| --- | --- |
+| `_audio_get_position`、`_audio_get_freqamount`、`_audio_get_looptimes`、`_audio_is_playing`、`is_playing` | 跟随真实音频时钟 |
+| `_liquid_hitcount`、`_liquid_kill`、`_liquid_hittest`、`_liquid_get_dynamiccount`、`_liquid_get_staticcount` | 液体内部状态在多次运行之间不逐位一致（第 21 篇） |
+| `_system_get_systemmetrics` | 显示器尺寸（这台机器 3120×2080），换一台电脑就不同 |
+| `_system_is_fullscreen` | 真实窗口状态 |
+| `_system_get_fileattributes`、`_system_get_fileattributesraw` | 文件系统属性（脚本查询 `system.dat`） |
+| `_system_get_env`、`_input_get_devicename` | 环境变量、设备名 |
+| `_input_get_char`、`_keybuffer_getchar`、`_keybuffer_getevent` | 文字输入走窗口消息，不经过按键读取 |
+
+`human-3` 里实际调用过的环境类原生函数只有 `_system_get_systemmetrics`（2 次）、`_system_is_fullscreen`（每帧 1 次）、`_system_get_fileattributesraw`（1 次）。`_system_find_file`/`_find_next`/`_get_filename` 只列包内的 `data/` 目录，由游戏版本决定，不录。
+
+- **同步哈希**：每个原生函数返回时，把原生函数编号、返回码和返回值（对象只取类型，`_vspace_regist` 返回的堆指针句柄不取值）按 32 位字做 FNV-1a，每 60 帧存一个。回放时逐个比较，第一处不同的区间写进日志和 `status.txt`，启动器弹窗告诉玩家从哪一帧开始不同步。`rectrace.py` 能从 trace 算出同样的哈希，所以由 trace 转换的录像也带同步检查。
+
+## 回放
+
+启动器先读整份录像并检查：魔数、版本、CRC、`GAME` 三个文件的大小和哈希与本地一致、`SAVE` 内嵌副本与自己的哈希一致（只有哈希、没有内嵌副本的录像要求本地存档相同）。任一不符就拒绝，不启动游戏。然后把起始存档写到 `replays\playback\`，DLL 把游戏对 `save.dat`/`system.dat`（以及以它们开头的文件名）的 `CreateFileA/W`、`DeleteFileA/W`、`MoveFileA`/`MoveFileExW`、`GetFileAttributesA/W/ExW` 改到这个目录。存档由内核的文件接口（game.exe）读写，lang_squirrel 和 system.avs 也直接查属性；`human-3` 回放中改写了 11 次（启动时读取 6 次，游玩中写存档 5 次），全是这两个文件名本身，没有见到临时文件名。
+
+回放到录像的帧数自动结束（`--frames` 可以改）。录像末尾就是录制时关窗的那一帧，和第 21 篇用 `--frames <录制帧数>` 回放相同。
+
+## Windows 原生启动
+
+`run_recorder.py` 只是在 Linux 上替玩家准备 Proton 环境，其余都在启动器里：
+
+- 启动器所在目录就是游戏目录（`--game-dir` 可改），先把命令行里的路径转成绝对路径，再切换当前目录，所以拖放或从别的目录启动都可以。
+- `game.exe` 带 DYNAMICBASE 和重定位表，Windows 下不一定装在 `0x400000`。启动器从初始线程的 ebx 取 PEB，PEB+8 是映像基址；DLL 一直按 `GetModuleHandle(NULL)` 的基址算偏移。Wine 下读到的仍是 `0x400000`。
+- 默认替换 steam_api.avs（第 21 篇），并在没有设置时设 `SteamAppId`/`SteamGameId` = 1440500，Steam 不运行也能启动。
+- 不带参数且已经设置 `TH175REC_DIR` 时，启动器保持第 21 篇的环境变量接口：变量原样传给 DLL，游戏从当前目录启动，`TH175REC_TRACE` 未设置时写 trace。`run_recorder_windows.py` 这类按旧接口写的脚本不用改。在 Linux 下按这种方式重跑 600 帧，trace 与 `smoke-rec` 382,906 条一致。
+- 只用 kernel32 和 user32（`MessageBoxW`），不依赖 C 运行库。构建在 Linux 和 Windows 上相同：clang `--target=i686-pc-windows-msvc`、lld、llvm-dlltool（Windows 装 LLVM 即可）。`--dist` 生成玩家下载的 zip。
+
+Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启动器、同一份命令行在 Proton 下已验证，Windows 特有的部分是 ASLR 基址和没有 Steam 时的启动，代码已处理。
+
+## 验证结果
+
+全部在 Proton + Steam Linux Runtime 容器下运行，启动器命令行与 Windows 玩家相同（`run_recorder.py` 把选项原样传给 `th175rec.exe`）。
+
+| 运行 | 内容 | 结果 |
+| --- | --- | --- |
+| `smoke-rec` → `smoke-play-a`/`-b` | 标题空闲 600 帧，录制时也写 trace | 三份 trace **382,906 条脚本记录一致**；10/10 同步检查通过；回放时重录的录像与原录像内容相同；`replay-from-trace` 由 trace 生成的录像与 DLL 录的逐字节相同（2,198 字节），说明两边的捕获规则和同步哈希一致 |
+| `human-3` → `human-3-play-a`/`-b` | 第 21 篇的真人录像（9,004 帧，有水的关卡）由 trace 转成 8,781 字节录像，回放两次 | 两次回放都与原录像 **12,591,197 条一致**（`compare --until 9003`）；不加 `--until` 时一致到 12,591,198 条，剩下的是录制时关窗中断的第 9,004 帧，回放在这一帧开始时结束。150/150 同步检查通过；液体结果全部送回（3,587 + 629 + 827）；两次重录的录像相同 |
+| `notrace-rec` → `notrace-play-a`/`-b` | story-mash 输入进教程 4,600 帧，**录制时不写 trace** | 两次带 trace 的回放 **3,906,105 条一致**，76/76 个同步哈希与无 trace 的录制一致；与旧录制器的 `mash-sync` trace 也 3,906,105 条一致，说明新增的固定项（光标、DirectInput）和结果流没有改变脚本行为；由回放 trace 转换的录像与无 trace 录制的录像内容相同 |
+| `player-rec` → `player-play` | `--player`：只有 `--batch --frames 900`，真实键盘 | 录像写到 `work/oracle/game/replays/th175_<日期>_<时间>.th175r`（标志 0）；回放 15/15 同步检查通过，回放默认不重录 |
+| `desync-test` | `notrace-rec` 去掉第 500 帧的 Z | 日志报告第 480–539 帧开始不同步，启动器提示"went out of sync at frame 480"。之后有的区间又碰巧相同，所以只以第一处为准 |
+| `refuse-*` | 损坏的文件；`data.cga` 哈希不同；内嵌存档被改；只有存档哈希且与本地不同 | 都在启动游戏前拒绝，并给出原因 |
+
+存档：human-3 回放中游戏写了存档，全部写进 `replays\playback\`（11 次重定向，那里的 `save.dat` 已变）；游戏目录里的 fixture 副本和 Steam 原件仍为 `f020d93c…ff75f`，`system.dat` 仍为空。
+
+`replay-input` 把 human-3 录像转回输入脚本，按键行（726）和第 21 篇的流行（5,043）与 `rectrace.py input` 原来的输出相同，另多出 9,010 行环境流（几乎都是 `_system_is_fullscreen`）。
+
+构建可复现（lld `/Brepro`）：两次构建的 exe 和 dll 逐字节相同，玩家下载可以和自己构建的结果对照。exe 29,184 字节，dll 107,520 字节，zip 67,848 字节。
+
+## 边界与下一步
+
+- **只录键盘和 XInput。** input.avs 还会枚举 DirectInput 游戏控制器，其状态经 COM 读取，没有录。录制和回放都默认让枚举返回空（`nodinput`），所以录像 mod 运行时这类手柄不能用。Steam Input 同理：`--steam` 录的录像会标记出来。以后可以录 `IDirectInputDevice8::GetDeviceState`，或者在回放时伪造设备。
+- **整段录制。** 录像从启动游戏开始，到关闭游戏结束。按关卡切分需要在关卡开头重建完整游戏状态，原版做不到，暂不做。
+- **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；目前只在这一台机器上验证过。
+- **回放控制。** 没有暂停、快进或跳转；回放只能从头看到尾。
+- 文字输入（keybuffer、IME）的结果流已经录，但实际流程里还没有遇到调用，未实测。
+- **跨机器回放要用 `.th175r`。** 文本输入脚本（`rectrace.py input`）没有机器状态流，回放时用的是本机的真实结果：显示器尺寸不是 3120×2080 的电脑上，第 0 帧的 `_system_get_systemmetrics` 就会与这里录的 trace 不同。`.th175r` 送回录制时的值。
+- 启动器每次都完整哈希游戏文件（约 2.4 秒）；可以按大小和修改时间缓存。

@@ -26,9 +26,14 @@ str = u16 length + bytes. value = u8 kind + payload:
 
 Script-visible records (natives, writes, closure calls, wakeups, frames) form
 the comparison stream; TIME/INPUT/THREAD are environment and are reported
-separately."""
+separately.
+
+Replay files (.th175r, notes/25-replay-mod.md): replay-info checks and
+describes one, replay-from-trace makes one from a trace, replay-input turns
+one into an input script, replay-diff compares two."""
 import argparse
 import collections
+import hashlib
 import json
 import struct
 import sys
@@ -45,8 +50,11 @@ REF_TYPES = {0x20: 'table', 0x40: 'array', 0x80: 'userdata', 0x100: 'closure', 0
 
 
 class Reader:
-    def __init__(self, data):
+    def __init__(self, data, raw=False):
         self.d, self.p = data, 0
+        # raw: values as (kind, a, b) tuples with string bytes, as the recorder
+        # hashes them (replay conversion); otherwise friendly Python values.
+        self.raw = raw
 
     def take(self, fmt):
         v = struct.unpack_from(fmt, self.d, self.p)
@@ -61,6 +69,19 @@ class Reader:
 
     def value(self):
         k = self.take('<B')
+        if self.raw:
+            if k in (1, 2, 6):
+                return (k, self.take('<I'))
+            if k == 3:
+                return (3, self.take('<B'))
+            if k == 4:
+                n = self.take('<H')
+                b = self.d[self.p:self.p + n]
+                self.p += n
+                return (4, b)
+            if k == 5:
+                return (5,) + self.take('<II')
+            return (0,)
         if k == 0:
             return None
         if k == 1:
@@ -78,11 +99,13 @@ class Reader:
         return {'other': hex(self.take('<I'))}
 
 
-def records(path):
+def records(path, raw=False):
+    """Decode a trace. raw=True (replay conversion) keeps native ids and
+    returns values as (kind, ...) tuples with string bytes."""
     data = Path(path).read_bytes()
     if data[:8] != b'TH175REC':
         raise SystemExit(f'{path}: not a th175rec trace')
-    r = Reader(data)
+    r = Reader(data, raw)
     r.p = 12
     modules, natives, exports = {}, {}, {}
     frame = 0
@@ -111,12 +134,18 @@ def records(path):
                 yield {'t': 'export_def', 'id': e, 'name': exports[e]}
             elif tag == 6:
                 nid, dep, n = r.take('<HBB')
-                yield {'t': 'ncall', 'frame': frame, 'native': natives.get(nid, nid), 'depth': dep,
+                rec = {'t': 'ncall', 'frame': frame, 'native': natives.get(nid, nid), 'depth': dep,
                        'args': [r.value() for _ in range(min(n, 32))]}
+                if raw:
+                    rec['nid'] = nid
+                yield rec
             elif tag == 7:
                 nid, res = r.take('<Hi')
-                yield {'t': 'nret', 'frame': frame, 'native': natives.get(nid, nid), 'r': res,
+                rec = {'t': 'nret', 'frame': frame, 'native': natives.get(nid, nid), 'r': res,
                        'value': r.value() if res == 1 else None}
+                if raw:
+                    rec['nid'] = nid
+                yield rec
             elif tag == 8:
                 kind, dep = r.take('<BB')
                 target = r.value()
@@ -423,6 +452,487 @@ def input_script(path):
     return '\n'.join(lines) + '\n'
 
 
+# ---------------------------------------------------------------- replay files
+# Format: tools/recorder/replay.h and notes/25-replay-mod.md. A replay holds
+# what rectrace.py input extracts from a trace (keys, controllers, window focus,
+# result streams) plus a header: game version, starting save, determinism pins.
+
+REPLAY_MAGIC = b'TH175RPL'
+REPLAY_FORMAT = 1
+SYNC_INTERVAL = 60
+SAVE_ABSENT = 0xFFFFFFFF
+PIN_NAMES = ['loads', 'clock', 'fps', 'random', 'globals', 'cursor', 'nodinput', 'audio']
+PIN_DEFAULT = 0xFF
+FLAG_NAMES = ['converted', 'steam', 'scripted', 'partial']
+GAME_FILES = ('game.exe', 'data.cga', 'data.cgb')
+SAVE_FILES = ('save.dat', 'system.dat')
+STEAM_GAME = Path.home() / '.local/share/Steam/steamapps/common/th175'
+# Natives the replay player feeds back (recorder.c stream_natives); a superset
+# of STREAM_NATIVES, which the port host's input scripts use.
+REPLAY_STREAMS = ('_audio_get_position', '_audio_get_freqamount', '_audio_get_looptimes',
+                  '_liquid_hitcount', '_liquid_kill', '_liquid_hittest', '_liquid_get_dynamiccount',
+                  '_liquid_get_staticcount', '_audio_is_playing', 'is_playing', '_system_get_systemmetrics',
+                  '_system_is_fullscreen', '_system_get_fileattributes', '_system_get_fileattributesraw',
+                  '_system_get_env', '_input_get_char', '_input_get_devicename', '_keybuffer_getchar',
+                  '_keybuffer_getevent')
+CODE_UNFOCUS = 0x100
+
+
+class ReplayError(Exception):
+    pass
+
+
+def crc32(data):
+    import zlib
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _var(b, v):
+    while v >= 0x80:
+        b.append((v & 0x7F) | 0x80)
+        v >>= 7
+    b.append(v)
+
+
+class _Rd:
+    def __init__(self, d):
+        self.d, self.p = d, 0
+
+    def take(self, n):
+        if self.p + n > len(self.d):
+            raise ReplayError('truncated chunk')
+        b = self.d[self.p:self.p + n]
+        self.p += n
+        return b
+
+    def u(self, fmt):
+        v = struct.unpack_from(fmt, self.take(struct.calcsize(fmt)))
+        return v if len(v) > 1 else v[0]
+
+    def var(self):
+        v = shift = 0
+        while True:
+            c = self.take(1)[0]
+            v |= (c & 0x7F) << shift
+            if not c & 0x80:
+                return v
+            shift += 7
+            if shift > 28:
+                raise ReplayError('bad varint')
+
+    def s(self):
+        return self.take(self.u('<H'))
+
+
+def zigzag(v):
+    return ((v << 1) ^ (v >> 31)) & 0xFFFFFFFF
+
+
+def unzigzag(z):
+    v = (z >> 1) ^ -(z & 1)
+    return v - (1 << 32) if v >= 1 << 31 else v
+
+
+def read_replay(path):
+    """Decode and check a replay file. Raises ReplayError if it is not sound."""
+    d = Path(path).read_bytes()
+    if d[:8] != REPLAY_MAGIC:
+        raise ReplayError('not a th175 replay file')
+    fmt_ver = struct.unpack_from('<I', d, 8)[0]
+    if fmt_ver != REPLAY_FORMAT:
+        raise ReplayError(f'unsupported format version {fmt_ver}')
+    out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'pads': [], 'streams': {},
+           'sync': [], 'game': [], 'saves': [], 'info': None}
+    p, ended = 12, False
+    while p < len(d):
+        if p + 8 > len(d):
+            raise ReplayError('truncated chunk header')
+        tag, n = d[p:p + 4].decode('latin-1'), struct.unpack_from('<I', d, p + 4)[0]
+        if p + 8 + n > len(d):
+            raise ReplayError(f'truncated {tag} chunk')
+        body = d[p + 8:p + 8 + n]
+        out['chunks'].append((tag, n))
+        r = _Rd(body)
+        if tag == 'END ':
+            if n != 4 or struct.unpack('<I', body)[0] != crc32(d[:p]):
+                raise ReplayError('checksum mismatch (damaged file)')
+            if p + 12 != len(d):
+                raise ReplayError('data after END')
+            ended = True
+            break
+        if tag == 'INFO':
+            ver, pins, frames, flags = r.u('<IIII')
+            t = r.u('<6H')
+            out['info'] = {'recorder': ver, 'pins': pins, 'frames': frames, 'flags': flags,
+                           'time': '%04d-%02d-%02d %02d:%02d:%02d' % t}
+        elif tag == 'GAME':
+            for _ in range(r.u('<I')):
+                name = r.s().decode('utf-8', 'replace')
+                size = r.u('<Q')
+                out['game'].append({'name': name, 'size': size, 'sha256': r.take(32).hex()})
+        elif tag == 'SAVE':
+            for _ in range(r.u('<I')):
+                name = r.s().decode('utf-8', 'replace')
+                size = r.u('<I')
+                sha = r.take(32).hex()
+                embedded = r.u('<B')
+                data = r.take(size) if embedded and size != SAVE_ABSENT else None
+                if data is not None and hashlib.sha256(data).hexdigest() != sha:
+                    raise ReplayError(f'embedded {name} does not match its hash')
+                out['saves'].append({'name': name, 'size': None if size == SAVE_ABSENT else size,
+                                     'sha256': None if size == SAVE_ABSENT else sha, 'data': data})
+        elif tag == 'KEYS':
+            start = 0
+            for _ in range(r.u('<I')):
+                start += r.var()
+                out['keys'].append((start, r.var(), r.var()))
+        elif tag == 'PADS':
+            at = 0
+            for _ in range(r.u('<I')):
+                at += r.var()
+                sl = r.u('<B')
+                out['pads'].append((at, sl & 0x7F, r.take(16).hex() if sl & 0x80 else None))
+        elif tag == 'STRM':
+            name = r.s().decode('utf-8', 'replace')
+            calls, nruns = r.u('<II')
+            vals = []
+            for _ in range(nruns):
+                rep, ty = r.var(), chr(r.u('<B'))
+                if ty == 'i':
+                    v = unzigzag(r.var())
+                elif ty == 'f':
+                    v = r.u('<I')
+                elif ty == 'b':
+                    v = r.u('<B')
+                elif ty == 's':
+                    v = r.s()
+                elif ty in 'nk':
+                    v = None
+                else:
+                    raise ReplayError(f'unknown stream value type {ty!r}')
+                vals.extend([(ty, v)] * rep)
+            if len(vals) != calls:
+                raise ReplayError(f'stream {name}: {len(vals)} values, header says {calls}')
+            out['streams'][name] = vals
+        elif tag == 'SYNC':
+            interval, n_sync = r.u('<II')
+            out['sync_interval'] = interval
+            out['sync'] = [r.u('<I') for _ in range(n_sync)]
+        p += 8 + n
+    if not ended:
+        raise ReplayError('no END chunk (incomplete file)')
+    if out['info'] is None:
+        raise ReplayError('no INFO chunk')
+    return out
+
+
+def encode_replay(info, game, saves, keys, pads, streams, sync):
+    """Bytes of a replay file; same layout as recorder.c write_replay."""
+    out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT))
+
+    def chunk(tag, body):
+        out.extend(tag.encode() + struct.pack('<I', len(body)) + bytes(body))
+
+    t = info.get('time_tuple', (0, 0, 0, 0, 0, 0))
+    chunk('INFO', struct.pack('<IIII6H', info.get('recorder', 0), info['pins'], info['frames'], info['flags'], *t))
+    b = bytearray(struct.pack('<I', len(game)))
+    for g in game:
+        b += struct.pack('<H', len(g['name'])) + g['name'].encode() + struct.pack('<Q', g['size']) + bytes.fromhex(g['sha256'])
+    chunk('GAME', b)
+    b = bytearray(struct.pack('<I', len(saves)))
+    for sv in saves:
+        b += struct.pack('<H', len(sv['name'])) + sv['name'].encode()
+        if sv['data'] is None:
+            b += struct.pack('<I', SAVE_ABSENT) + bytes(32) + b'\0'
+        else:
+            b += struct.pack('<I', len(sv['data'])) + hashlib.sha256(sv['data']).digest() + b'\1' + sv['data']
+    chunk('SAVE', b)
+    b = bytearray(struct.pack('<I', len(keys)))
+    prev = 0
+    for f, code, hold in keys:
+        _var(b, f - prev)
+        _var(b, code)
+        _var(b, hold)
+        prev = f
+    chunk('KEYS', b)
+    b = bytearray(struct.pack('<I', len(pads)))
+    prev = 0
+    for f, slot, state in pads:
+        _var(b, f - prev)
+        prev = f
+        b.append(slot | (0x80 if state is not None else 0))
+        if state is not None:
+            b += bytes.fromhex(state)
+    chunk('PADS', b)
+    for name in REPLAY_STREAMS:
+        vals = streams.get(name)
+        if not vals:
+            continue
+        runs = []
+        for v in vals:
+            if runs and runs[-1][1] == v:
+                runs[-1][0] += 1
+            else:
+                runs.append([1, v])
+        b = bytearray(struct.pack('<H', len(name)) + name.encode() + struct.pack('<II', len(vals), len(runs)))
+        for rep, (ty, v) in runs:
+            _var(b, rep)
+            b.append(ord(ty))
+            if ty == 'i':
+                _var(b, zigzag(v))
+            elif ty == 'f':
+                b += struct.pack('<I', v)
+            elif ty == 'b':
+                b.append(v)
+            elif ty == 's':
+                b += struct.pack('<H', len(v)) + v
+        chunk('STRM', b)
+    chunk('SYNC', struct.pack('<II', SYNC_INTERVAL, len(sync)) + b''.join(struct.pack('<I', h) for h in sync))
+    chunk('END ', struct.pack('<I', crc32(bytes(out))))
+    return bytes(out)
+
+
+class SyncHash:
+    """The recorder's per-interval FNV-1a over native results (recorder.c sync_result)."""
+
+    def __init__(self):
+        self.h, self.out = 2166136261, []
+
+    def w(self, x):
+        self.h = ((self.h ^ (x & 0xFFFFFFFF)) * 16777619) & 0xFFFFFFFF
+
+    def result(self, nid, r, value, handle):
+        self.w(nid)
+        self.w(r)
+        if r != 1:
+            return
+        kind = value[0]
+        self.w(kind)
+        if kind == 1:
+            if not handle:
+                self.w(value[1])
+        elif kind in (2, 3, 5, 6):
+            self.w(value[1])
+        elif kind == 4:
+            self.w(len(value[1]))
+            for c in value[1]:
+                self.w(c)
+
+    def close(self):
+        self.out.append(self.h)
+        self.h = 2166136261
+
+
+def stream_value(v):
+    """A raw trace value as a replay stream value."""
+    kind = v[0]
+    if kind == 0:
+        return ('n', None)
+    if kind == 1:
+        return ('i', v[1] - (1 << 32) if v[1] >= 1 << 31 else v[1])
+    if kind == 2:
+        return ('f', v[1])
+    if kind == 3:
+        return ('b', 1 if v[1] else 0)
+    if kind == 4:
+        return ('s', v[1])
+    return ('k', None)
+
+
+def replay_body_from_trace(path):
+    """Keys, controller changes, streams, sync hashes and frame count of a
+    trace, exactly as the recorder captures them while recording."""
+    held = collections.defaultdict(set)
+    unfocused = set()
+    pad_seen, pad_last, pads, pending = set(), {}, [], None
+    streams = collections.defaultdict(list)
+    natives = {}
+    sync = SyncHash()
+    frames = 0
+    for rec in records(path, raw=True):
+        t = rec['t']
+        if t == 'frame':
+            frames = rec['frame']
+            if frames % SYNC_INTERVAL == 0:
+                sync.close()
+        elif t == 'native_def':
+            natives[rec['id']] = rec['name'].split('@')[0]
+        elif t == 'nret':
+            name = natives.get(rec['nid'], '')
+            value = rec['value'] if rec['value'] is not None else (0,)
+            sync.result(rec['nid'], rec['r'], value, name == '_vspace_regist')
+            if rec['r'] == 1 and name in REPLAY_STREAMS:
+                streams[name].append(stream_value(value))
+        elif t == 'input':
+            f, func = rec['frame'], rec['func']
+            if func == 'GetForegroundWindow' and rec['module'] == 'input.avs' and not rec['result']:
+                unfocused.add(f)
+            elif func in ('GetAsyncKeyState', 'GetKeyState') and rec['result'] & 0x8000 and f not in unfocused:
+                held[rec['arg'] & 0xFF].add(f)
+            elif func == 'XInputGetState' and rec['arg'] < 4 and (rec['arg'], f) not in pad_seen:
+                pad_seen.add((rec['arg'], f))
+                if rec['result'] == 0:
+                    pending = (rec['arg'], f)
+                    continue
+                if pad_last.get(rec['arg']) is not None:
+                    pads.append((f, rec['arg'], None))
+                pad_last[rec['arg']] = None
+            pending = None
+        elif t == 'blob' and rec['func'] == 'XInputGetState' and pending:
+            slot, f = pending
+            if pad_last.get(slot) != rec['hex']:
+                pads.append((f, slot, rec['hex']))
+            pad_last[slot] = rec['hex']
+            pending = None
+    keys = [(f, vk, n) for vk, fs in held.items() for f, n in runs(fs)]
+    keys += [(f, CODE_UNFOCUS, n) for f, n in runs(unfocused)]
+    return {'keys': sorted(keys), 'pads': pads, 'streams': dict(streams), 'sync': sync.out, 'frames': frames}
+
+
+def game_identity(game_dir):
+    out = []
+    for name in GAME_FILES:
+        p = Path(game_dir) / name
+        if not p.exists():
+            continue
+        h = hashlib.sha256()
+        with open(p, 'rb') as f:
+            for blk in iter(lambda: f.read(1 << 20), b''):
+                h.update(blk)
+        out.append({'name': name, 'size': p.stat().st_size, 'sha256': h.hexdigest()})
+    return out
+
+
+def replay_from_trace(trace, out, saves_dir, game_dir, pins=PIN_DEFAULT):
+    body = replay_body_from_trace(trace)
+    saves = []
+    for name in SAVE_FILES:
+        p = Path(saves_dir) / name
+        saves.append({'name': name, 'data': p.read_bytes() if p.exists() else None})
+    st = Path(trace).stat()
+    import time as _time
+    lt = _time.localtime(st.st_mtime)
+    info = {'recorder': 0, 'pins': pins, 'frames': body['frames'], 'flags': 0x01,
+            'time_tuple': (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec)}
+    data = encode_replay(info, game_identity(game_dir), saves, body['keys'], body['pads'], body['streams'], body['sync'])
+    Path(out).write_bytes(data)
+    return body, len(data)
+
+
+def describe_flags(bits, names):
+    return ','.join(n for i, n in enumerate(names) if bits >> i & 1) or '-'
+
+
+def replay_info(path, game_dir=None, as_json=False):
+    try:
+        rp = read_replay(path)
+    except (ReplayError, struct.error) as exc:
+        print(f'{path}: INVALID: {exc}')
+        return 1
+    info = rp['info']
+    rc = 0
+    checks = []
+    if game_dir:
+        local = {g['name']: g for g in game_identity(game_dir)}
+        for g in rp['game']:
+            mine = local.get(g['name'])
+            ok = mine is not None and mine['size'] == g['size'] and mine['sha256'] == g['sha256']
+            checks.append((g['name'], ok))
+            rc |= 0 if ok else 2
+    if as_json:
+        js = dict(rp)
+        js['saves'] = [{k: v for k, v in sv.items() if k != 'data'} for sv in rp['saves']]
+        js['streams'] = {k: len(v) for k, v in rp['streams'].items()}
+        js['keys'], js['pads'], js['sync'] = len(rp['keys']), len(rp['pads']), len(rp['sync'])
+        js['game_check'] = dict(checks)
+        print(json.dumps(js, indent=1))
+        return rc
+    fr = info['frames']
+    print(f'{path}: th175 replay, format {rp["format"]}, {rp["bytes"]} bytes, checksum ok')
+    print(f'  recorded   {info["time"]} by recorder {info["recorder"]}')
+    print(f'  length     {fr} frames ({fr // 3600}:{fr // 60 % 60:02d}.{fr % 60:02d})')
+    print(f'  pins       {info["pins"]:#x} ({describe_flags(info["pins"], PIN_NAMES)})')
+    print(f'  flags      {info["flags"]:#x} ({describe_flags(info["flags"], FLAG_NAMES)})')
+    for g in rp['game']:
+        mark = dict(checks).get(g['name'])
+        mark = '' if mark is None else ('  matches' if mark else '  DIFFERS')
+        print(f'  game       {g["name"]:10s} {g["size"]:>10d}  {g["sha256"]}{mark}')
+    for sv in rp['saves']:
+        if sv['size'] is None:
+            print(f'  save       {sv["name"]:10s}     absent')
+        else:
+            emb = 'embedded' if sv['data'] is not None else 'hash only'
+            print(f'  save       {sv["name"]:10s} {sv["size"]:>10d}  {sv["sha256"]}  {emb}')
+    codes = collections.Counter(code for _, code, _ in rp['keys'])
+    print(f'  keys       {len(rp["keys"])} runs, {len(codes)} keys'
+          + (f', {sum(n for _, c, n in rp["keys"] if c == CODE_UNFOCUS)} unfocused frames' if CODE_UNFOCUS in codes else ''))
+    slots = collections.Counter(slot for _, slot, _ in rp['pads'])
+    print(f'  pads       {len(rp["pads"])} changes' + (f' (slots {dict(sorted(slots.items()))})' if slots else ''))
+    for name, vals in rp['streams'].items():
+        kinds = collections.Counter(t for t, _ in vals)
+        print(f'  stream     {name:30s} {len(vals):>7d}  {dict(kinds)}')
+    print(f'  sync       {len(rp["sync"])} hashes every {rp.get("sync_interval", SYNC_INTERVAL)} frames')
+    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'PADS', 'STRM', 'SYNC', 'END '}
+    extra = [t for t, _ in rp['chunks'] if t not in known]
+    if extra:
+        print(f'  unknown chunks: {extra}')
+    return rc
+
+
+def replay_input(path):
+    """A replay as an input script for run_recorder.py --input and the port host."""
+    rp = read_replay(path)
+    lines = [f'# from {path}']
+    events = [(f, 'UNFOCUS' if code == CODE_UNFOCUS else f'0x{code:02x}', n) for f, code, n in rp['keys']]
+    lines += [f'{f} {key} {n}' for f, key, n in sorted(events)]
+    state, frames = {}, rp['info']['frames']
+    changes = sorted(rp['pads'])
+    per_frame = []
+    for i, (f, slot, st) in enumerate(changes):
+        state[slot] = st
+        nxt = changes[i + 1][0] if i + 1 < len(changes) else frames + 1
+        for s_, v in sorted(state.items()):
+            if v is not None:
+                tag = 'PAD' if s_ == 0 else f'PAD{s_}'
+                per_frame += [(g, f'{g} {tag} {v}') for g in range(f, nxt)]
+    lines += [t for _, t in sorted(per_frame)]
+    for name, vals in rp['streams'].items():
+        for ty, v in vals:
+            if ty == 'f':
+                lines.append(f'S {name} f {v:08x}')
+            elif ty in 'ib':
+                lines.append(f'S {name} {ty} {v}')
+            else:
+                lines.append(f'# S {name} {ty} (not expressible in a script)')
+    return '\n'.join(lines) + '\n'
+
+
+def replay_diff(a, b):
+    ra, rb = read_replay(a), read_replay(b)
+    rc = 0
+    for part in ('keys', 'pads', 'sync'):
+        x, y = ra[part], rb[part]
+        if x == y:
+            print(f'{part}: identical ({len(x)})')
+            continue
+        rc = 1
+        i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+        print(f'{part}: differ at #{i} of {len(x)} / {len(y)}: {x[i] if i < len(x) else None} vs {y[i] if i < len(y) else None}')
+    for name in sorted(set(ra['streams']) | set(rb['streams'])):
+        x, y = ra['streams'].get(name, []), rb['streams'].get(name, [])
+        if x == y:
+            print(f'stream {name}: identical ({len(x)})')
+            continue
+        rc = 1
+        i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+        print(f'stream {name}: differ at #{i} of {len(x)} / {len(y)}')
+    for k in ('frames', 'pins'):
+        if ra['info'][k] != rb['info'][k]:
+            print(f'info {k}: {ra["info"][k]} vs {rb["info"][k]}')
+            rc = 1
+    return rc
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -435,7 +945,34 @@ def main():
     c.add_argument('--ulps', type=int, default=0, help='accept floats this many ulps apart (counted); libm differences')
     k = sub.add_parser('input', help='write a replay input script from a recorded trace')
     k.add_argument('trace'); k.add_argument('out')
+    ri = sub.add_parser('replay-info', help='check and describe a .th175r replay file')
+    ri.add_argument('replay'); ri.add_argument('--game-dir', type=Path, help='also check the game version against this folder')
+    ri.add_argument('--json', action='store_true')
+    rf = sub.add_parser('replay-from-trace', help='make a .th175r replay from a recorded trace')
+    rf.add_argument('trace'); rf.add_argument('out')
+    rf.add_argument('--saves', type=Path, default=Path(__file__).resolve().parent.parent / 'work' / 'oracle' / 'fixture',
+                    help='folder with the save.dat/system.dat the run started from')
+    rf.add_argument('--game-dir', type=Path, default=STEAM_GAME)
+    rf.add_argument('--pins', type=lambda x: int(x, 16), default=PIN_DEFAULT)
+    rs = sub.add_parser('replay-input', help='turn a .th175r replay into an input script')
+    rs.add_argument('replay'); rs.add_argument('out')
+    rd = sub.add_parser('replay-diff', help='compare the bodies (inputs, streams, sync hashes) of two replays')
+    rd.add_argument('a'); rd.add_argument('b')
     args = ap.parse_args()
+    if args.cmd == 'replay-info':
+        sys.exit(replay_info(args.replay, args.game_dir, args.json))
+    if args.cmd == 'replay-from-trace':
+        body, size = replay_from_trace(args.trace, args.out, args.saves, args.game_dir, args.pins)
+        print(f'wrote {args.out}: {size} bytes, {body["frames"]} frames, {len(body["keys"])} key runs, '
+              f'{len(body["pads"])} pad changes, {sum(map(len, body["streams"].values()))} stream values, '
+              f'{len(body["sync"])} sync hashes')
+        return
+    if args.cmd == 'replay-input':
+        Path(args.out).write_text(replay_input(args.replay))
+        print(f'wrote {args.out}')
+        return
+    if args.cmd == 'replay-diff':
+        sys.exit(replay_diff(args.a, args.b))
     if args.cmd == 'summary':
         summary(args.trace)
     elif args.cmd == 'dump':

@@ -10,7 +10,7 @@
 
 ```bash
 # 1. 录原版（弹出全屏游戏窗口；默认替换 steam_api.avs，不需要 Steam 客户端）
-python3 -I tools/run_recorder.py <名称>                  # 玩到关窗；--frames N 自动结束，其余选项见 notes/21
+python3 -I tools/run_recorder.py <名称>                  # 玩到关窗；--frames N 自动结束，其余选项见 notes/21；同时写 replay.th175r（notes/25）
 # 2. 录像 → 回放脚本
 python3 -I tools/rectrace.py input work/oracle/runs/<名称>/trace.bin work/oracle/inputs/<名称>.txt
 # 3. 移植版回放并对照，报告第一处差异
@@ -35,6 +35,7 @@ python3 -I tools/run_port_oracle.py <名称>
 | human-3（9,004 帧）对齐 | 3,288,201 条一致，到第 3,139 帧（第一关战斗中）；第一处差异是浮点 3 ULP（libm） |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
 | vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
+| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机未实测 |
 | libm 逐位一致 | 下一步 |
 
 ## 待办
@@ -68,11 +69,9 @@ python3 -I tools/run_port_oracle.py <名称>
 
 ### E. 录像 mod（给玩家）
 
-原版没有录像，录制器本身就可以作为录像 mod 发布，同时为对照收集录像。需要：
+完成，见第 25 篇。玩家把 `th175rec.exe`、`th175rec.dll` 放到游戏目录：直接运行是录制（关游戏后存到 `replays\`），把 `.th175r` 拖到 exe 上是回放。录像带游戏版本哈希、起始存档（内嵌副本）、确定性设置和每 60 帧的同步哈希，human-3 只有 8,781 字节；完整 trace 由我们在本地回放重跑得到（`rectrace.py replay-input` 也能转成输入脚本）。`python3 -I tools/build_recorder.py --dist` 打包玩家下载。
 
-- 录像文件头：游戏版本哈希、起始存档、确定性设置（时钟、fps、加载等待等，见第 21 篇）。
-- 只分享输入和少量记录流（液体结果等），文件小；完整 trace 由我们在本地重跑原版得到。
-- 录制与回放界面，Windows 原生启动器（目前在 Proton 下验证）。
+剩下的：Windows 本机实测；DirectInput 手柄和 Steam Input 不录（运行时隐藏 DirectInput 手柄）；不能按关卡切分，也没有暂停、快进。
 
 只有原版模式下录的录像对反编译有用；mod 新增模式里录的只能验证 mod 自己。
 
@@ -86,4 +85,5 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/22-port-trace.md`：宿主 trace、比较规则、每一轮发现的差异、当前结果和回归命令。
 - `notes/23-plang-vm.md`：剧情脚本 VM 的格式与执行规则。
 - `notes/24-vspace.md`：碰撞空间（几何、形状测试、四叉树顺序、推回、方向探测），以及"影子对照"的做法：先用录像结果驱动、统计宿主结果的不一致，降到 0 再切换。
+- `notes/25-replay-mod.md`：玩家用的录像 mod：`.th175r` 格式、录制与回放、同步哈希、存档隔离、Windows 启动器。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。

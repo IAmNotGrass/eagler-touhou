@@ -11,6 +11,7 @@
 | `tools/recorder/launcher.c` | `th175rec.exe`：挂起创建 `game.exe`，入口点写入 `jmp $` 等加载器完成，远程线程注入 DLL，恢复原两字节后放行 |
 | `tools/recorder/recorder.c` | `th175rec.dll`：钩子、固定规则和 trace 写出 |
 | `tools/recorder/win32.h`、`util.h` | 不依赖 SDK 的最小声明和辅助函数 |
+| `tools/recorder/replay.h` | 录像文件格式（第 25 篇），启动器和 DLL 共用 |
 | `tools/build_recorder.py` | clang `--target=i686-pc-windows-msvc` + lld，按 `win32.h` 生成导入库；输出 `work/recorder/build/` |
 | `tools/run_recorder.py` | 在 `work/oracle/game/` 隔离运行：原版四个文件为符号链接，每次从 `work/oracle/fixture/` 重置存档；结果在 `work/oracle/runs/<名称>/` |
 | `tools/rectrace.py` | 解码、统计、比较 trace，并把录到的输入转成回放脚本；文件头注释即 trace 格式说明 |
@@ -97,6 +98,15 @@ python3 -I tools/rectrace.py dump work/oracle/runs/A/trace.bin --types ncall,nre
 输入脚本每行为 `<帧> <键> [持续帧数，默认 2]`。键可写字母、数字、`UP`/`DOWN`/`LEFT`/`RIGHT`/`ENTER`/`ESC`/`SPACE`/`SHIFT`/`F1`…或 `0x..` 虚拟键码；`UNFOCUS` 表示这些帧游戏窗口不在前台。`<帧> PAD <32 位十六进制>` 表示该帧控制器 0 的 XInput 状态，没有这一行的帧视为未连接。`S <原生函数> <f|i|b> <值>` 按调用顺序给出该函数的录制结果（f 为 8 位十六进制浮点位）。转换器会忽略原版窗口失焦时的按键。
 
 每次运行游戏窗口都会出现在桌面上。`--screenshot 秒数` 可在运行中用 spectacle 截全屏，存为 `screen-<秒>s.png`，可重复给出；`--no-inject` 直接运行原版做对照，需要 Steam 在运行。存档只写在 `work/oracle/game/`，Steam 目录下的原件不变。
+
+## 后续：录像 mod（第 25 篇）
+
+2026-11-26 起录制器同时是给玩家用的录像 mod，对本篇工具的影响：
+
+- `th175rec.exe` 改为读命令行参数（`--trace`、`--play`、`--record`、`--frames`、`--input` 等，`--help` 列出），由它设置 `TH175REC_*` 环境变量。不带参数且已经设置 `TH175REC_DIR` 时，保持本篇的环境变量接口：变量原样传给 DLL，`TH175REC_TRACE` 未设置时照旧写 trace。`run_recorder.py` 现在用命令行参数，每次运行还写 `replay.th175r` 和 `status.txt`。
+- 固定规则改为位掩码 `TH175REC_PINS`（默认 `ff`），`TH175REC_SETTLE=0` 仍然有效。新增两项：录制时光标读数也为 0，DirectInput 游戏控制器对 input.avs 不可见。用新 DLL 回放 story-mash，与本篇的 `mash-sync` trace 3,906,105 条一致，这两项不改变脚本行为。
+- 送回的结果流增加了机器状态（`_system_get_systemmetrics`、`_system_is_fullscreen`、`_system_get_fileattributes*`、`_system_get_env`）、`_audio_is_playing` 和文字输入。`rectrace.py input` 和它的 `S` 行不变；这些流只在 `.th175r` 录像里。
+- XInput 四个槽位都会送回；输入脚本可以写 `PAD1`–`PAD3`。
 
 ## 边界与下一步
 
