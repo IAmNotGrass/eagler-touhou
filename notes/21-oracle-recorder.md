@@ -111,6 +111,6 @@ python3 -I tools/rectrace.py dump work/oracle/runs/A/trace.bin --types ncall,nre
 ## 边界与下一步
 
 - `human-1`（容器外黑屏）已作废；`human-2` 录于同步加载之前，只能逐条复现到第 3,113 帧，以 `human-3` 为准。
-- Windows 逐帧采样已将最早的液体分叉定位到专用线程的命令队列进度（第 22 篇）。使用录像查询结果保持同步的长回放只验证脚本侧，独立液体模拟需要能复现工作线程的调度边界。
+- Windows 逐帧采样已将最早的液体分叉定位到专用线程的命令队列进度（第 22 篇）。`--liquid-frame-sync`（`run_recorder.py`、`run_recorder_windows.py`）固定这个边界后，原版的液体逐位可复现，宿主的求解器与之逐位一致（第 27 篇）。
 - 渲染线程本身不受控，只固定了它对脚本可见的结果。比较流不含 TIME/INPUT 记录。
 - **下一步**：在 Wasm/Linux 宿主里输出同格式的 trace，并实现同一组固定规则，即可用 `rectrace.py compare` 找出移植版与原版的第一处差异。

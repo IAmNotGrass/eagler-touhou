@@ -39,6 +39,7 @@
 #include "probe_save.hpp"
 #include "probe_gameobject.hpp"
 #include "probe_vspace.hpp"
+#include "probe_liquid.hpp"
 #include "probe_animation.hpp"
 #include "probe_plang.hpp"
 
@@ -65,9 +66,9 @@ struct Host {
     int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     int wait_release[4]={0,0,0,0};
     int16_t hold_count[32]={},hold_timer[32]={};int hold_frames=0;   // input.avs hold state (pad 1)
-    std::vector<int> liquid_statics,liquid_dynamics;
-    std::vector<float> liquid_metrics,liquid_activearea,vspace_metrics,vspace_viewport;
-    unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true,liquid_paused=false;
+    probe_liquid::Engine liquid;FILE *liquid_diagnostic=nullptr;unsigned liquid_diagnostic_from=0;
+    std::vector<float> vspace_metrics,vspace_viewport;
+    unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true;
 
     HSQOBJECT tile_delegate;bool tile_delegate_ready=false;   // shared delegate of tilemap tables
     std::shared_ptr<ProbeGL::Shader> default_shaders[3];
@@ -1205,25 +1206,61 @@ static SQInteger audio_volume(HSQUIRRELVM v){
 static SQInteger audio_playing(HSQUIRRELVM v){if(sq_gettop(v)!=2)return sq_throwerror(v,"_audio_is_playing(sound)");auto s=audio_instance(v,2);sq_pushbool(v,s && host(v).audio.playing(s));return 1;}
 static SQInteger audio_position(HSQUIRRELVM v){sq_pushfloat(v,host(v).audio.bgm_position);return 1;}
 static SQInteger audio_loops(HSQUIRRELVM v){sq_pushinteger(v,host(v).audio.bgm_loops);return 1;}
-static SQInteger liquid_clear_statics(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"_liquid_clear_statics()");host(v).liquid_statics.clear();return 0;}
-static SQInteger liquid_clear_dynamics(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"_liquid_clear_dynamics()");host(v).liquid_dynamics.clear();return 0;}
+// liquid.avs natives (wrappers 0f4245b0..0f425100); the engine is probe_liquid.hpp.
+// Floats are read with sq_getfloat and integers with sq_getinteger, as in the
+// original; an argument of another type leaves the value 0.
+static float liquid_float(HSQUIRRELVM v,SQInteger i){SQFloat f=0;sq_getfloat(v,i,&f);return f;}
+static SQInteger liquid_int(HSQUIRRELVM v,SQInteger i){SQInteger n=0;sq_getinteger(v,i,&n);return n;}
+static SQInteger liquid_plot(HSQUIRRELVM v){if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments.");return 0;}  // drawing only
+static SQInteger liquid_generate_dynamic(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=3 && n!=5)return sq_throwerror(v,"invalid arguments.");
+    float x=liquid_float(v,2),y=liquid_float(v,3),vx=0,vy=0;if(n==5){vx=liquid_float(v,4);vy=liquid_float(v,5);}
+    host(v).liquid.queue_dynamic(x,y,vx,vy);return 0;
+}
+static SQInteger liquid_generate_static(HSQUIRRELVM v){
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments.");
+    host(v).liquid.generate_static(liquid_float(v,2),liquid_float(v,3));return 0;
+}
+static SQInteger liquid_rect_query(HSQUIRRELVM v,int kind){
+    SQInteger n=sq_gettop(v);if(n!=5 && n!=6)return sq_throwerror(v,"invalid arguments.");
+    float x=liquid_float(v,2),y=liquid_float(v,3),w=liquid_float(v,4),hgt=liquid_float(v,5);SQInteger mode=n==6?liquid_int(v,6):0;
+    auto &l=host(v).liquid;
+    if(kind==0){sq_pushbool(v,l.hittest(x,y,w,hgt,(int32_t)mode));return 1;}
+    sq_pushinteger(v,kind==1?l.count(x,y,w,hgt,(int32_t)mode,false):l.queue_kill(x,y,w,hgt,(int32_t)mode));return 1;
+}
+static SQInteger liquid_hittest(HSQUIRRELVM v){return liquid_rect_query(v,0);}
+static SQInteger liquid_hitcount(HSQUIRRELVM v){return liquid_rect_query(v,1);}
+static SQInteger liquid_kill(HSQUIRRELVM v){return liquid_rect_query(v,2);}
+static SQInteger liquid_external_velocity(HSQUIRRELVM v){
+    if(sq_gettop(v)!=7)return sq_throwerror(v,"invalid arguments.");
+    host(v).liquid.queue_velocity(liquid_float(v,2),liquid_float(v,3),liquid_float(v,4),liquid_float(v,5),liquid_float(v,6),liquid_float(v,7));return 0;
+}
+static SQInteger liquid_metrics(HSQUIRRELVM v){
+    if(sq_gettop(v)!=4)return sq_throwerror(v,"invalid arguments.");
+    using probe_liquid::trunc_i32;
+    host(v).liquid.set_world(trunc_i32(liquid_float(v,2)),trunc_i32(liquid_float(v,3)),trunc_i32(liquid_float(v,4)));return 0;
+}
+static SQInteger liquid_clear_dynamics(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"invalid arguments");host(v).liquid.clear_dynamics();return 0;}
+static SQInteger liquid_clear_statics(HSQUIRRELVM v){if(sq_gettop(v)!=1)return sq_throwerror(v,"invalid arguments");host(v).liquid.clear_statics();return 0;}
+static SQInteger liquid_dynamic_count(HSQUIRRELVM v){sq_pushinteger(v,host(v).liquid.dynamic_count);return 1;}
+static SQInteger liquid_static_count(HSQUIRRELVM v){sq_pushinteger(v,host(v).liquid.static_count);return 1;}
+static SQInteger liquid_activearea(HSQUIRRELVM v){
+    if(sq_gettop(v)!=5)return sq_throwerror(v,"invalid arguments.");
+    host(v).liquid.set_area(liquid_float(v,2),liquid_float(v,3),liquid_float(v,4),liquid_float(v,5));return 0;
+}
+static SQInteger liquid_pause(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments.");
+    SQBool b=SQFalse;sq_getbool(v,2,&b);host(v).liquid.paused=b==SQTrue;return 0;
+}
+static void register_liquid(HSQUIRRELVM v){
+    reg(v,"_liquid_plot",liquid_plot);reg(v,"_liquid_generate_dynamic",liquid_generate_dynamic);reg(v,"_liquid_generate_static",liquid_generate_static);
+    reg(v,"_liquid_hittest",liquid_hittest);reg(v,"_liquid_hitcount",liquid_hitcount);reg(v,"_liquid_external_velocity",liquid_external_velocity);
+    reg(v,"_liquid_kill",liquid_kill);reg(v,"_liquid_setworldmetrics",liquid_metrics);reg(v,"_liquid_clear_dynamics",liquid_clear_dynamics);
+    reg(v,"_liquid_clear_statics",liquid_clear_statics);reg(v,"_liquid_get_dynamiccount",liquid_dynamic_count);reg(v,"_liquid_get_staticcount",liquid_static_count);
+    reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);
+}
 static SQInteger set_metrics(HSQUIRRELVM v,std::vector<float> &target,int count){
     if(sq_gettop(v)!=count+1)return sq_throwerror(v,"invalid world metrics argument count");std::vector<float> next(count);for(int i=0;i<count;i++)if(!canvas_number(v,i+2,next[i]))return SQ_ERROR;target=std::move(next);return 0;
-}
-static SQInteger liquid_metrics(HSQUIRRELVM v){return set_metrics(v,host(v).liquid_metrics,3);}
-static SQInteger liquid_activearea(HSQUIRRELVM v){return set_metrics(v,host(v).liquid_activearea,4);}
-static SQInteger liquid_pause(HSQUIRRELVM v){SQBool value;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&value)))return sq_throwerror(v,"_liquid_set_pause(bool)");host(v).liquid_paused=value;return 0;}
-// vspace.avs returns an integer status (0) from both setters; liquid's return nothing.
-// Replay-only liquid stand-ins. liquid.avs is not reproduced yet, and the original
-// itself is not bit-stable here (notes/21), so oracle replays carry its query results
-// ("S" streams). These natives exist only under --replay: actions do nothing, queries
-// return the recorded value (th175_trace dispatch) or 0 when the stream is exhausted.
-static SQInteger liquid_replay_action(HSQUIRRELVM v){return 0;}
-static SQInteger liquid_replay_query(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
-static void register_liquid_replay(HSQUIRRELVM v){
-    for(auto name:{"_liquid_generate_static","_liquid_generate_dynamic","_liquid_plot","_liquid_external_velocity"})reg(v,name,liquid_replay_action);
-    for(auto name:{"_liquid_hitcount","_liquid_kill","_liquid_hittest","_liquid_get_dynamiccount","_liquid_get_staticcount"})reg(v,name,liquid_replay_query);
-    printf("LIQUID replay stand-ins registered (result streams %s)\n",th175_trace::state().use_liquid_streams?"enabled":"disabled");
 }
 // system.avs: render rate of the frame loop. The host renders every update (60 Hz).
 static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
@@ -1296,7 +1333,10 @@ static void write_engine_globals(HSQUIRRELVM v){
     sq_settop(v,top);
 }
 static void update_input(HSQUIRRELVM v){
-    auto &h=host(v);h.space.frame();h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
+    auto &h=host(v);h.space.frame();
+    if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
+    h.liquid.frame();
+    h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
     auto &replay=th175_trace::state();bool downs[32]={};
     auto &queries=replay.key_queries;
     if(queries.enabled){
@@ -1344,11 +1384,14 @@ static void update_input(HSQUIRRELVM v){
     write_pads(v,h.input_states);
 }
 static SQInteger system_time(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(SDL_GetTicks()&0x7fffffff));return 1;}
-static SQInteger replay_sleep(HSQUIRRELVM v) {
-    SQInteger milliseconds;
-    if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&milliseconds)) || milliseconds<0)
-        return sq_throwerror(v,"_system_sleep expects a nonnegative duration in milliseconds");
-    // The oracle advances script time at frame boundaries and loads synchronously.
+// system.avs 0f83ab90: one argument, sleeps that many milliseconds on the
+// calling thread and returns no value. Sleeping changes no script-visible
+// state (the host loads synchronously and advances time per frame), so the
+// host returns at once.
+static SQInteger system_sleep(HSQUIRRELVM v) {
+    SQInteger milliseconds=0;
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _system_sleep(_time_ms);)");
+    sq_getinteger(v,2,&milliseconds);
     return 0;
 }
 static SQInteger master_volume(HSQUIRRELVM v) {
@@ -1509,7 +1552,7 @@ static SQInteger space_shift_position(HSQUIRRELVM v) {
     sq_push(v, 4);  // Native returns one result without pushing, exposing dy.
     return 1;
 }
-static void close_vm(HSQUIRRELVM v){host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}
+static void close_vm(HSQUIRRELVM v){if(host(v).liquid_diagnostic){fclose(host(v).liquid_diagnostic);host(v).liquid_diagnostic=nullptr;}host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}
 #ifdef __EMSCRIPTEN__
 static std::string browser_scene_label(HSQUIRRELVM v){
     SQInteger top=sq_gettop(v);std::string result;
@@ -1622,6 +1665,8 @@ int main(int argc,char **argv) {
         else if(option=="--user-data" && i+1<argc)h.user_data=argv[++i];
         else if((option=="--trace" || option=="--replay") && i+1<argc)++i;   // handled by th175_trace::configure
         else if(option=="--no-liquid-streams")th175_trace::state().use_liquid_streams=false;
+        else if(option=="--liquid-diagnostic" && i+2<argc){h.liquid_diagnostic=fopen(argv[++i],"wb");h.liquid_diagnostic_from=(unsigned)std::stoul(argv[++i]);
+            if(!h.liquid_diagnostic){fprintf(stderr,"cannot write liquid diagnostic\n");close_vm(v);return 2;}fwrite("THLIQ001",8,1,h.liquid_diagnostic);}
         else {fprintf(stderr,"unknown option: %s\n",argv[i]);close_vm(v);return 2;}
     }
 #ifdef __EMSCRIPTEN__
@@ -1650,14 +1695,14 @@ int main(int argc,char **argv) {
         reg(v,"_dynamictexture_create_ripple",create_ripple);
         reg(v,"_tilemap_restorefile",tile_restore);reg(v,"_tilemap_destroy",tile_destroy);reg(v,"_tilemap_set_activearea",tile_activearea);
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
-        reg(v,"_liquid_clear_statics",liquid_clear_statics);reg(v,"_liquid_clear_dynamics",liquid_clear_dynamics);reg(v,"_liquid_setworldmetrics",liquid_metrics);reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
+        register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
         reg(v,"_input_clear",input_clear);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
         sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
         reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
         reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
-        if(th175_trace::state().on && th175_trace::state().replay) reg(v,"_system_sleep",replay_sleep);
+        reg(v,"_system_sleep",system_sleep);
         sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,th175_trace::state().on?1920:1280);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,th175_trace::state().on?1080:720);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
@@ -1688,8 +1733,8 @@ int main(int argc,char **argv) {
         reg(v,"_composition_create_canvas",create_canvas);reg(v,"_composition_create_dot",create_dot);
         reg(v,"_composition_create_resource",create_resource);reg(v,"_composition_create_framepointer",create_framepointer);
     }
-    const auto &replay=th175_trace::state();
-    if(replay.replay && (!replay.use_liquid_streams || replay.streams.count("_liquid_hitcount")))register_liquid_replay(v);
+    // Recorded liquid results ("S" lines) override the queries in a replay; the
+    // host still computes them (SHADOW lines). --no-liquid-streams drops them.
     if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);
         reg(v,"_vspace_lookup_collisions",space_lookup);reg(v,"_vspace_get_contact_list",space_contacts);reg(v,"_vspace_feedback_position",space_feedback);
         reg(v,"_vspace_shift_position",space_shift_position);

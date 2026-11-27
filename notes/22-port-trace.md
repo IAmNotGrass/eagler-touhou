@@ -105,7 +105,7 @@ Squirrel 改用 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译，由 `probe_trace.hpp`
 
 - **12,591,449 条脚本记录与原版全部一致**，9,005 帧，浮点容忍为 0。vspace 碰撞全部由宿主自己计算。
 - 2,145 段同一原生函数的连续调用只在顺序上不同（音频和 `setposition`，见 PLAN 的 C 项），按规则视为相同。
-- 液体仍用回放流（影子对照显示宿主替身与原版不一致，这是预期的，液体尚未实现）。
+- 液体由宿主自己求解（第八轮、第 27 篇）。human-3 是异步调度下录的，这里按录像里的液体结果走；关闭结果流、对固定调度基准时，human-3 和 Marisa 都逐位一致。
 
 回归（第六轮）：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；不带 trace 的标题运行 543/543 完成；网页版重新编译通过（wasm 2,948,914 字节）。plang 与时间轴的单元检查这一轮没有改动相关代码，未重跑。
 
@@ -151,6 +151,24 @@ Chrome 用同一份帧内按键记录与起始存档，关闭液体结果流后�
 
 固定调度基准中有 25,967 帧包含动态粒子，单帧最多 130 个。该路线已覆盖 1,914 次动态粒子生成、4,223 次非零命中计数和 182 次非零清除结果。样本中未调用 `_liquid_hittest` 和 `_liquid_get_staticcount`。当前第 7348 帧的差异可用这份录像稳定复现。
 
+## 第八轮：液体求解器
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 37 | 液体引擎（liquid.avs）是带压力迭代的粒子流体：粘性、积分、删除、重新入格、密度与右端项、Gauss–Seidel 压力迭代、压力梯度、速度修正，计数网格供 `_liquid_hitcount`/`_liquid_kill` 采样。规则见第 27 篇 | 新增 `tools/probe_liquid.hpp`，每帧在脚本前执行一批（固定调度，等同录制器的 `--liquid-frame-sync`），14 个原生函数全部实现，替换原来的回放替身 |
+| 38 | 每一步的系数由积压决定，动态粒子为 0 的帧不推进"已处理"，所以第一批水出现时积压被截成 3（dt 4、重力 0.135），之后每帧 1，请求计数为 3 的倍数的帧走两步 | 照原版实现，粒子快照确认 |
+| 39 | `_system_sleep` 只在 trace 回放时注册，正常运行调用会失败 | 总是注册，参数检查与报错文字同原版，立即返回 |
+| 40 | 宿主构建允许 FMA 合并 | Linux 构建加 `-ffp-contract=off`（网页版本来就有）；`run_entry_probe.py` 的重建检查改为覆盖全部 `probe_*.hpp` |
+
+验证：宿主关闭液体结果流（`--no-liquid-streams`），与原版固定调度基准逐帧比较粒子快照（`--liquid-diagnostic`，与录制器同格式）和脚本 trace：
+
+- `story-marisa-1`：第 1–41,471 帧粒子状态逐位一致，脚本 74,622,031 条一致。
+- `human-3`：第 1–9,003 帧粒子状态逐位一致，脚本 13,274,970 条一致。
+
+不关闭液体结果流时（例如 `run_port_oracle.py human-3`），脚本照录像里的结果走，宿主算出的结果只做影子对照。human-3 是异步调度下录的，影子对照会显示不一致（第一处在第 2,729 帧），这是原版调度的不确定性，不是求解器的问题。
+
+回归（第八轮）：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；human-3 带结果流仍为 12,591,449 条全部一致；不带 trace 的标题运行 543/543；网页版重新编译通过（wasm 2,965,701 字节）。
+
 ## 用法
 
 ```bash
@@ -166,6 +184,6 @@ python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/por
 
 ## 下一步
 
-1. 换下一份录像（PLAN 的 B 项）：human-3 已全部一致，需要覆盖更多内容的真人录像（第一关之后、其他角色、free battle 等），从新的第一处差异继续。
-2. 网页版接入 `--trace`/`--replay`（PLAN 的 D 项），在浏览器里跑同一份对照，确认 wasm 的 double libm 舍入成 float 后同样一致。
-3. 绘制：plang 气泡与立绘、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不进入脚本 trace，需要截图对照。液体放在最后（原版本身不逐位可复现，见第 21 篇）。
+1. 换下一份录像（PLAN 的 B 项）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。
+2. 网页版对照（PLAN 的 D 项）：`tools/run_web_oracle.mjs` 已能在 Chrome 里跑（第七轮），需要用新的宿主重新构建，关闭液体结果流跑同一份 Marisa 基准，确认 wasm 也逐位一致。
+3. 绘制：液体（`_liquid_plot`）、plang 气泡与立绘、`canvas.line`、tilemap 动画图块。这些不进入脚本 trace，需要截图对照。

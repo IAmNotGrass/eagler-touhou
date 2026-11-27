@@ -52,7 +52,7 @@ python3 -I tools/run_recorder.py mash-a --frames 4600 --input work/oracle/inputs
 python3 -I tools/rectrace.py compare work/oracle/runs/mash-a/trace.bin work/oracle/runs/mash-b/trace.bin
 ```
 
-移植版宿主可以用同一份录像回放并输出同格式 trace（`tools/probe_trace.hpp`），用 `python3 -I tools/run_port_oracle.py human-3` 和原版逐条对照。human-3（开场、故事模式、第一段剧情、第一关战斗到结算画面，9,005 帧）的 12,591,449 条脚本记录已全部一致，浮点逐位相同。详见[第 22 篇](notes/22-port-trace.md)。
+移植版宿主可以用同一份录像回放并输出同格式 trace（`tools/probe_trace.hpp`），用 `python3 -I tools/run_port_oracle.py human-3` 和原版逐条对照。human-3（开场、故事模式、第一段剧情、第一关战斗到结算画面，9,005 帧）的 12,591,449 条脚本记录已全部一致，浮点逐位相同。液体由宿主自己求解（`tools/probe_liquid.hpp`，[第 27 篇](notes/27-liquid.md)），Windows 上录的魔理沙故事模式全程（41,472 帧）粒子状态和 74,622,031 条脚本记录都与原版逐位一致。详见[第 22 篇](notes/22-port-trace.md)。
 
 ## 验证
 

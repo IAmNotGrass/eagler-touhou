@@ -73,6 +73,10 @@ def main():
                     help='launch exactly as a player would (only --batch and --play/--frames): replays go to game/replays')
     ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
+    ap.add_argument('--liquid-frame-sync', action='store_true',
+                    help='wait for the liquid worker after each wake, so liquid is reproducible (notes/27); use a replay without liquid streams')
+    ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME',
+                    help='write liquid-state.bin snapshots from this frame (notes/27)')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
                          '(the game then runs but never presents a frame on this machine)')
@@ -95,6 +99,10 @@ def main():
     run_dir.mkdir(parents=True)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith('TH175REC_')}
+    if args.liquid_frame_sync:
+        env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
+    if args.liquid_diagnostic_from is not None:
+        env['TH175REC_LIQUID_FROM'] = str(args.liquid_diagnostic_from)
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),
