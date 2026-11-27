@@ -442,7 +442,9 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第七轮（2026-11-27，Windows 上的会话）：录了魔理沙故事模式 `story-marisa-1`（41,472 帧）；查明原版液体的不确定性来自专用工作线程的调度，录制器加 `--liquid-frame-sync` 固定后两次运行粒子状态逐字节一致；网页版接入 trace 对照（`tools/run_web_oracle.mjs`）。见第 22 篇第七轮、第 26 篇。
 
-第八轮（同日）：液体求解器 `tools/probe_liquid.hpp`（第 27 篇），按固定调度每帧执行一批。关闭液体结果流对固定调度基准：Marisa 第 1–41,471 帧粒子状态逐位一致、脚本 74,622,031 条一致；human-3 第 1–9,003 帧粒子状态逐位一致、脚本 13,274,970 条一致。`_system_sleep` 总是注册；Linux 构建关闭 FMA 合并；`run_recorder.py` 加 `--liquid-frame-sync`/`--liquid-diagnostic-from`，新增 `tools/replay_without_liquid.py`。回归全部通过。
+第八轮（同日）：液体求解器 `tools/probe_liquid.hpp`（第 27 篇），按固定调度每帧执行一批。关闭液体结果流对固定调度基准：Marisa 第 1–41,471 帧粒子状态逐位一致、脚本 74,622,031 条一致；human-3 第 1–9,003 帧粒子状态逐位一致、脚本 13,274,970 条一致。`_system_sleep` 总是注册；Linux 构建关闭 FMA 合并；`run_recorder.py` 加 `--liquid-frame-sync`/`--liquid-diagnostic-from`，新增 `tools/replay_without_liquid.py`。回归全部通过。网页版在 Chrome 里跑 Marisa 全程，trace 与 Linux 宿主逐字节相同。
+
+第九轮（同日）：用户录了灵梦故事模式。录制时没开固定调度的 reimu-1 在有水之后回放会与实际操作分开，于是让录制器在录制时也能固定液体调度，重录的 reimu-2 去掉液体结果流回放 1,560/1,560 同步通过。宿主补了注音文字、超过 2 GB 的 trace、未绑定的着色器槽位、`_input_get_asyncstate`、`_input_invalid_period`、`_random_create_generator`，reimu-2 到第 47,770 帧与原版一致（71,449,273 条）；下一处是 `_fileparser_opencsv`。见第 22 篇第九轮。
 
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 

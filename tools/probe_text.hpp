@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <climits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -18,7 +19,10 @@ namespace probe_text {
 inline void ft_check(FT_Error error,const char *operation){if(error)throw std::runtime_error(std::string(operation)+": FreeType error "+std::to_string(error));}
 // Text with \C[r,g,b] commands removed. tints[i] is the colour in effect at byte i
 // of `text`; a command before the first visible character sets the initial colour.
-struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::array<float,3> tint={{1,1,1}};};
+// \R[base|ruby] (',' also separates): the base stays in `text`, bytes
+// [first, last) of it carry the ruby text (run builder 0f375460).
+struct RubySpan {size_t first,last;std::string text;};
+struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::array<float,3> tint={{1,1,1}};std::vector<RubySpan> rubies;};
 inline ColoredText colored_text(const std::string &text){
     if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
     ColoredText out;std::array<float,3> current={{1,1,1}};
@@ -33,6 +37,15 @@ inline ColoredText colored_text(const std::string &text){
                 tint[component]=value/255.0f;
             }
             current=tint;
+        }else if(text.compare(i,3,"\\R[")==0){
+            i+=3;std::vector<std::string> params(1);
+            while(i<text.size() && text[i]!=']'){char c=text[i++];if(c==','||c=='|')params.emplace_back();else params.back().push_back(c);}
+            if(i>=text.size() || params.size()<2 || params[0].empty() || params[1].empty())throw std::runtime_error("invalid textbox ruby command");
+            ++i;
+            for(int k=0;k<2;++k)if(params[k].find('\\')!=std::string::npos)throw std::runtime_error("textbox commands inside ruby are not implemented");
+            RubySpan span{out.text.size(),0,params[1]};
+            for(char c:params[0]){out.text.push_back(c);out.tints.push_back(current);}
+            span.last=out.text.size();out.rubies.push_back(span);
         }else{out.text.push_back(text[i++]);out.tints.push_back(current);}
     }
     // The resource tint is the first visible character's colour (or the last command).
@@ -161,7 +174,22 @@ public:
         if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
         if(o.wordwrap!=0)throw std::runtime_error("textbox automatic wordwrap is not implemented");
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
-        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;};std::vector<Placement> placed;
+        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;};std::vector<Placement> placed;
+        // Ruby (0f375460, layout 0f375b10, drawing 0f374440): the ruby runs use their
+        // own style, size 8 with the base face and weight 0 (constructor 0f373b30,
+        // never changed by a setter), drawn as normal weight here. Only the first base
+        // run carries the ruby; its line gets (int)ruby height + run height + 1.
+        struct RubyLayout{size_t first_cp,last_cp,first_glyph=0,last_glyph=0;std::vector<Glyph> glyphs;std::array<float,3> tint;bool placed=false;};
+        std::vector<RubyLayout> rubies;
+        {std::vector<size_t> cp_byte;size_t byte=0;const std::string &t=formatted.text;
+            for(auto cp:codepoints){cp_byte.push_back(byte);bool escaped=byte+1<t.size() && t[byte]=='\\' && (t[byte+1]=='n'||t[byte+1]=='r'||t[byte+1]=='t');byte+=escaped?2:cp.bytes;}
+            for(auto &r:formatted.rubies){RubyLayout l;l.first_cp=l.last_cp=SIZE_MAX;
+                for(size_t ci=0;ci<cp_byte.size();++ci)if(cp_byte[ci]>=r.first && cp_byte[ci]<r.last){if(l.first_cp==SIZE_MAX)l.first_cp=ci;l.last_cp=ci;}
+                if(l.first_cp==SIZE_MAX)throw std::runtime_error("textbox ruby without base text");
+                Options ro=o;ro.size=8;ro.weight=400;
+                for(auto rc:decode(r.text))l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));
+                if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
+                l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
         // Layout 0f375b10: every run but a line's last adds char_spacing to the
         // line width. A '\n' is a glyphless run counted at the start of the next
@@ -173,7 +201,10 @@ public:
             if(cp.value=='\n'){finish(true);continue;}
             if(cp.value=='\r'||cp.value=='\t')continue; // The run builder (0f375460) frees these runs.
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
-            Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");line_height=std::max(line_height,g.cell_height);
+            Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
+            int run_height=g.cell_height;
+            for(auto &r:rubies){if(r.first_cp==ci){run_height=r.glyphs[0].cell_height+g.cell_height+1;r.first_glyph=placed.size();r.placed=true;}if(r.last_cp==ci)r.last_glyph=placed.size();}
+            line_height=std::max(line_height,run_height);
             placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci]});x+=placed.back().glyph.advance+o.char_spacing;
             if(std::abs(x)>32768 || std::abs(y)>32768)throw std::runtime_error("textbox layout exceeds prototype limit");
         }
@@ -183,13 +214,30 @@ public:
             float shift=o.h_align==1?(o.wrap_width-line.width)*0.5f:o.h_align==2?o.wrap_width-line.width:0;
             float vertical=o.v_align==1?(-1-out.height)*0.5f:o.v_align==2?-1-out.height:0;
             // Original alignment also uses the default (-1) wrap width as its anchor.
-            for(size_t i=line.first;i<line.last;++i){auto &p=placed[i];float logical_x=p.x+shift,logical_y=line.y+line.height-p.glyph.cell_height+vertical;
+            for(size_t i=line.first;i<line.last;++i){auto &p=placed[i];float logical_x=p.x+shift,logical_y=line.y+line.height-p.glyph.cell_height+vertical;p.lx=logical_x;p.ly=logical_y;
                 out.glyphs.push_back({p.codepoint,logical_x,logical_y,p.glyph.advance,p.glyph.cell_height});
                 auto offset=o.character_offsets.find(p.codepoint);
                 CharacterOffset delta=offset==o.character_offsets.end()?CharacterOffset():offset->second;
                 // Offsets are copied into a run at settext, without changing its layout.
                 p.x=ink_position(logical_x,delta.x,p.glyph.left);p.y=ink_position(logical_y,delta.y,p.glyph.offset_y);
                 if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}}
+        }
+        std::vector<Placement> ruby_placed;
+        for(auto &r:rubies){
+            if(!r.placed)continue;
+            const Placement &a=placed[r.first_glyph],&b=placed[r.last_glyph];
+            float total=0.0f;for(auto &g:r.glyphs)total=total+(float)g.advance;
+            float n=(float)(int)r.glyphs.size(),r0=(float)r.glyphs[0].advance;
+            float span=((float)b.glyph.advance+b.lx)-a.lx;
+            float step=span/n,offset;
+            if(r0<=step)offset=(n*step-span)*0.5f-(step*0.5f-r0*0.5f);
+            else{offset=(total-span)*0.5f;step=r0;}
+            float rx=a.lx-offset;
+            int ry=(int)std::floor((double)((a.ly-(float)r.glyphs[0].cell_height)-1.0f));
+            for(auto &g:r.glyphs){
+                Placement p{g,(int)std::floor((double)rx)+g.left,ry+g.offset_y,0,r.tint};
+                if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}
+                ruby_placed.push_back(std::move(p));rx=rx+step;}
         }
         out.origin_x=min_x-o.margin;out.origin_y=min_y-o.margin;
         out.texture_width=max_x-min_x+o.margin*2;out.texture_height=max_y-min_y+o.margin*2;
@@ -200,6 +248,7 @@ public:
             size_t index=((size_t)(p.y+gy-out.origin_y)*out.texture_width+p.x+gx-out.origin_x)*4;
             unsigned a=p.glyph.alpha[(size_t)gy*p.glyph.width+gx],old=rgba[index];rgba[index]=a+(old*(255-a)+127)/255;}};
         out.rgba=blank();
+        for(auto &p:ruby_placed)placed.push_back(std::move(p));
         for(auto &p:placed)stamp(out.rgba,p);
         for(auto &p:placed){
             if(!p.glyph.width || !p.glyph.height)continue;

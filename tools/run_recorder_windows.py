@@ -95,7 +95,7 @@ def main():
     ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME', help='sample the original liquid state from this frame')
-    ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake')
+    ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake (recording or playback; notes/27)')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     args = ap.parse_args()
 
@@ -105,8 +105,6 @@ def main():
         ap.error('label must be a single directory name')
     if args.liquid_diagnostic_from is not None and not 0 < args.liquid_diagnostic_from <= 0xffffffff:
         ap.error('--liquid-diagnostic-from requires a positive frame number')
-    if args.liquid_frame_sync and not args.play:
-        ap.error('--liquid-frame-sync requires --play')
     games = running_games()
     if games:
         sys.exit('another game.exe is running:\n' + '\n'.join(games))

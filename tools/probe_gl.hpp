@@ -58,6 +58,7 @@ class ProbeGL {
 #undef GL_FN
     SDL_Renderer *renderer_;SDL_GLContext context_;
     GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0;
+    SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     struct State {
         ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
 #ifdef __EMSCRIPTEN__
@@ -154,7 +155,7 @@ public:
         SamplerParameteri(sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         printf("GL shader backend version=%s\n",GetString(GL_VERSION));
     }
-    ~ProbeGL(){if(sampler_)DeleteSamplers(1,&sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
+    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
     std::unique_ptr<Shader> compile(const std::string &fragment) {
         activate();
         const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
@@ -196,6 +197,11 @@ public:
         if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
         if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
         if(SDL_GetRenderTarget(renderer_)!=target)throw std::runtime_error("canvas SDL target is not selected");
+        // Direct3D 11 samples a shader slot with no resource bound as 0 in every
+        // channel. Created before the GL state is saved: SDL binds textures itself.
+        if(!zero_){zero_=SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STATIC,1,1);
+            const unsigned char none[4]={0,0,0,0};if(!zero_ || !SDL_UpdateTexture(zero_,nullptr,none,4))throw std::runtime_error("cannot create the unbound-slot texture");}
+        GLuint zero=texture(zero_);
         activate();State state(*this);std::vector<GLuint> inputs;for(auto *source:sources)inputs.push_back(texture(source));
         if(target){GLuint output=texture(target);for(GLuint input:inputs)if(input==output)throw std::runtime_error("canvas source/target feedback is invalid");
             BindFramebuffer(GL_FRAMEBUFFER,fbo_);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output,0);
@@ -208,7 +214,11 @@ public:
         BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
         UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,sampler_);}
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
-        for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];if((size_t)unit>=inputs.size())throw std::runtime_error("shader texture slot is not bound");Uniform1i(shader.samplers[i],unit);}
+        for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];
+            if((size_t)unit>=inputs.size()){
+                if(unit<0 || unit>=4)throw std::runtime_error("shader texture slot outside the four saved units");
+                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,zero);BindSampler(unit,sampler_);}
+            Uniform1i(shader.samplers[i],unit);}
         if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
             BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}

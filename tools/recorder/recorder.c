@@ -1925,11 +1925,9 @@ static void init(void) {
         if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
     } else if (env_path(L"TH175REC_INPUT", path, 600)) load_input_script(path);
-    if (liquid_frame_sync) {
-        if (!playback) {
-            logm("liquid frame sync: replay required\n", 0, 0, 0, 0);
-            ExitProcess(20);
-        }
+    /* While recording, frame sync makes the live liquid reproducible: the replay
+     * can later be re-simulated without its liquid streams (notes/27). */
+    if (liquid_frame_sync && playback) {
         for (unsigned k = 0; k < NSTREAMS; ++k) {
             const char *name = stream_natives[k].name;
             if (streams[k].n && str_len(name) >= 8 && !memcmp(name, "_liquid_", 8)) {

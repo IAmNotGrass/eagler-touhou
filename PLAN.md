@@ -38,14 +38,15 @@ python3 -I tools/run_port_oracle.py <名称>
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
 | vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
 | 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
-| libm 逐位一致 | Linux 宿主完成（按 double 调用再转 float，与原版相同）；网页版待 D 项确认 |
+| libm 逐位一致 | 完成：Linux 宿主与网页版都与原版相同（按 double 调用再转 float） |
+| 网页版对照（D） | 完成：Chrome 中 Marisa 全程 41,472 帧的 trace 与 Linux 宿主逐字节相同（第 22 篇第八轮） |
 
 ## 待办
 
 字母只是分组，不是严格的先后。当前节奏：
 
-1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod（`th175rec.exe`，第 25 篇）在 Windows 或 Linux 上录，交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 跑出基准（第 27 篇）。
-2. D 网页版对照：`tools/run_web_oracle.mjs` 已能在 Chrome 里跑（第 22 篇第七轮）。用新的宿主重新构建，关闭液体结果流跑 Marisa 全程，确认 wasm 的 libm 和液体也逐位一致。
+1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已录好，宿主对照进行中。
+2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
 3. A 的其余各项：绘制（液体、plang 气泡与立绘、`canvas.line`、tilemap 动画图块），需要截图对照。
 4. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 

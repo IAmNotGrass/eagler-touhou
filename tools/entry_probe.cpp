@@ -8,6 +8,7 @@
 #include "probe_cgs.hpp"
 #include "probe_trace.hpp"
 #include <algorithm>
+#include <random>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -65,7 +66,9 @@ struct Host {
     std::map<int,std::vector<int>> input_assignments;
     int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     int wait_release[4]={0,0,0,0};
+    int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
     int16_t hold_count[32]={},hold_timer[32]={};int hold_frames=0;   // input.avs hold state (pad 1)
+    bool input_focused=false;
     probe_liquid::Engine liquid;FILE *liquid_diagnostic=nullptr;unsigned liquid_diagnostic_from=0;
     std::vector<float> vspace_metrics,vspace_viewport;
     unsigned delayload_revision=0,delayload_baseline=0,delayload_requests=0;bool frameset_combine=true;
@@ -1324,6 +1327,18 @@ static SQInteger input_wait_release(HSQUIRRELVM v){
     if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}
     sq_settop(v,top);return 0;
 }
+// _input_invalid_period(VPAD_ID, frames) (012f9160): while the pad's counter is
+// nonzero its keys count as released (counts restart at 0); a positive counter
+// drops by one each update (012f1a40). The 32 fields are set to 0 at once.
+static SQInteger input_invalid_period(HSQUIRRELVM v){
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments");
+    SQInteger code=-1,frames=-1;sq_getinteger(v,2,&code);sq_getinteger(v,3,&frames);
+    if(code!=0 && code!=0x20 && code!=0x40 && code!=0x60)return sq_throwerror(v,"invalid device identifer (rewuire about \"VPAD_ID_1\")");
+    int pad=(int)(code/0x20);host(v).invalid_period[pad]=(int)frames;
+    SQInteger top=sq_gettop(v);sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad+1);sq_pushstring(v,name,-1);
+    if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}
+    sq_settop(v,top);return 0;
+}
 // Root globals the kernel rewrites every tick before input; pinned like the recorder.
 static void write_engine_globals(HSQUIRRELVM v){
     SQInteger top=sq_gettop(v);sq_pushroottable(v);
@@ -1332,11 +1347,45 @@ static void write_engine_globals(HSQUIRRELVM v){
     for(int i=0;i<4;i++){sq_pushstring(v,keys[i],-1);sq_pushinteger(v,values[i]);sq_rawset(v,-3);}
     sq_settop(v,top);
 }
+// One key through the keyboard device's query (input.avs 012f34b0): no query when
+// the window is not in front, Alt keys always read as up, and Enter reads as up
+// while Alt is down. Exact replays answer from the recorded GetAsyncKeyState
+// results in call order; older replays from held keys; live runs from SDL.
+static bool key_query(Host &h,int key,bool focused){
+    auto &replay=th175_trace::state();auto &queries=replay.key_queries;
+    if(queries.enabled){
+        if(!focused || key>=256 || key==0x12 || key==0xa4 || key==0xa5)return false;
+        if(key==13 && (queries.read(0x12,replay.frame)&0x8000))return false;
+        return (queries.read((unsigned)key,replay.frame)&0x8000)!=0;
+    }
+    if(replay.replay)return !replay.unfocused && key>=0 && key<256 && replay.held[key];
+    int length=0;const bool *keys=SDL_GetKeyboardState(&length);
+    SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
+    if(key>=65 && key<=90)scan=(SDL_Scancode)(SDL_SCANCODE_A+key-65);
+    else if(key==38)scan=SDL_SCANCODE_UP;else if(key==40)scan=SDL_SCANCODE_DOWN;else if(key==37)scan=SDL_SCANCODE_LEFT;else if(key==39)scan=SDL_SCANCODE_RIGHT;
+    else if(key==13)scan=SDL_SCANCODE_RETURN;else if(key==8)scan=SDL_SCANCODE_BACKSPACE;else if(key==27)scan=SDL_SCANCODE_ESCAPE;else if(key==32)scan=SDL_SCANCODE_SPACE;
+    return focused && scan>0 && scan<length && keys[scan];
+}
+// input.avs 012f88b0: false while the window is not in front, otherwise the
+// keyboard device (enabled for the call, 012f2100) is asked about one key.
+static SQInteger input_asyncstate(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger key=0;sq_getinteger(v,2,&key);auto &h=host(v);
+    // Devices: 0 keyboard, 1-4 the XInput pads (012f3720), then DirectInput
+    // controllers, which the recorder hides; an index past the list reads false.
+    if(key>=256){
+        int device=(int)((key&0xffff)>>8);
+        if(device<=4 && th175_trace::state().pads_recorded)return sq_throwerror(v,"_input_get_asyncstate for a recorded controller is not implemented");
+        sq_pushbool(v,false);return 1;   // no controller connected
+    }
+    if(key==1 || key==2 || key==4 || key==0xd8 || key==0xd9)return sq_throwerror(v,"_input_get_asyncstate for mouse buttons is not implemented");
+    sq_pushbool(v,h.input_focused && key_query(h,(int)key,h.input_focused));return 1;
+}
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.space.frame();
     if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
     h.liquid.frame();
-    h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
+    h.sdl->poll();bool focused=SDL_GetKeyboardFocus()!=nullptr;
     auto &replay=th175_trace::state();bool downs[32]={};
     auto &queries=replay.key_queries;
     if(queries.enabled){
@@ -1344,23 +1393,12 @@ static void update_input(HSQUIRRELVM v){
         // The original checks the foreground window a second time on the parent-window path.
         if(!focused)queries.read(th175_trace::KeyQueries::focus,replay.frame);
     }
-    for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i]){
-        if(queries.enabled){
-            if(!focused || key>=256 || key==0x12 || key==0xa4 || key==0xa5)continue;
-            // Native checks Alt separately for every Enter binding.
-            if(key==13 && (queries.read(0x12,replay.frame)&0x8000))continue;
-            if(queries.read((unsigned)key,replay.frame)&0x8000)down=true;
-            continue;
-        }
-        if(replay.replay){if(!replay.unfocused && key>=0 && key<256 && replay.held[key])down=true;continue;}
-        SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
-        if(key>=65 && key<=90)scan=(SDL_Scancode)(SDL_SCANCODE_A+key-65);
-        else if(key==38)scan=SDL_SCANCODE_UP;else if(key==40)scan=SDL_SCANCODE_DOWN;else if(key==37)scan=SDL_SCANCODE_LEFT;else if(key==39)scan=SDL_SCANCODE_RIGHT;
-        else if(key==13)scan=SDL_SCANCODE_RETURN;else if(key==8)scan=SDL_SCANCODE_BACKSPACE;else if(key==27)scan=SDL_SCANCODE_ESCAPE;else if(key==32)scan=SDL_SCANCODE_SPACE;
-        if(focused && scan>0 && scan<length && keys[scan])down=true;
-    }
-        downs[i]=down;
-    }
+    h.input_focused=focused;   // input.avs 0130ca34, read again by _input_get_asyncstate
+    // Every binding is queried, even after one is down (the original reads them all).
+    for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
+    // The keys are still queried (the recorded query order depends on it), then dropped.
+    bool invalid=h.invalid_period[0]!=0;
+    if(invalid)for(int i=0;i<32;i++){downs[i]=false;h.input_frames[i]=0;}
     // input.avs 012f1a40: while the hold group is not active in the gameobject
     // system (e.g. _gameobject_limit_group freezes it), hold-enabled actions
     // pressed during that time are tracked; when the group is active again, those
@@ -1381,6 +1419,7 @@ static void update_input(HSQUIRRELVM v){
         }
     }
     for(int i=0;i<32;i++)h.input_states[i]=h.input_frames[i];
+    for(int &n:h.invalid_period)if(n>0)--n;
     write_pads(v,h.input_states);
 }
 static SQInteger system_time(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(SDL_GetTicks()&0x7fffffff));return 1;}
@@ -1491,6 +1530,42 @@ static uint32_t space_arg(HSQUIRRELVM v,SQInteger i,SQInteger fallback){SQIntege
 static SQInteger space_lookup(HSQUIRRELVM v){
     SQInteger n=sq_gettop(v);if(n<2||n>4)return sq_throwerror(v,"invalid arguments.");
     bool hit=host(v).space.lookup_collisions(space_arg(v,2,0),space_arg(v,3,-1),space_arg(v,4,-1));sq_pushbool(v,hit?SQTrue:SQFalse);return 1;
+}
+// random.avs: _random_create_generator(algorithm[, seed]) (0f8c1b70). Algorithm 1
+// is MT19937 (default seed 5489), anything else std::minstd_rand (state 1)
+// (factory 0f8c1860). srand returns 0; rand and _call return next() & 0x7fffff.
+struct RandomGenerator {bool mt=false;std::mt19937 m;uint32_t x=1;};
+static char random_tag;
+static HSQOBJECT random_class;static bool random_ready=false;
+static SQInteger random_release(SQUserPointer p,SQInteger){delete (RandomGenerator*)p;return 0;}
+static RandomGenerator *random_self(HSQUIRRELVM v){SQUserPointer p=nullptr;if(SQ_FAILED(sq_getinstanceup(v,1,&p,&random_tag)))return nullptr;return (RandomGenerator*)p;}
+static void random_seed(RandomGenerator &g,uint32_t seed){if(g.mt)g.m.seed(seed);else{uint32_t r=seed%0x7fffffffu;g.x=r?r:1;}}   // 0f8c1440 / 0f8c16c0
+static uint32_t random_next(RandomGenerator &g){                                                                                   // 0f8c1490 / 0f8c1700
+    if(g.mt)return (uint32_t)g.m()&0x7fffff;
+    g.x=(uint32_t)((uint64_t)g.x*48271u%0x7fffffffu);return g.x;
+}
+static SQInteger random_srand(HSQUIRRELVM v){
+    auto *g=random_self(v);if(!g)return sq_throwerror(v,"invalid instance");
+    SQInteger seed=0;sq_getinteger(v,2,&seed);random_seed(*g,(uint32_t)seed);sq_pushinteger(v,0);return 1;
+}
+static SQInteger random_rand(HSQUIRRELVM v){
+    auto *g=random_self(v);if(!g)return sq_throwerror(v,"invalid instance");
+    sq_pushinteger(v,(SQInteger)(random_next(*g)&0x7fffff));return 1;
+}
+static SQInteger random_create(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=2 && n!=3)return sq_throwerror(v,"invalid arguments. (USAGE: _random_create_generator(_algorithm, [_seed]);)");
+    SQInteger algorithm=0;sq_getinteger(v,2,&algorithm);
+    auto *g=new RandomGenerator;g->mt=algorithm==1;
+    if(n==3){SQInteger seed=0;sq_getinteger(v,3,&seed);random_seed(*g,(uint32_t)seed);}
+    if(!random_ready){
+        sq_newclass(v,SQFalse);sq_settypetag(v,-1,&random_tag);
+        sq_pushstring(v,"srand",-1);sq_newclosure(v,random_srand,0);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"rand",-1);sq_newclosure(v,random_rand,0);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_call",-1);sq_newclosure(v,random_rand,0);sq_newslot(v,-3,SQFalse);
+        sq_resetobject(&random_class);sq_getstackobj(v,-1,&random_class);sq_addref(v,&random_class);sq_pop(v,1);random_ready=true;
+    }
+    sq_pushobject(v,random_class);sq_createinstance(v,-1);sq_remove(v,-2);
+    sq_setinstanceup(v,-1,g);sq_setreleasehook(v,-1,random_release);return 1;
 }
 struct ContactList {std::vector<uint32_t> ids;};
 static char contact_list_tag;
@@ -1696,7 +1771,7 @@ int main(int argc,char **argv) {
         reg(v,"_tilemap_restorefile",tile_restore);reg(v,"_tilemap_destroy",tile_destroy);reg(v,"_tilemap_set_activearea",tile_activearea);
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
         register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
-        reg(v,"_input_clear",input_clear);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
+        reg(v,"_random_create_generator",random_create);reg(v,"_input_clear",input_clear);reg(v,"_input_get_asyncstate",input_asyncstate);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_invalid_period",input_invalid_period);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
         sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);

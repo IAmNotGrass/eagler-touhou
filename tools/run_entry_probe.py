@@ -23,7 +23,7 @@ def build(vendor, work, source, sdl_root=None, giflib=None):
         raise ValueError('Squirrel v3.1 source tree is incomplete; see notes/03-native-api-and-entry.md')
     files = [Path(__file__),source] + sorted(source.parent.glob('probe_*.hpp')) + units + sorted(vendor.rglob('*.h'))
     # SSE2 float math, as the original (MSVC/clang-cl x86) and wasm: x87 extended precision rounds differently.
-    flags = ['-std=c++17','-m32','-msse2','-mfpmath=sse','-ffp-contract=off','-O2','-fno-strict-aliasing','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS']
+    flags = ['-std=c++17','-m32','-msse2','-mfpmath=sse','-ffp-contract=off','-D_FILE_OFFSET_BITS=64','-O2','-fno-strict-aliasing','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS']
     link=[]
     if sdl_root is not None:
         library=sdl_root/'usr/lib32'

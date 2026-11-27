@@ -35,6 +35,7 @@ import argparse
 import collections
 import hashlib
 import json
+import mmap
 import struct
 import sys
 from pathlib import Path
@@ -102,7 +103,9 @@ class Reader:
 def records(path, raw=False):
     """Decode a trace. raw=True (replay conversion) keeps native ids and
     returns values as (kind, ...) tuples with string bytes."""
-    data = Path(path).read_bytes()
+    # Long recordings give traces of several GB: map the file instead of reading it.
+    with open(path, 'rb') as f:
+        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if f.seek(0, 2) else b''
     if data[:8] != b'TH175REC':
         raise SystemExit(f'{path}: not a th175rec trace')
     r = Reader(data, raw)

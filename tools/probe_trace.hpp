@@ -92,6 +92,7 @@ struct KeyQueries {
 struct State {
     bool on = false, replay = false;
     bool use_liquid_streams = true;
+    bool pads_recorded = false;             // the replay script has controller states (PAD lines)
     FILE *out = nullptr;
     std::vector<unsigned char> buf;
     unsigned frame = 0;
@@ -391,7 +392,7 @@ inline bool load_replay(const char *path) {
             st.bits.push_back(c[0] == 'f' ? (unsigned)strtoul(d, nullptr, 16) : (unsigned)strtol(d, nullptr, 10));
             continue;
         }
-        if (strcasecmp(b, "PAD") == 0) continue;   // controller replay is not wired into the host yet
+        if (strcasecmp(b, "PAD") == 0) { s.pads_recorded = true; continue; }   // controller replay is not wired into the host yet
         unsigned vk = key_code(b);
         if (vk) s.keys.push_back({(unsigned)strtoul(a, nullptr, 10), vk, n >= 3 ? (unsigned)strtoul(c, nullptr, 10) : 2u});
     }
