@@ -1,0 +1,22 @@
+{
+  "range": [
+    1,
+    41471
+  ],
+  "frames": 41471,
+  "joint_stable": 41471,
+  "statuses": [
+    {
+      "stable": 41471
+    },
+    {
+      "stable": 41471
+    }
+  ],
+  "first_particle_frames": [
+    7347,
+    7347
+  ],
+  "first_counter_difference": null,
+  "first_stable_particle_difference": null
+}

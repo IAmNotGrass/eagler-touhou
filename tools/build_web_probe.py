@@ -83,7 +83,7 @@ def main():
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
         source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
         subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
-    command=[sys.executable,str(compiler),*common,'-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
+    command=[sys.executable,str(compiler),*common,'-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sEXPORT_NAME=createTh175','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0',
         '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=1073741824','-sSTACK_SIZE=4194304',
         '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=1','--emit-symbol-map',

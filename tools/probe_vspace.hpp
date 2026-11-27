@@ -523,6 +523,22 @@ public:
     }
     bool script_object(uint32_t id,HSQOBJECT &out){Node *n=find(id);if(!n||n->instance.empty())return false;out=n->instance.object;return true;}
     void move(uint32_t id,int32_t x,int32_t y){if(Node *n=find(id))set_position(*n,x,y);}
+
+    // 01325a30: translate the whole position history without changing velocity.
+    void shift_position(uint32_t id, uint32_t dx, uint32_t dy) {
+        Node *n = find(id);
+        if (!n) return;
+        for (Snap *s : {&n->cur, &n->prev, &n->older}) {
+            s->x = static_cast<int32_t>(s->x + dx);
+            s->y = static_cast<int32_t>(s->y + dy);
+            s->b[0] = static_cast<int32_t>(s->b[0] + dx);
+            s->b[1] = static_cast<int32_t>(s->b[1] + dx);
+            s->b[2] = static_cast<int32_t>(s->b[2] + dy);
+            s->b[3] = static_cast<int32_t>(s->b[3] + dy);
+            s->dirty = true;
+        }
+        bounds(*n, n->cur);
+    }
 };
 }
 #endif

@@ -5,6 +5,7 @@
  *   - the imports of every manually mapped .avs plugin, by handing the
  *     game's module mapper (game.exe 0x414020) wrappers from GetProcAddress;
  *   - the plugins' export tables, so every avs_* entry point is observed;
+ *   - game.exe's thread event table during opt-in liquid scheduling diagnostics;
  *   - the heap SquirrelAPI object (lang_squirrel3.1.avs + 0x77df8), through
  *     which plugins register natives, write into script objects and call
  *     script closures.
@@ -318,6 +319,8 @@ static const struct { const char *name; char type; unsigned pinned; int pin; } s
     {"_input_get_devicename", 's', 0, 0},
     {"_keybuffer_getchar", 'i', 0, 0},
     {"_keybuffer_getevent", 'i', 0, 0},
+    /* The original PLang VM does not initialize its event bytes on allocation. */
+    {"getevent", 'b', 0, 0},
 };
 #define NSTREAMS (sizeof stream_natives / sizeof stream_natives[0])
 /* types: 'i' 'f' 'b' 's' (bits = offset of u16 length + bytes in pool), 'n' null,
@@ -550,7 +553,9 @@ static void hk_newclosure(HSQUIRRELVM v, SQFUNCTION fn, unsigned nfree) {
             if (name && (str_eq(name, "_system_get_updatefps") || str_eq(name, "_system_get_renderfps"))) { e->flags |= NF_CONST; e->value = 60; }
             if (name && str_eq(name, "_vspace_regist")) e->flags |= NF_HANDLE;
             int k = name ? stream_index(name, str_len(name)) : -1;
-            if (k >= 0) { e->flags |= NF_STREAM; e->value = k; }
+            if (k >= 0 && (!str_eq(name, "getevent") || str_eq(mods[m].name, "plang.avs"))) {
+                e->flags |= NF_STREAM; e->value = k;
+            }
             EnterCriticalSection(&lock);
             t_u8(TAG_NATIVE_DEF); t_u16(nnatives); t_u8(m); t_u32((unsigned)fn - mods[m].base); t_str(name, 80);
             LeaveCriticalSection(&lock);
@@ -717,6 +722,85 @@ static void add_pad(unsigned f, unsigned slot, int connected, const unsigned cha
     if (connected) memcpy(p->state, state, 16);
 }
 
+/* input.avs queries the same key more than once per frame. Save only changes,
+ * keyed by the API, key, and occurrence within the frame. */
+enum { KEYSTATE_CHANNEL = 256, FOCUS_CHANNEL = 512, RAW_CHANNELS = 513, MAX_RAW_CHANGES = 1 << 20 };
+typedef struct { unsigned frame, channel, ordinal, value, next; } raw_change;
+typedef struct { unsigned frame, ordinal, value, next, tail; } raw_channel;
+static raw_change *raw_inputs, *raw_recorded;
+static unsigned nraw_inputs, raw_inputs_cap, nraw_recorded, raw_recorded_cap;
+static unsigned raw_missed, raw_consumed;
+static int raw_enabled, raw_record_failed;
+static raw_channel raw_play[RAW_CHANNELS], raw_capture[RAW_CHANNELS];
+
+static int add_raw_input(unsigned f, unsigned channel, unsigned ordinal, unsigned value) {
+    if (channel >= RAW_CHANNELS || !ordinal || value > 0xffff || (channel == FOCUS_CHANNEL && value > 1)
+            || nraw_inputs >= MAX_RAW_CHANGES) return 0;
+    raw_channel *s = &raw_play[channel];
+    if (s->tail) {
+        const raw_change *prev = &raw_inputs[s->tail - 1];
+        if (prev->frame > f || (prev->frame == f && prev->ordinal >= ordinal)) return 0;
+    }
+    if (!grow((void **)&raw_inputs, &raw_inputs_cap, nraw_inputs, nraw_inputs + 1, sizeof(raw_change))) return 0;
+    if (s->tail) raw_inputs[s->tail - 1].next = nraw_inputs + 1;
+    else s->next = nraw_inputs + 1;
+    raw_inputs[nraw_inputs++] = (raw_change){f, channel, ordinal, value, 0};
+    s->tail = nraw_inputs;
+    return 1;
+}
+
+static int parse_raw_input(char *p, char *end) {
+    unsigned fields[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        while (p < end && *p == ' ') ++p;
+        if (p == end || *p < '0' || *p > '9') return 0;
+        unsigned value = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            unsigned digit = (unsigned)(*p++ - '0');
+            if (value > (0xffffffffu - digit) / 10u) return 0;
+            value = value * 10 + digit;
+        }
+        fields[i] = value;
+    }
+    return (p == end || *p == '\r') && add_raw_input(fields[0], fields[1], fields[2], fields[3]);
+}
+
+static unsigned raw_ordinal(raw_channel *s, unsigned at) {
+    if (s->frame != at) { s->frame = at; s->ordinal = 0; }
+    return ++s->ordinal;
+}
+
+static unsigned raw_input(unsigned channel, unsigned result) {
+    unsigned at = frame;
+    if (synthetic && raw_enabled) {
+        raw_channel *s = &raw_play[channel];
+        unsigned ordinal = raw_ordinal(s, at);
+        while (s->next) {
+            const raw_change *event = &raw_inputs[s->next - 1];
+            if (event->frame > at || (event->frame == at && event->ordinal > ordinal)) break;
+            if (event->frame != at || event->ordinal != ordinal) ++raw_missed;
+            ++raw_consumed;
+            s->value = event->value;
+            s->next = event->next;
+        }
+        result = s->value;
+    }
+    if (capturing && (!synthetic || raw_enabled)) {
+        EnterCriticalSection(&cap_lock);
+        raw_channel *s = &raw_capture[channel];
+        unsigned ordinal = raw_ordinal(s, at);
+        if (result != s->value) {
+            if (nraw_recorded < MAX_RAW_CHANGES && grow((void **)&raw_recorded, &raw_recorded_cap,
+                    nraw_recorded, nraw_recorded + 1, sizeof(raw_change))) {
+                raw_recorded[nraw_recorded++] = (raw_change){at, channel, ordinal, result, 0};
+                s->value = result;
+            } else raw_record_failed = 1;
+        }
+        LeaveCriticalSection(&cap_lock);
+    }
+    return result;
+}
+
 static unsigned key_code(const char *s, unsigned n) {
     static const struct { const char *name; unsigned vk; } names[] = {
         {"UP", 0x26}, {"DOWN", 0x28}, {"LEFT", 0x25}, {"RIGHT", 0x27}, {"ENTER", 0x0D}, {"ESC", 0x1B},
@@ -775,6 +859,13 @@ static void load_input_script(const WCHAR *path) {
         char *end = p; if (*p) ++p;
         while (line < end && (*line == ' ' || *line == '\t')) ++line;
         if (line >= end || *line == '#') continue;
+        if (line[0] == 'K' && (line + 1 == end || line[1] == ' ' || line[1] == '\r')) {
+            raw_enabled = 1;
+            if (line + 1 < end && line[1] != '\r' && !parse_raw_input(line + 1, end)) {
+                logm("input: malformed exact key sample\n", 0, 0, 0, 0); ExitProcess(19);
+            }
+            continue;
+        }
         if (line[0] == 'S' && line + 1 < end && line[1] == ' ') { parse_stream_line(line + 2, end); continue; }
         unsigned fields[3] = { 0, 0, 2 }; unsigned nf = 0;
         char *toks[3] = { 0, 0, 0 }; unsigned lens[3] = { 0, 0, 0 };
@@ -827,6 +918,23 @@ static int load_replay(const WCHAR *path) {
                 unsigned code = r_var(&c), hold = r_var(&c);
                 if (code <= VK_UNFOCUS) add_key(start, code, hold);
             }
+        } else if (tag == T_KRAW) {
+            unsigned n = r_u32(&c), at = 0;
+            if (raw_enabled || n > MAX_RAW_CHANGES) c.bad = 1;
+            raw_enabled = 1;
+            for (unsigned i = 0; i < n && !c.bad; ++i) {
+                unsigned delta = r_var(&c);
+                unsigned channel = r_var(&c), packed = r_u8(&c);
+                unsigned ordinal = (packed >> 2) + 1, value = packed & 3;
+                if (packed == 0x80) { ordinal = r_var(&c); value = r_var(&c); }
+                else if (packed >= 0x40) c.bad = 1;
+                if (delta > 0xffffffffu - at || value > 0xffff) c.bad = 1;
+                if (!c.bad) {
+                    at += delta;
+                    if (!add_raw_input(at, channel, ordinal, (value >> 1) | ((value & 1) << 15))) c.bad = 1;
+                }
+            }
+            if (c.bad || c.at != c.n) { logm("replay: malformed KRAW chunk\n", 0, 0, 0, 0); buf_free(&f); return 0; }
         } else if (tag == T_PADS) {
             unsigned n = r_u32(&c), at = 0;
             for (unsigned i = 0; i < n && !c.bad; ++i) {
@@ -1039,6 +1147,11 @@ static void put_stream(buf_t *b, const value_stream *s, unsigned k) {
 static int write_replay(int partial, int take_lock) {
     if (!record_path[0]) return 0;
     if (take_lock) EnterCriticalSection(&cap_lock);
+    if (raw_record_failed) {
+        if (take_lock) LeaveCriticalSection(&cap_lock);
+        logm("record: exact key samples exceeded storage\n", 0, 0, 0, 0);
+        return 0;
+    }
     buf_t b = { 0 };
     b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, REPLAY_FORMAT);
 
@@ -1069,6 +1182,19 @@ static int write_replay(int partial, int take_lock) {
         VirtualFree(ks, 0, MEM_RELEASE);
     }
 
+    if (!synthetic || raw_enabled) {
+        at = b_chunk(&b, T_KRAW); b_u32(&b, nraw_recorded);
+        unsigned prev = 0;
+        for (unsigned i = 0; i < nraw_recorded; ++i) {
+            const raw_change *event = &raw_recorded[i];
+            unsigned value = ((event->value << 1) & 0xffff) | (event->value >> 15);
+            b_var(&b, event->frame - prev); prev = event->frame;
+            b_var(&b, event->channel);
+            if (event->ordinal <= 16 && value <= 3) b_u8(&b, ((event->ordinal - 1) << 2) | value);
+            else { b_u8(&b, 0x80); b_var(&b, event->ordinal); b_var(&b, value); }
+        }
+        b_chunk_end(&b, at);
+    }
     at = b_chunk(&b, T_PADS); b_u32(&b, ncap_pads);
     unsigned prev = 0;
     for (unsigned i = 0; i < ncap_pads; ++i) {
@@ -1139,6 +1265,9 @@ static void hook_thread_pool(void) {
 
 /* ---------------------------------------------------------------- frames, exports */
 
+#include "liquid_diagnostic.h"
+#include "liquid_frame_sync.h"
+
 static void finish(void);
 #define CHECKPOINT_FRAMES 3600u   /* rewrite the replay once a minute, so a crash keeps most of it */
 
@@ -1160,6 +1289,7 @@ static void frame_tick(void) {
         if (child_process) TerminateProcess(child_process, 0);
         TerminateProcess(GetCurrentProcess(), 0);
     }
+    if (liquid_from) liquid_snapshot(frame);
 }
 
 typedef struct { void *orig; unsigned idx; unsigned is_frame; } export_hook;
@@ -1202,6 +1332,15 @@ static void hook_exports(int m) {
         if (memcmp(name, "avs_", 4)) continue;
         unsigned *slot = &funcs[ords[i]];
         void *orig = (void *)(base + *slot);
+        if ((liquid_from || liquid_frame_sync) && str_eq(mods[m].name, "liquid.avs") && str_eq(name, "avs_interactive")) {
+            if (*slot == 0x1700 && mods[m].size == 0x102000 && *(unsigned *)(base + 0x18218) == base + 0x1c30)
+                liquid_base = base;
+            else logm("liquid diagnostics: unsupported module layout\n", 0, 0, 0, 0);
+            if (liquid_frame_sync && (!liquid_base || !liquid_install_frame_sync())) {
+                logm("liquid frame sync: unsupported event or module layout\n", 0, 0, 0, 0);
+                ExitProcess(20);
+            }
+        }
         void *target;
         if (no_steam && str_eq(mods[m].name, "steam_api.avs")) {
             target = str_eq(name, "avs_initialize_instance") ? (void *)steam_stub_init : (void *)steam_stub0;
@@ -1304,22 +1443,32 @@ static DWORD WINAPI hk_TGT(void) {
 }
 
 static short WINAPI hk_GAKS(int vk) {
+    void *ra = __builtin_return_address(0);
     short r = synthetic ? (short)(held[vk & 0xFF] ? 0x8000 : 0) : ((short (WINAPI *)(int))real[F_GAKS])(vk);
-    t_input(F_GAKS, __builtin_return_address(0), (unsigned)vk, (unsigned short)r);
+    if (input_mod != 255 && caller_mod(ra) == input_mod) r = (short)raw_input(vk & 0xff, (unsigned short)r);
+    t_input(F_GAKS, ra, (unsigned)vk, (unsigned short)r);
     cap_key((unsigned)vk, r);
     return r;
 }
 static short WINAPI hk_GKS(int vk) {
+    void *ra = __builtin_return_address(0);
     short r = synthetic ? (short)(held[vk & 0xFF] ? 0x8000 : 0) : ((short (WINAPI *)(int))real[F_GKS])(vk);
-    t_input(F_GKS, __builtin_return_address(0), (unsigned)vk, (unsigned short)r);
+    if (input_mod != 255 && caller_mod(ra) == input_mod) r = (short)raw_input(KEYSTATE_CHANNEL + (vk & 0xff), (unsigned short)r);
+    t_input(F_GKS, ra, (unsigned)vk, (unsigned short)r);
     cap_key((unsigned)vk, r);
     return r;
 }
 static HWND WINAPI hk_GFW(void) {
+    void *ra = __builtin_return_address(0);
     HWND r = ((HWND (WINAPI *)(void))real[F_GFW])();
     if (synthetic && main_hwnd) r = unfocused ? NULL : main_hwnd;
-    t_input(F_GFW, __builtin_return_address(0), 0, r == main_hwnd);
-    if (capturing && r != main_hwnd && input_mod != 255 && caller_mod(__builtin_return_address(0)) == input_mod) {
+    int input = input_mod != 255 && caller_mod(ra) == input_mod;
+    if (input) {
+        unsigned focused = raw_input(FOCUS_CHANNEL, r == main_hwnd);
+        if (synthetic && raw_enabled) r = focused ? main_hwnd : NULL;
+    }
+    t_input(F_GFW, ra, 0, r == main_hwnd);
+    if (capturing && r != main_hwnd && input) {
         cap_unfocus_frame = frame + 1;
         cap_mark(VK_UNFOCUS, frame);
     }
@@ -1699,6 +1848,8 @@ static void finish_impl(int take_lock) {
     int replay_bytes = capturing ? write_replay(0, take_lock) : 0;
     logm("finish: frames %u natives %u exports %u trace bytes %u\n", frame, nnatives, nexports, (unsigned)total_bytes);
     logm("finish: objects %u arena %u sqapi %x\n", obj_next - 1, arena_used, (unsigned)sqapi, 0);
+    if (raw_enabled) logm("finish: %u missed exact key or focus changes, %u pending\n",
+                          raw_missed, nraw_inputs - raw_consumed, 0, 0);
     for (unsigned k = 0; k < NSTREAMS; ++k) {
         if (streams[k].fed || streams[k].pinned) logs("finish: %s fed %u recorded, pinned %u\n", stream_natives[k].name, streams[k].fed, streams[k].pinned);
         if (captured[k].n) logs("finish: %s captured %u results\n", stream_natives[k].name, captured[k].n, 0);
@@ -1706,6 +1857,8 @@ static void finish_impl(int take_lock) {
     if (capturing) logm("finish: captured %u key runs, %u pad changes, %u sync hashes, replay written %u times\n", ncap_keys, ncap_pads, nsync_rec, replay_writes);
     if (playback) logm("finish: playback %u of %u frames, sync checked %u, mismatched %u\n", frame, replay_frames, sync_checked, sync_bad_count);
     if (dinput_hidden) logm("finish: hid %u DirectInput game controller enumerations\n", dinput_hidden, 0, 0, 0);
+    if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
+                                liquid_frame_barriers, liquid_extra_barriers, 0, 0);
     logm("finish: %u resource loads run inline, %u save file redirects\n", sync_loads, redirects, 0, 0);
     for (int i = 0; i < nmods && i < 64; ++i) {
         if (pool_submits[i]) logs("finish: kernel pool tasks from %s: %u\n", mods[i].name, pool_submits[i], 0);
@@ -1714,6 +1867,7 @@ static void finish_impl(int take_lock) {
     logm("finish: settled delayload %u times, waited %u ms, pinned globals %u, clock %u\n", settle_waits, settle_ms, skipframe_overrides, clock_overrides);
     write_status(replay_bytes);
     if (log_h != INVALID_HANDLE_VALUE) { FlushFileBuffers(log_h); }
+    if (liquid_file != INVALID_HANDLE_VALUE) { CloseHandle(liquid_file); liquid_file = INVALID_HANDLE_VALUE; }
 }
 static void finish(void) { finish_impl(1); }
 
@@ -1743,6 +1897,9 @@ static void init(void) {
     pins = env_uint("TH175REC_PINS", 16, PIN_DEFAULT);
     if (env_uint("TH175REC_SETTLE", 10, 1) == 0) pins &= ~(PIN_LOADS | PIN_CLOCK | PIN_FPS | PIN_RANDOM | PIN_GLOBALS | PIN_AUDIO);
     stop_frame = env_uint("TH175REC_FRAMES", 10, 0);
+    liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
+    liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
+    if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);
     capturing = env_path(L"TH175REC_RECORD", record_path, 590);
 
@@ -1765,9 +1922,22 @@ static void init(void) {
 
     WCHAR path[600];
     if (env_path(L"TH175REC_REPLAY", path, 600)) {
-        if (!load_replay(path)) { logm("init: replay not loaded, running without it\n", 0, 0, 0, 0); }
+        if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
     } else if (env_path(L"TH175REC_INPUT", path, 600)) load_input_script(path);
+    if (liquid_frame_sync) {
+        if (!playback) {
+            logm("liquid frame sync: replay required\n", 0, 0, 0, 0);
+            ExitProcess(20);
+        }
+        for (unsigned k = 0; k < NSTREAMS; ++k) {
+            const char *name = stream_natives[k].name;
+            if (streams[k].n && str_len(name) >= 8 && !memcmp(name, "_liquid_", 8)) {
+                logs("liquid frame sync: remove replay result stream %s\n", name, 0, 0);
+                ExitProcess(20);
+            }
+        }
+    }
     if (capturing) {
         char info[1200];
         DWORD n = GetEnvironmentVariableA("TH175REC_GAME", info, sizeof info);

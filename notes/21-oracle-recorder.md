@@ -48,7 +48,7 @@
 | 随机种子 | random.avs 唯一的系统调用是 QPC，用于给无种子的生成器取种子 | 仅对 random.avs 返回按帧号计算的值 |
 | 输入 | 键盘走 `GetAsyncKeyState`，并先检查前台窗口 | 合成模式下按键、焦点、光标、XInput 都来自脚本；失焦帧用 `UNFOCUS` 行回放 |
 | 音频时钟 | 音乐室的 `_audio_get_freqamount`（频谱）、`_audio_get_position`、`_audio_get_looptimes` | 回放时按调用顺序送回录到的结果（`S` 行，同 th075 录像里的随机数流）；合成运行没有录制值时固定为 -100.0 / 0.0 / 0 |
-| 液体 | 同一输入两次回放，第 8,444 帧 `_liquid_hitcount` 1 vs 2 | 液体引擎内部状态在多次运行之间不是逐位一致的（单线程、无随机数、无计时、不用线程池，原因未查明）。回放时送回录到的 `_liquid_hitcount`/`_liquid_kill`/`_liquid_hittest`/`_liquid_get_*count` 结果，游戏其余部分因此保持同步；合成运行不改动 |
+| 液体 | 同一输入两次回放，第 8,444 帧 `_liquid_hitcount` 1 vs 2 | 第 22 篇确认原版有专用液体工作线程，跨帧处理命令的进度会分叉。回放时送回录到的 `_liquid_hitcount`/`_liquid_kill`/`_liquid_hittest`/`_liquid_get_*count` 结果，游戏其余部分因此保持同步；合成运行不改动 |
 
 这些规则改变的只是脚本看到的环境值，方向与网页移植版一致，例如网页版的加载本来就是同步完成的。trace 中的对象编号按对象生命周期分配：`HeapFree` 会作废该地址的编号。`_vspace_regist` 把实体堆指针当整数句柄返回，比较时按首次出现重新编号；由内核分配器管理的原生对象（userpointer）被 `newslot` 写入时，比较工具也视为新的生命周期。
 
@@ -111,6 +111,6 @@ python3 -I tools/rectrace.py dump work/oracle/runs/A/trace.bin --types ncall,nre
 ## 边界与下一步
 
 - `human-1`（容器外黑屏）已作废；`human-2` 录于同步加载之前，只能逐条复现到第 3,113 帧，以 `human-3` 为准。
-- 液体引擎的内部状态在运行之间会出现微小差异，原因未查明。现在只是送回它的查询结果，所以这类长回放验证不了液体本身。要逐帧对照液体，需要先找到根源，例如每帧对液体引擎的粒子数组做哈希，定位第一次出现差异的帧。
+- Windows 逐帧采样已将最早的液体分叉定位到专用线程的命令队列进度（第 22 篇）。使用录像查询结果保持同步的长回放只验证脚本侧，独立液体模拟需要能复现工作线程的调度边界。
 - 渲染线程本身不受控，只固定了它对脚本可见的结果。比较流不含 TIME/INPUT 记录。
 - **下一步**：在 Wasm/Linux 宿主里输出同格式的 trace，并实现同一组固定规则，即可用 `rectrace.py compare` 找出移植版与原版的第一处差异。

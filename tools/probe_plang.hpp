@@ -122,8 +122,8 @@ struct Core {
     std::vector<int> row_file, row_line;
     std::map<std::string, std::string> globals, locals;
     std::vector<std::string> routine;
-    // Event flags live in an uninitialized malloc block in the original. All
-    // recorded runs read event 1 as set before anything sets it.
+    // The original leaves these bytes uninitialized. Replay can supply the
+    // observed getevent results through the traced Squirrel binding.
     unsigned char events[256] = {};
     bool blank_skip = true;
     std::unique_ptr<Table> strings;             // _plang_load_stringtable
@@ -576,7 +576,7 @@ inline SQInteger createvm(HSQUIRRELVM v) {
     instance->core->load_file = loader();
     instance->core->commands = &command_list();
     instance->core->row_handlers = &row_list();
-    instance->core->events[1] = 1;
+    instance->core->events[1] = 1;  // keep the standalone host's deterministic default
     if (!instance->core->load(path)) instance->core.reset();
     else { instance->ext.core = instance->core.get(); instance->core->bound = &instance->ext; }
     sq_pushobject(v, vm_class()); sq_createinstance(v, -1); sq_remove(v, -2);

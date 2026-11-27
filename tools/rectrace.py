@@ -230,13 +230,14 @@ class Canon:
     """Rename object ids and pointer handles by first appearance, so streams
     from different processes (or the port) compare by structure."""
 
-    def __init__(self, port=False):
+    def __init__(self, port=False, resolver_lifetimes=True):
         self.refs, self.handles = {}, {}
         self.next_ref = self.next_handle = 0
         # Port mode: natives are matched by name (the original's names carry
         # @module+rva, the host's do not) and native closures in values are
         # named by the slot they were registered under.
         self.port = port
+        self.resolver_lifetimes = resolver_lifetimes
         self.native_names = {}
 
     def learn(self, rec):
@@ -267,13 +268,16 @@ class Canon:
         # Returning 0 and returning 1 with null are the same to the script.
         if self.port and rec['t'] == 'nret' and rec['r'] == 1 and rec['value'] is None:
             rec['r'] = 0
-        if rec['t'] == 'nret' and str(rec['native']).split('@')[0] in HANDLE_NATIVES and isinstance(rec['value'], int):
+        native = str(rec['native']).partition('@')[0] if rec['t'] == 'nret' else None
+        if native in HANDLE_NATIVES and isinstance(rec['value'], int):
             self.next_handle += 1
             self.handles[rec['value']] = self.next_handle  # a new lifetime even if the value repeats
         # Native objects behind userpointers are freed by the kernel allocator,
-        # which the recorder cannot see; storing one into a new slot starts a lifetime.
+        # which the recorder cannot see. The CGS factory always allocates a resolver.
         v = rec.get('value')
-        if rec['t'] == 'set' and rec['kind'] == 'newslot' and isinstance(v, dict) and v.get('ref') == 'userpointer':
+        new_object = (self.resolver_lifetimes and native == '_cgs_create_resolver') or (
+            rec['t'] == 'set' and rec['kind'] == 'newslot')
+        if new_object and isinstance(v, dict) and v.get('ref') == 'userpointer':
             self.fresh_ref(v['id'])
         for key in ('value', 'target', 'key', 'closure'):
             if key in rec:
@@ -283,17 +287,12 @@ class Canon:
         return rec
 
 
-def script_stream(path, until=None, port=False):
-    """Script-visible records, canonicalised. In port mode the plugin/host
-    initialisation before the first script execution (first depth-0 call:
-    boot.nut) is skipped, since registration order differs between the
-    original's plugins and the host; it is still read to learn native names."""
-    canon = Canon(port)
+def comparable_records(path, until, port, canon):
     started = not port
     for rec in records(path):
         if rec['t'] not in SCRIPT:
             continue
-        if until and rec.get('frame', 0) > until:
+        if until is not None and rec.get('frame', 0) > until:
             return
         if not started:
             if rec['t'] == 'call' and rec['depth'] == 0:
@@ -308,7 +307,77 @@ def script_stream(path, until=None, port=False):
                                             or (isinstance(rec.get('target'), dict) and rec['target'].get('ref') == 'class')):
             canon.learn(rec)
             continue
-        yield canon.record(rec)
+        yield rec
+
+
+def take_removal_run(first, source):
+    """Buffer adjacent removes at the same frame and depth in their original order."""
+    frame, depth, native = first['frame'], first['depth'], first['native']
+    run, row = [], first
+    while (row is not None and row['t'] == 'ncall' and row['native'] == native
+           and row['frame'] == frame and row['depth'] == depth):
+        body, nesting = [row], 1
+        row = next(source, None)
+        while row is not None and row['frame'] == frame:
+            body.append(row)
+            nesting += (row['t'] == 'ncall') - (row['t'] == 'nret')
+            row = next(source, None)
+            if nesting == 0:
+                break
+        run.append(body)
+    return run, row
+
+
+def reserve_destructor_ids(run, canon):
+    """Name first-seen closures by their known owners before comparing permutations.
+
+    Only consider batches with a single successful callback per remove and no
+    traced side effects. Keep shared closure identities and existing ids.
+    """
+    by_owner = {}
+    for body in run:
+        if len(body) != 4:
+            return
+        remove, call, returned, done = body
+        if (call['t'] != 'call' or call['depth'] != remove['depth'] + 1
+                or returned['t'] != 'callret' or returned['r'] != 0 or returned['value'] is not None
+                or done['t'] != 'nret' or done['native'] != remove['native']
+                or done['r'] != 0 or len(remove['args']) != 2 or len(call['args']) != 1):
+            return
+        root, handle = remove['args']
+        owner, = call['args']
+        if not all(isinstance(v, dict) and v.get('ref') == kind and v['id'] in canon.refs
+                   for v, kind in ((root, 'table'), (handle, 'userpointer'), (owner, 'table'))):
+            return
+        closure = call['closure']
+        owner_id = canon.refs[owner['id']]
+        if not isinstance(closure, dict) or closure.get('ref') != 'closure' or owner_id in by_owner:
+            return
+        by_owner[owner_id] = closure['id']
+    for owner_id in sorted(by_owner):
+        raw_id = by_owner[owner_id]
+        if raw_id not in canon.refs:
+            canon.fresh_ref(raw_id)
+
+
+def script_stream(path, until=None, port=False, *, resolver_lifetimes=True):
+    """Canonical script records. Port comparison starts at the boot script."""
+    canon = Canon(port, resolver_lifetimes)
+    source = comparable_records(path, until, port, canon)
+    if not port:
+        yield from map(canon.record, source)
+        return
+    row = next(source, None)
+    while row is not None:
+        if row['t'] == 'ncall' and row['native'].partition('@')[0] == '_gameobject_remove':
+            run, row = take_removal_run(row, source)
+            if len(run) > 1:
+                reserve_destructor_ids(run, canon)
+            for body in run:
+                yield from map(canon.record, body)
+        else:
+            yield canon.record(row)
+            row = next(source, None)
 
 
 def take_call_run(first, it):
@@ -399,7 +468,7 @@ def compare(a, b, until=None, context=6, port=False, ulps=0):
 # Natives whose recorded results a replay feeds back: the audio clock and liquid
 # queries. A port-only entry is possible too (the recorder ignores stream names
 # it does not know); the port then counts disagreements ("SHADOW" lines).
-STREAM_NATIVES = {'_audio_get_position', '_audio_get_freqamount', '_audio_get_looptimes',
+STREAM_NATIVES = {'_audio_get_position', '_audio_get_freqamount', '_audio_get_looptimes', '_system_get_systemmetrics',
                   '_liquid_hitcount', '_liquid_hittest', '_liquid_get_dynamiccount', '_liquid_get_staticcount',
                   '_liquid_kill'}
 
@@ -419,6 +488,44 @@ def runs(frames):
     return out
 
 
+RAW_CHANNELS = {'GetAsyncKeyState': 0, 'GetKeyState': 256, 'GetForegroundWindow': 512}
+MAX_RAW_CHANGES = 1 << 20
+
+
+class RawKeys:
+    def __init__(self):
+        self.frame = None
+        self.counts = {}
+        self.previous = {}
+        self.changes = None
+
+    def feed(self, record):
+        if record['module'] != 'input.avs' or record['func'] not in RAW_CHANNELS:
+            return
+        frame, value = record['frame'], record['result']
+        if self.changes is None:
+            self.changes = []
+        if frame != self.frame:
+            self.counts.clear()
+            self.frame = frame
+        channel = RAW_CHANNELS[record['func']] + (record['arg'] & 0xff)
+        ordinal = self.counts[channel] = self.counts.get(channel, 0) + 1
+        if value != self.previous.get(channel, 0):
+            self.changes.append((frame, channel, ordinal, value))
+            self.previous[channel] = value
+
+
+def raw_key_lines(changes):
+    if changes is not None:
+        yield 'K'
+        for frame, channel, ordinal, value in changes:
+            yield f'K {frame} {channel} {ordinal} {value}'
+
+
+def plang_event(native):
+    return native.startswith('getevent@plang.avs+')
+
+
 def input_script(path):
     """Turn the environment reads of a recorded run into a synthetic input
     script for run_recorder.py --input: keyboard runs and controller-0 states."""
@@ -426,17 +533,23 @@ def input_script(path):
     pads = {}
     last_xinput = None
     unfocused = set()   # frames where input.avs saw another foreground window
-    stream = []         # audio-clock results in call order
+    stream = []         # recorded native results in call order
+    raw_keys = RawKeys()
     for rec in records(path):
-        if rec['t'] == 'nret' and rec['native'].split('@')[0] in STREAM_NATIVES and rec['r'] == 1:
+        if rec['t'] == 'nret' and rec['r'] == 1:
+            native = str(rec['native'])
+            name = native.partition('@')[0]
+            if name not in STREAM_NATIVES and not plang_event(native):
+                continue
             v = rec['value']
             if isinstance(v, dict) and 'bits' in v:
-                stream.append(f"S {rec['native'].split('@')[0]} f {v['bits']:08x}")
+                stream.append(f"S {name} f {v['bits']:08x}")
             elif isinstance(v, bool):
-                stream.append(f"S {rec['native'].split('@')[0]} b {int(v)}")
+                stream.append(f'S {name} b {int(v)}')
             elif isinstance(v, int):
-                stream.append(f"S {rec['native'].split('@')[0]} i {v}")
+                stream.append(f'S {name} i {v}')
         elif rec['t'] == 'input':
+            raw_keys.feed(rec)
             if rec['func'] == 'GetForegroundWindow' and rec['module'] == 'input.avs' and not rec['result']:
                 unfocused.add(rec['frame'])
             if rec['func'] in ('GetAsyncKeyState', 'GetKeyState') and rec['result'] & 0x8000 and rec['frame'] not in unfocused:
@@ -448,6 +561,7 @@ def input_script(path):
     events += [(f, 'UNFOCUS', n) for f, n in runs(unfocused)]
     lines = [f'# from {path}'] + [f'{f} {key} {n}' for f, key, n in sorted(events)]
     lines += [f'{f} PAD {pads[f]}' for f in sorted(pads)]
+    lines += raw_key_lines(raw_keys.changes)
     lines += stream
     return '\n'.join(lines) + '\n'
 
@@ -541,7 +655,7 @@ def read_replay(path):
     fmt_ver = struct.unpack_from('<I', d, 8)[0]
     if fmt_ver != REPLAY_FORMAT:
         raise ReplayError(f'unsupported format version {fmt_ver}')
-    out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'pads': [], 'streams': {},
+    out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'raw_keys': None, 'pads': [], 'streams': {},
            'sync': [], 'game': [], 'saves': [], 'info': None}
     p, ended = 12, False
     while p < len(d):
@@ -586,6 +700,29 @@ def read_replay(path):
             for _ in range(r.u('<I')):
                 start += r.var()
                 out['keys'].append((start, r.var(), r.var()))
+        elif tag == 'KRAW':
+            count = r.u('<I')
+            if out['raw_keys'] is not None or count > MAX_RAW_CHANGES:
+                raise ReplayError('invalid KRAW chunk')
+            out['raw_keys'] = []
+            frame, previous = 0, {}
+            for _ in range(count):
+                frame += r.var()
+                channel, packed = r.var(), r.u('<B')
+                if packed == 0x80:
+                    ordinal, value = r.var(), r.var()
+                elif packed < 0x40:
+                    ordinal, value = (packed >> 2) + 1, packed & 3
+                else:
+                    raise ReplayError('invalid KRAW sample')
+                if (frame > 0xffffffff or channel >= 513 or not ordinal or value > 0xffff
+                        or (channel == 512 and value not in (0, 2))
+                        or (frame, ordinal) <= previous.get(channel, (-1, 0))):
+                    raise ReplayError('invalid or out-of-order KRAW sample')
+                previous[channel] = (frame, ordinal)
+                out['raw_keys'].append((frame, channel, ordinal, (value >> 1) | ((value & 1) << 15)))
+            if r.p != len(body):
+                raise ReplayError('unexpected data in KRAW chunk')
         elif tag == 'PADS':
             at = 0
             for _ in range(r.u('<I')):
@@ -626,7 +763,7 @@ def read_replay(path):
     return out
 
 
-def encode_replay(info, game, saves, keys, pads, streams, sync):
+def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None):
     """Bytes of a replay file; same layout as recorder.c write_replay."""
     out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT))
 
@@ -655,6 +792,23 @@ def encode_replay(info, game, saves, keys, pads, streams, sync):
         _var(b, hold)
         prev = f
     chunk('KEYS', b)
+    if raw_keys is not None:
+        if len(raw_keys) > MAX_RAW_CHANGES:
+            raise ReplayError('too many exact input changes')
+        b = bytearray(struct.pack('<I', len(raw_keys)))
+        prev = 0
+        for frame, channel, ordinal, raw in raw_keys:
+            _var(b, frame - prev)
+            _var(b, channel)
+            prev = frame
+            value = ((raw << 1) & 0xffff) | (raw >> 15)
+            if ordinal <= 16 and value <= 3:
+                b.append(((ordinal - 1) << 2) | value)
+            else:
+                b.append(0x80)
+                _var(b, ordinal)
+                _var(b, value)
+        chunk('KRAW', b)
     b = bytearray(struct.pack('<I', len(pads)))
     prev = 0
     for f, slot, state in pads:
@@ -664,7 +818,7 @@ def encode_replay(info, game, saves, keys, pads, streams, sync):
         if state is not None:
             b += bytes.fromhex(state)
     chunk('PADS', b)
-    for name in REPLAY_STREAMS:
+    for name in (*REPLAY_STREAMS, 'getevent'):
         vals = streams.get(name)
         if not vals:
             continue
@@ -747,6 +901,7 @@ def replay_body_from_trace(path):
     pad_seen, pad_last, pads, pending = set(), {}, [], None
     streams = collections.defaultdict(list)
     natives = {}
+    raw_keys = RawKeys()
     sync = SyncHash()
     frames = 0
     for rec in records(path, raw=True):
@@ -756,14 +911,16 @@ def replay_body_from_trace(path):
             if frames % SYNC_INTERVAL == 0:
                 sync.close()
         elif t == 'native_def':
-            natives[rec['id']] = rec['name'].split('@')[0]
+            natives[rec['id']] = rec['name']
         elif t == 'nret':
-            name = natives.get(rec['nid'], '')
+            native = natives.get(rec['nid'], '')
+            name = native.partition('@')[0]
             value = rec['value'] if rec['value'] is not None else (0,)
             sync.result(rec['nid'], rec['r'], value, name == '_vspace_regist')
-            if rec['r'] == 1 and name in REPLAY_STREAMS:
+            if rec['r'] == 1 and (name in REPLAY_STREAMS or plang_event(native)):
                 streams[name].append(stream_value(value))
         elif t == 'input':
+            raw_keys.feed(rec)
             f, func = rec['frame'], rec['func']
             if func == 'GetForegroundWindow' and rec['module'] == 'input.avs' and not rec['result']:
                 unfocused.add(f)
@@ -786,7 +943,8 @@ def replay_body_from_trace(path):
             pending = None
     keys = [(f, vk, n) for vk, fs in held.items() for f, n in runs(fs)]
     keys += [(f, CODE_UNFOCUS, n) for f, n in runs(unfocused)]
-    return {'keys': sorted(keys), 'pads': pads, 'streams': dict(streams), 'sync': sync.out, 'frames': frames}
+    return {'keys': sorted(keys), 'raw_keys': raw_keys.changes, 'pads': pads,
+            'streams': dict(streams), 'sync': sync.out, 'frames': frames}
 
 
 def game_identity(game_dir):
@@ -803,7 +961,7 @@ def game_identity(game_dir):
     return out
 
 
-def replay_from_trace(trace, out, saves_dir, game_dir, pins=PIN_DEFAULT):
+def replay_from_trace(trace, out, saves_dir, game_dir, pins=PIN_DEFAULT, steam=False):
     body = replay_body_from_trace(trace)
     saves = []
     for name in SAVE_FILES:
@@ -812,9 +970,10 @@ def replay_from_trace(trace, out, saves_dir, game_dir, pins=PIN_DEFAULT):
     st = Path(trace).stat()
     import time as _time
     lt = _time.localtime(st.st_mtime)
-    info = {'recorder': 0, 'pins': pins, 'frames': body['frames'], 'flags': 0x01,
+    info = {'recorder': 0, 'pins': pins, 'frames': body['frames'], 'flags': 0x01 | (0x02 if steam else 0),
             'time_tuple': (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec)}
-    data = encode_replay(info, game_identity(game_dir), saves, body['keys'], body['pads'], body['streams'], body['sync'])
+    data = encode_replay(info, game_identity(game_dir), saves, body['keys'], body['pads'],
+                         body['streams'], body['sync'], body['raw_keys'])
     Path(out).write_bytes(data)
     return body, len(data)
 
@@ -866,13 +1025,15 @@ def replay_info(path, game_dir=None, as_json=False):
     codes = collections.Counter(code for _, code, _ in rp['keys'])
     print(f'  keys       {len(rp["keys"])} runs, {len(codes)} keys'
           + (f', {sum(n for _, c, n in rp["keys"] if c == CODE_UNFOCUS)} unfocused frames' if CODE_UNFOCUS in codes else ''))
+    if rp['raw_keys'] is not None:
+        print(f'  key reads  {len(rp["raw_keys"])} exact key and focus changes')
     slots = collections.Counter(slot for _, slot, _ in rp['pads'])
     print(f'  pads       {len(rp["pads"])} changes' + (f' (slots {dict(sorted(slots.items()))})' if slots else ''))
     for name, vals in rp['streams'].items():
         kinds = collections.Counter(t for t, _ in vals)
         print(f'  stream     {name:30s} {len(vals):>7d}  {dict(kinds)}')
     print(f'  sync       {len(rp["sync"])} hashes every {rp.get("sync_interval", SYNC_INTERVAL)} frames')
-    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'PADS', 'STRM', 'SYNC', 'END '}
+    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'END '}
     extra = [t for t, _ in rp['chunks'] if t not in known]
     if extra:
         print(f'  unknown chunks: {extra}')
@@ -896,6 +1057,7 @@ def replay_input(path):
                 tag = 'PAD' if s_ == 0 else f'PAD{s_}'
                 per_frame += [(g, f'{g} {tag} {v}') for g in range(f, nxt)]
     lines += [t for _, t in sorted(per_frame)]
+    lines += raw_key_lines(rp['raw_keys'])
     for name, vals in rp['streams'].items():
         for ty, v in vals:
             if ty == 'f':
@@ -910,8 +1072,13 @@ def replay_input(path):
 def replay_diff(a, b):
     ra, rb = read_replay(a), read_replay(b)
     rc = 0
-    for part in ('keys', 'pads', 'sync'):
+    if (ra['raw_keys'] is None) != (rb['raw_keys'] is None):
+        print('exact key samples: present in only one replay')
+        rc = 1
+    for part in ('keys', 'raw_keys', 'pads', 'sync'):
         x, y = ra[part], rb[part]
+        if part == 'raw_keys' and (x is None or y is None):
+            continue
         if x == y:
             print(f'{part}: identical ({len(x)})')
             continue
@@ -945,16 +1112,17 @@ def main():
     c.add_argument('--ulps', type=int, default=0, help='accept floats this many ulps apart (counted); libm differences')
     k = sub.add_parser('input', help='write a replay input script from a recorded trace')
     k.add_argument('trace'); k.add_argument('out')
-    ri = sub.add_parser('replay-info', help='check and describe a .th175r replay file')
+    ri = sub.add_parser('replay-info', help='check and describe a replay file')
     ri.add_argument('replay'); ri.add_argument('--game-dir', type=Path, help='also check the game version against this folder')
     ri.add_argument('--json', action='store_true')
-    rf = sub.add_parser('replay-from-trace', help='make a .th175r replay from a recorded trace')
+    rf = sub.add_parser('replay-from-trace', help='make a .rpy replay from a recorded trace')
     rf.add_argument('trace'); rf.add_argument('out')
     rf.add_argument('--saves', type=Path, default=Path(__file__).resolve().parent.parent / 'work' / 'oracle' / 'fixture',
                     help='folder with the save.dat/system.dat the run started from')
     rf.add_argument('--game-dir', type=Path, default=STEAM_GAME)
     rf.add_argument('--pins', type=lambda x: int(x, 16), default=PIN_DEFAULT)
-    rs = sub.add_parser('replay-input', help='turn a .th175r replay into an input script')
+    rf.add_argument('--steam', action='store_true', help='mark a trace recorded with Steam Input enabled')
+    rs = sub.add_parser('replay-input', help='turn a replay into an input script')
     rs.add_argument('replay'); rs.add_argument('out')
     rd = sub.add_parser('replay-diff', help='compare the bodies (inputs, streams, sync hashes) of two replays')
     rd.add_argument('a'); rd.add_argument('b')
@@ -962,13 +1130,13 @@ def main():
     if args.cmd == 'replay-info':
         sys.exit(replay_info(args.replay, args.game_dir, args.json))
     if args.cmd == 'replay-from-trace':
-        body, size = replay_from_trace(args.trace, args.out, args.saves, args.game_dir, args.pins)
+        body, size = replay_from_trace(args.trace, args.out, args.saves, args.game_dir, args.pins, args.steam)
         print(f'wrote {args.out}: {size} bytes, {body["frames"]} frames, {len(body["keys"])} key runs, '
               f'{len(body["pads"])} pad changes, {sum(map(len, body["streams"].values()))} stream values, '
               f'{len(body["sync"])} sync hashes')
         return
     if args.cmd == 'replay-input':
-        Path(args.out).write_text(replay_input(args.replay))
+        Path(args.out).write_text(replay_input(args.replay), encoding='utf-8')
         print(f'wrote {args.out}')
         return
     if args.cmd == 'replay-diff':
@@ -985,7 +1153,7 @@ def main():
                 continue
             print(json.dumps(rec, ensure_ascii=False))
     elif args.cmd == 'input':
-        Path(args.out).write_text(input_script(args.trace))
+        Path(args.out).write_text(input_script(args.trace), encoding='utf-8')
         print(f'wrote {args.out}')
     else:
         sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps))

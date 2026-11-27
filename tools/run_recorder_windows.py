@@ -44,7 +44,7 @@ def running_games():
     return [line for line in out.splitlines() if line.lower().startswith('"game.exe"')]
 
 
-def prepare(game, game_dir, fixture):
+def prepare(game, game_dir, fixture, build):
     if game_dir.resolve() == game.resolve():
         sys.exit('the run folder must not be the Steam folder')
     game_dir.mkdir(parents=True, exist_ok=True)
@@ -68,7 +68,7 @@ def prepare(game, game_dir, fixture):
         elif (game_dir / name).exists():
             (game_dir / name).unlink()
     for name in ('th175rec.exe', 'th175rec.dll'):
-        shutil.copy2(BUILD / name, game_dir / name)
+        shutil.copy2(build / name, game_dir / name)
     log = game_dir / 'game.exe.log'
     if log.exists():
         log.unlink()
@@ -79,38 +79,53 @@ def main():
     ap.add_argument('label')
     ap.add_argument('--game', type=Path, default=Path(os.environ.get('TH175_GAME', DEFAULT_GAME)),
                     help='Steam install of th175 (default: %(default)s, or TH175_GAME)')
-    ap.add_argument('--fixture', type=Path, default=ORACLE / 'fixture',
+    ap.add_argument('--work-dir', type=Path, default=ORACLE, help='isolated game, fixture and run directory')
+    ap.add_argument('--build-dir', type=Path, default=BUILD, help='folder with the built recorder')
+    ap.add_argument('--fixture', type=Path,
                     help='folder with the save.dat and system.dat a recording starts from (optional with --play)')
-    ap.add_argument('--play', type=Path, help='play back a .th175r replay')
+    ap.add_argument('--play', type=Path, help='play back a .rpy or .th175r replay')
     ap.add_argument('--frames', type=int, default=0,
                     help='stop when frame N starts (0 = the replay length, or until the window is closed)')
     ap.add_argument('--input', type=Path, help='synthetic key script (tools/rectrace.py input)')
     ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
-    ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (logs still go to the run folder)')
+    trace_options = ap.add_mutually_exclusive_group()
+    trace_options.add_argument('--trace', action='store_true', help='also write the full trace.bin')
+    trace_options.add_argument('--no-trace', dest='trace', action='store_false', help='write only the replay and logs')
+    ap.set_defaults(trace=True)
     ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
+    ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME', help='sample the original liquid state from this frame')
+    ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     args = ap.parse_args()
 
     if os.name != 'nt':
         sys.exit('this runner is for Windows; on Linux use tools/run_recorder.py')
-    if running_games():
-        sys.exit('another game.exe is running:\n' + '\n'.join(running_games()))
+    if not args.label or Path(args.label).name != args.label or args.label in ('.', '..'):
+        ap.error('label must be a single directory name')
+    if args.liquid_diagnostic_from is not None and not 0 < args.liquid_diagnostic_from <= 0xffffffff:
+        ap.error('--liquid-diagnostic-from requires a positive frame number')
+    if args.liquid_frame_sync and not args.play:
+        ap.error('--liquid-frame-sync requires --play')
+    games = running_games()
+    if games:
+        sys.exit('another game.exe is running:\n' + '\n'.join(games))
     for name in ('th175rec.exe', 'th175rec.dll'):
-        if not (BUILD / name).exists():
-            sys.exit(f'missing {BUILD / name}; run tools/build_recorder.py first')
+        if not (args.build_dir / name).exists():
+            sys.exit(f'missing {args.build_dir / name}; run tools/build_recorder.py first')
     for name in COPIED + LINKED:
         if not (args.game / name).exists():
             sys.exit(f'missing {args.game / name}; pass --game <th175 folder>')
-    fixture = args.fixture if all((args.fixture / name).exists() for name in SAVES) else None
+    fixture_dir = args.fixture or args.work_dir / 'fixture'
+    fixture = fixture_dir if all((fixture_dir / name).exists() for name in SAVES) else None
     if fixture is None and not args.play:
-        sys.exit(f'missing {args.fixture}/save.dat or system.dat: a recording starts from a save fixture')
+        sys.exit(f'missing {fixture_dir}/save.dat or system.dat: a recording starts from a save fixture')
 
-    game_dir = ORACLE / 'game-win'
-    prepare(args.game, game_dir, fixture)
-    run_dir = ORACLE / 'runs' / args.label
+    game_dir = args.work_dir.resolve() / 'game-win'
+    run_dir = args.work_dir.resolve() / 'runs' / args.label
     if run_dir.exists():
-        shutil.rmtree(run_dir)
+        sys.exit(f'{run_dir} already exists; choose a new run label')
+    prepare(args.game, game_dir, fixture, args.build_dir)
     run_dir.mkdir(parents=True)
 
     opts = ['--batch']
@@ -118,7 +133,7 @@ def main():
         opts += ['--frames', str(args.frames)]
     if args.play:
         opts += ['--play', str(args.play.resolve())]
-    opts += ['--log-dir' if args.no_trace else '--trace', str(run_dir.resolve())]
+    opts += ['--trace' if args.trace else '--log-dir', str(run_dir.resolve())]
     if args.no_record:
         opts.append('--no-record')
     else:
@@ -130,9 +145,13 @@ def main():
         opts += ['--pins', args.pins]
     if args.steam:
         opts.append('--steam')
-    (run_dir / 'launcher-args.txt').write_text(' '.join(opts) + '\n')
+    (run_dir / 'launcher-args.txt').write_text(subprocess.list2cmdline(opts) + '\n', encoding='utf-8')
 
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('TH175REC_')}
+    if args.liquid_diagnostic_from is not None:
+        env['TH175REC_LIQUID_FROM'] = str(args.liquid_diagnostic_from)
+    if args.liquid_frame_sync:
+        env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
     started = time.time()
     with open(run_dir / 'launcher-stdout.log', 'wb') as log:
         proc = subprocess.Popen([str(game_dir / 'th175rec.exe')] + opts, cwd=game_dir, env=env,
@@ -140,10 +159,11 @@ def main():
         try:
             code = proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            code = 'timeout'
-    if running_games():
-        subprocess.run(['taskkill', '/F', '/IM', 'game.exe'], capture_output=True)
+            if proc.poll() is None:
+                subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], stdout=log, stderr=log)
+                proc.kill()
+                proc.wait()
+            code = 124
     if (game_dir / 'game.exe.log').exists():
         shutil.copy2(game_dir / 'game.exe.log', run_dir / 'game.exe.log')
     print(f'{args.label}: exit {code} after {time.time() - started:.1f}s -> {run_dir}')
@@ -152,11 +172,12 @@ def main():
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    for name in ('trace.bin', 'replay.th175r'):
+    for name in ('trace.bin', 'replay.th175r', 'liquid-state.bin'):
         f = run_dir / name
         if f.exists():
             print(f'{name} {f.stat().st_size} bytes')
+    return code if 0 <= code <= 255 else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

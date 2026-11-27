@@ -76,7 +76,7 @@ public:
             if(SQ_FAILED(sq_call(v,3,SQTrue,SQTrue)))throw std::runtime_error(error(v));
             if(sq_gettype(v,-1)==OT_NULL){sq_pushnull(v);return 0;}
             if(sq_gettype(v,-1)!=OT_TABLE)throw std::runtime_error("gameobject factory must return a table or null");instance=ref(v,-1);}
-        if(serial_==0xffffffffu)throw std::runtime_error("gameobject handle space exhausted");
+        if(serial_==0x7fffffffu)throw std::runtime_error("gameobject handle space exhausted");  // high half reserved for CGS
         auto n=std::make_shared<Node>();n->id=++serial_;n->instance=instance;
         const char *keys[]={"construct","destruct","interactive","determination","plot","message","kill"};
         for(int i=0;i<7;++i)n->callback[i]=member(v,instance,keys[i],true);

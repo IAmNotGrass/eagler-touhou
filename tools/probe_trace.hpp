@@ -12,6 +12,7 @@
 #include <squirrel.h>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,8 +37,61 @@ struct Native { SQFUNCTION fn; std::string name; unsigned flags; int value; };
 struct Stream { std::vector<unsigned> bits; std::vector<char> types; size_t cursor = 0; };
 struct KeyEvent { unsigned frame, vk, hold; };
 
+struct KeyQueries {
+    static constexpr unsigned focus = 512;
+    struct Sample { unsigned frame, ordinal, value; };
+    struct Channel {
+        std::vector<Sample> changes;
+        size_t cursor = 0;
+        unsigned frame = 0, ordinal = 0, value = 0;
+    };
+    std::array<Channel, focus + 1> channels;
+    bool enabled = false;
+    unsigned total = 0, consumed = 0, carried = 0;
+
+    bool parse(const char *line) {
+        const char *end = line + strlen(line);
+        auto skip_space = [&] { while (line != end && isspace((unsigned char)*line)) ++line; };
+        skip_space();
+        if (line == end) return true;  // K marker, also valid for an empty stream
+        unsigned fields[4];
+        for (unsigned &field : fields) {
+            auto result = std::from_chars(line, end, field);
+            if (result.ec != std::errc{} || (result.ptr != end && !isspace((unsigned char)*result.ptr))) return false;
+            line = result.ptr;
+            skip_space();
+        }
+        const auto [frame, channel, ordinal, value] = fields;
+        if (line != end || channel > focus || !ordinal || value > (channel == focus ? 1u : 0xffffu) || total >= (1u << 20)) return false;
+        auto &changes = channels[channel].changes;
+        if (!changes.empty()) {
+            const auto &last = changes.back();
+            if (frame < last.frame || (frame == last.frame && ordinal <= last.ordinal)) return false;
+        }
+        changes.push_back({frame, ordinal, value});
+        ++total;
+        return true;
+    }
+
+    unsigned read(unsigned channel, unsigned frame) {
+        auto &s = channels[channel];
+        if (s.frame != frame) { s.frame = frame; s.ordinal = 0; }
+        ++s.ordinal;
+        while (s.cursor < s.changes.size()) {
+            const auto &change = s.changes[s.cursor];
+            if (change.frame > frame || (change.frame == frame && change.ordinal > s.ordinal)) break;
+            if (change.frame != frame || change.ordinal != s.ordinal) ++carried;
+            ++consumed;
+            s.value = change.value;
+            ++s.cursor;
+        }
+        return s.value;
+    }
+};
+
 struct State {
     bool on = false, replay = false;
+    bool use_liquid_streams = true;
     FILE *out = nullptr;
     std::vector<unsigned char> buf;
     unsigned frame = 0;
@@ -47,10 +101,12 @@ struct State {
     int unnamed = -1;                       // last native created without a name on the stack
     int transparent_scope = 0;              // >0 while registering lang_squirrel-equivalent natives
     std::unordered_map<uintptr_t, unsigned> ids;
+    std::unordered_map<uintptr_t, unsigned> user_ids;
     unsigned next_id = 1;
     int resource_requests = 0;
     // Replay input (same script format as tools/run_recorder.py --input).
     std::vector<KeyEvent> keys;
+    KeyQueries key_queries;
     bool held[256] = {};
     bool unfocused = false;
     std::unordered_map<std::string, Stream> streams;
@@ -68,19 +124,21 @@ inline bool transparent(const std::string &name) {
     return names.count(name) != 0;
 }
 
-// Audio-clock natives get recorded results ("S" lines) or a constant; liquid
-// queries only ever get recorded results. Same table as the recorder.
+// Use recorded "S" lines for external inputs, with constants for audio clocks
+// when a recording does not supply them.
 struct StreamRule { const char *name; char type; unsigned pinned; bool pin; };
 inline const std::vector<StreamRule> &stream_rules() {
     static const std::vector<StreamRule> rules = {
         {"_audio_get_position", 'f', 0x00000000u, true},
         {"_audio_get_freqamount", 'f', 0xC2C80000u, true},
         {"_audio_get_looptimes", 'i', 0, true},
+        {"_system_get_systemmetrics", 'i', 0, false},
         {"_liquid_hitcount", 'i', 0, false},
         {"_liquid_kill", 'i', 0, false},
         {"_liquid_hittest", 'i', 0, false},
         {"_liquid_get_dynamiccount", 'i', 0, false},
         {"_liquid_get_staticcount", 'i', 0, false},
+        {"getevent", 'b', 0, false},  // PLang can read an uninitialized event byte
     };
     return rules;
 }
@@ -104,11 +162,12 @@ inline void str(const char *p, size_t cap) {
     u16((unsigned)n); raw(p, n);
 }
 
-inline unsigned obj_id(uintptr_t p) {
+inline unsigned obj_id(uintptr_t p, bool user_pointer) {
     auto &s = state();
-    auto it = s.ids.find(p);
-    if (it != s.ids.end()) return it->second;
-    s.ids[p] = s.next_id;
+    auto &ids = user_pointer ? s.user_ids : s.ids;
+    auto it = ids.find(p);
+    if (it != ids.end()) return it->second;
+    ids[p] = s.next_id;
     return s.next_id++;
 }
 inline void forget(void *p) { if (state().on && p) state().ids.erase((uintptr_t)p); }
@@ -124,7 +183,9 @@ inline void value(HSQUIRRELVM v, SQInteger i) {
     default: {
         HSQOBJECT o; sq_resetobject(&o);
         if (SQ_FAILED(sq_getstackobj(v, i, &o))) { u8(6); u32(ty); return; }
-        u8(5); u32(ty); u32(obj_id((uintptr_t)o._unVal.pRefCounted));
+        const bool user_pointer = ty == _RT_USERPOINTER;
+        const auto pointer = user_pointer ? (uintptr_t)o._unVal.pUserPointer : (uintptr_t)o._unVal.pRefCounted;
+        u8(5); u32(ty); u32(obj_id(pointer, user_pointer));
         return;
     }
     }
@@ -191,6 +252,7 @@ inline unsigned flags_for(const std::string &name, int &val) {
     if (name == "_system_get_updatefps" || name == "_system_get_renderfps") { f |= NF_CONST; val = 60; }
     if (name == "_composition_create_resource") f |= NF_RESOURCE;
     if (name == "_composition_clear_delayloadstatus") f |= NF_LOADCLEAR;
+    if (!state().use_liquid_streams && name.compare(0, 8, "_liquid_") == 0) return f;
     const auto &rules = stream_rules();
     for (size_t k = 0; k < rules.size(); ++k) if (name == rules[k].name) { f |= NF_STREAM; val = (int)k; }
     return f;
@@ -278,7 +340,7 @@ struct TransparentScope {
 inline void begin_frame() {
     auto &s = state();
     ++s.frame;
-    if (s.replay) {
+    if (s.replay && !s.key_queries.enabled) {
         memset(s.held, 0, sizeof s.held);
         s.unfocused = false;
         for (const auto &k : s.keys) {
@@ -309,6 +371,17 @@ inline bool load_replay(const char *path) {
     if (!f) return false;
     char line[512];
     while (fgets(line, sizeof line, f)) {
+        const char *start = line;
+        while (isspace((unsigned char)*start)) ++start;
+        if (start[0] == 'K' && (start[1] == '\0' || isspace((unsigned char)start[1]))) {
+            s.key_queries.enabled = true;
+            if (!s.key_queries.parse(start + 1)) {
+                fprintf(stderr, "invalid exact keyboard replay sample in %s\n", path);
+                fclose(f);
+                return false;
+            }
+            continue;
+        }
         char a[64] = {}, b[64] = {}, c[64] = {}, d[64] = {};
         int n = sscanf(line, "%63s %63s %63s %63s", a, b, c, d);
         if (n < 2 || a[0] == '#') continue;
@@ -329,7 +402,7 @@ inline bool load_replay(const char *path) {
 
 // Scan argv for --trace PATH / --replay PATH before the VM exists, so every
 // native is wrapped at registration.
-inline void configure(int argc, char **argv) {
+inline bool configure(int argc, char **argv) {
     auto &s = state();
     for (int i = 1; i + 1 < argc; ++i) {
         if (!strcmp(argv[i], "--trace")) {
@@ -339,14 +412,20 @@ inline void configure(int argc, char **argv) {
             raw("TH175REC", 8); u32(1);
             u8(TAG_MODULE); u8(0); u32(0); u32(0); str("host", 39);
         } else if (!strcmp(argv[i], "--replay")) {
-            if (!load_replay(argv[i + 1])) fprintf(stderr, "cannot read replay %s\n", argv[i + 1]);
+            if (!load_replay(argv[i + 1])) {
+                fprintf(stderr, "cannot load replay %s\n", argv[i + 1]);
+                return false;
+            }
         }
     }
+    return true;
 }
 inline void finish() {
     auto &s = state();
     for (auto &e : s.shadow)
         fprintf(stderr, "SHADOW %s calls=%llu mismatches=%llu first_frame=%u\n", e.first.c_str(), e.second.calls, e.second.mismatches, e.second.first);
+    if (s.key_queries.enabled)
+        fprintf(stderr, "KEY_REPLAY changes=%u carried=%u remaining=%u\n", s.key_queries.consumed, s.key_queries.carried, s.key_queries.total-s.key_queries.consumed);
     if (!s.out) return;
     flush(); fclose(s.out); s.out = nullptr;
 }

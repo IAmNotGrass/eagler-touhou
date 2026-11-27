@@ -4,6 +4,8 @@
 #include <sqstdaux.h>
 #include <sqstdmath.h>
 #include <sqstdstring.h>
+// CGS updates existing slots directly in the original, outside the traced API.
+#include "probe_cgs.hpp"
 #include "probe_trace.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -34,7 +36,6 @@
 #include "probe_audio.hpp"
 #endif
 
-#include "probe_cgs.hpp"
 #include "probe_save.hpp"
 #include "probe_gameobject.hpp"
 #include "probe_vspace.hpp"
@@ -1222,7 +1223,7 @@ static SQInteger liquid_replay_query(HSQUIRRELVM v){sq_pushinteger(v,0);return 1
 static void register_liquid_replay(HSQUIRRELVM v){
     for(auto name:{"_liquid_generate_static","_liquid_generate_dynamic","_liquid_plot","_liquid_external_velocity"})reg(v,name,liquid_replay_action);
     for(auto name:{"_liquid_hitcount","_liquid_kill","_liquid_hittest","_liquid_get_dynamiccount","_liquid_get_staticcount"})reg(v,name,liquid_replay_query);
-    printf("LIQUID replay stand-ins registered (results come from the replay streams)\n");
+    printf("LIQUID replay stand-ins registered (result streams %s)\n",th175_trace::state().use_liquid_streams?"enabled":"disabled");
 }
 // system.avs: render rate of the frame loop. The host renders every update (60 Hz).
 static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
@@ -1248,7 +1249,9 @@ static SQInteger input_clear(HSQUIRRELVM v){
 }
 static SQInteger input_assign(HSQUIRRELVM v){
     SQInteger action,key;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&action)) || SQ_FAILED(sq_getinteger(v,3,&key)) || action<0 || action>=32 || key<0 || key>65535)return sq_throwerror(v,"_input_assign(action, physical_key): prototype supports pad 1");
-    auto &keys=host(v).input_assignments[action];if(std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);return 0;
+    auto &keys=host(v).input_assignments[action];
+    if(th175_trace::state().key_queries.enabled || std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);
+    return 0;
 }
 static SQInteger input_hold_max(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)) || n<1 || n>3600)return sq_throwerror(v,"invalid input hold max frame");host(v).hold_max=n;return 0;}
 static SQInteger input_hold_group(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"invalid input hold groupmask");host(v).hold_group=n;return 0;}
@@ -1295,7 +1298,20 @@ static void write_engine_globals(HSQUIRRELVM v){
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.space.frame();h.sdl->poll();int length=0;const bool *keys=SDL_GetKeyboardState(&length);bool focused=SDL_GetKeyboardFocus()!=nullptr;
     auto &replay=th175_trace::state();bool downs[32]={};
+    auto &queries=replay.key_queries;
+    if(queries.enabled){
+        focused=queries.read(th175_trace::KeyQueries::focus,replay.frame)!=0;
+        // The original checks the foreground window a second time on the parent-window path.
+        if(!focused)queries.read(th175_trace::KeyQueries::focus,replay.frame);
+    }
     for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i]){
+        if(queries.enabled){
+            if(!focused || key>=256 || key==0x12 || key==0xa4 || key==0xa5)continue;
+            // Native checks Alt separately for every Enter binding.
+            if(key==13 && (queries.read(0x12,replay.frame)&0x8000))continue;
+            if(queries.read((unsigned)key,replay.frame)&0x8000)down=true;
+            continue;
+        }
         if(replay.replay){if(!replay.unfocused && key>=0 && key<256 && replay.held[key])down=true;continue;}
         SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
         if(key>=65 && key<=90)scan=(SDL_Scancode)(SDL_SCANCODE_A+key-65);
@@ -1328,6 +1344,13 @@ static void update_input(HSQUIRRELVM v){
     write_pads(v,h.input_states);
 }
 static SQInteger system_time(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(SDL_GetTicks()&0x7fffffff));return 1;}
+static SQInteger replay_sleep(HSQUIRRELVM v) {
+    SQInteger milliseconds;
+    if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&milliseconds)) || milliseconds<0)
+        return sq_throwerror(v,"_system_sleep expects a nonnegative duration in milliseconds");
+    // The oracle advances script time at frame boundaries and loads synchronously.
+    return 0;
+}
 static SQInteger master_volume(HSQUIRRELVM v) {
     SQFloat value;
     if(sq_gettop(v)!=2 || SQ_FAILED(sq_getfloat(v,2,&value)) || !std::isfinite(value) || value<0)return sq_throwerror(v,"master volume must be a finite nonnegative number");
@@ -1480,6 +1503,12 @@ static SQInteger space_offscreen(HSQUIRRELVM v){
     SQBool on=SQFalse;sq_getbool(v,3,&on);host(v).space.enable_offscreen(space_arg(v,2,0),on==SQTrue);
     sq_push(v,3);return 1;   // the native returns 1 without pushing: the last argument
 }
+static SQInteger space_shift_position(HSQUIRRELVM v) {
+    if (sq_gettop(v) != 4) return sq_throwerror(v, "invalid arguments.");
+    host(v).space.shift_position(space_arg(v, 2, 0), space_arg(v, 3, 0), space_arg(v, 4, 0));
+    sq_push(v, 4);  // Native returns one result without pushing, exposing dy.
+    return 1;
+}
 static void close_vm(HSQUIRRELVM v){host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}
 #ifdef __EMSCRIPTEN__
 static std::string browser_scene_label(HSQUIRRELVM v){
@@ -1498,8 +1527,9 @@ EM_JS(void,browser_error,(const char *message),{
     Module['th175Status']={...(Module['th175Status']||{}),phase:'failed',error:UTF8ToString(message)};
 });
 struct BrowserSession {
-    std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;double last=0,remaining=0;
-    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count):host(std::move(owner)),vm(v),limit(count){}
+    std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0;
+    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts)
+        :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts){}
 };
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
@@ -1512,19 +1542,46 @@ static void browser_frame(void *argument){
       // Bound catch-up after browser suspension instead of replaying lost minutes.
       for(int ticks=0;ticks<4 && session.remaining+0.01>=step;++ticks){
         session.remaining-=step;
-        h.composition.flush(*h.sdl);h.sdl->queue_audio(h.audio.mix(800));h.sdl->present();update_input(v);++session.frames;
+        if(session.script_only) {
+            // Drain the same canvas queues and release the same resource leases
+            // while omitting WebGL drawing in this script-only measurement.
+            h.composition.flush([](auto &, const auto &){});
+        } else {
+            h.composition.flush(*h.sdl);
+        }
+        h.sdl->queue_audio(h.audio.mix(800));
+        if(!session.script_only) h.sdl->present();
+        ++session.frames;
+        const auto &trace = th175_trace::state();
+        if(session.frames<session.limit) {
+            if(trace.on || trace.replay) th175_trace::begin_frame();
+            if(trace.on) write_engine_globals(v);
+            if(session.startup && session.frames==1) msvc_holdrand=1;
+            update_input(v);
+        }
         browser_report(session.frames,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
-        if(h.sdl->quit() || session.frames>=session.limit){emscripten_cancel_main_loop();EM_ASM({Module['th175Status'].phase='stopped';});close_vm(v);delete &session;return;}
+        if(h.sdl->quit() || session.frames>=session.limit){
+            emscripten_cancel_main_loop();
+            th175_trace::finish();
+            EM_ASM({Module['th175Status'].phase='stopped';});
+            close_vm(v);delete &session;return;
+        }
         if(SQ_FAILED(sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse))){sq_getlasterror(v);const SQChar *error=nullptr;sq_getstring(v,-1,&error);throw std::runtime_error(error?error:"Squirrel frame failed");}
         if(sq_getvmstate(v)!=SQ_VMSTATE_SUSPENDED)throw std::runtime_error("game main returned before the frame boundary");
       }
-    }catch(const std::exception &e){fprintf(stderr,"WEB_FRAME_ERROR %s\n",e.what());browser_error(e.what());emscripten_cancel_main_loop();close_vm(v);delete &session;}
+    }catch(const std::exception &e){
+        fprintf(stderr,"WEB_FRAME_ERROR %s\n",e.what());
+        emscripten_cancel_main_loop();
+        th175_trace::finish();
+        browser_error(e.what());
+        close_vm(v);delete &session;
+    }
 }
 #endif
 int main(int argc,char **argv) {
     if(argc<2){fprintf(stderr,"usage: entry_probe mount.tsv [entry] [--bare|--metadata|--sdl]\n");return 2;}
     if(sizeof(SQInteger)!=4 || sizeof(SQFloat)!=4 || sizeof(SQChar)!=1)return 2;
-    th175_trace::configure(argc,argv);
+    if(!th175_trace::configure(argc,argv)){th175_trace::finish();return 1;}
     std::unique_ptr<Host> owned_host(new Host);Host &h=*owned_host;std::ifstream mounts(argv[1]);if(!mounts)return 2;
     std::string line;
     while(std::getline(mounts,line)) {
@@ -1536,6 +1593,9 @@ int main(int argc,char **argv) {
     sqstd_seterrorhandlers(v);sq_pushroottable(v);
     sqstd_register_mathlib(v);sqstd_register_stringlib(v);sq_pop(v,1);register_crt_math(v);register_msvc_rand(v);
     bool bare=false,metadata=false,invoke_main=false,startup=false,sdl=false,show_window=false,canvas_flush=false;
+#ifdef __EMSCRIPTEN__
+    bool oracle_script_only=false;
+#endif
     std::string selftest_png,selftest_wav,canvas_capture;
     unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
     for(int i=3;i<argc;++i) {
@@ -1548,6 +1608,9 @@ int main(int argc,char **argv) {
         else if(option=="--canvas-flush")canvas_flush=true;
         else if(option=="--canvas-capture" && i+1<argc){canvas_capture=argv[++i];canvas_flush=true;}
         else if(option=="--show-window")show_window=true;
+#ifdef __EMSCRIPTEN__
+        else if(option=="--oracle-script-only")oracle_script_only=true;
+#endif
         else if(option=="--trace-frame" && i+2<argc){trace_frame=(unsigned)std::stoul(argv[++i]);trace_prefix=argv[++i];}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
         else if(option=="--frames" && i+1<argc)frame_limit=(unsigned)std::stoul(argv[++i]);
@@ -1558,8 +1621,17 @@ int main(int argc,char **argv) {
         else if(option=="--backend-test" && i+2<argc){selftest_png=argv[++i];selftest_wav=argv[++i];}
         else if(option=="--user-data" && i+1<argc)h.user_data=argv[++i];
         else if((option=="--trace" || option=="--replay") && i+1<argc)++i;   // handled by th175_trace::configure
+        else if(option=="--no-liquid-streams")th175_trace::state().use_liquid_streams=false;
         else {fprintf(stderr,"unknown option: %s\n",argv[i]);close_vm(v);return 2;}
     }
+#ifdef __EMSCRIPTEN__
+    if(oracle_script_only && (!startup || !frame_limit || !sdl || !th175_trace::state().on || !th175_trace::state().replay)){
+        fprintf(stderr,"--oracle-script-only requires an SDL startup replay with trace and an explicit frame limit\n");
+        th175_trace::finish();
+        close_vm(v);
+        return 2;
+    }
+#endif
 #ifdef TH175_SDL
     if(sdl) {
         h.sdl.reset(new ProbeSDL);
@@ -1585,6 +1657,7 @@ int main(int argc,char **argv) {
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
         reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
         reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
+        if(th175_trace::state().on && th175_trace::state().replay) reg(v,"_system_sleep",replay_sleep);
         sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,th175_trace::state().on?1920:1280);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,th175_trace::state().on?1080:720);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
@@ -1615,9 +1688,11 @@ int main(int argc,char **argv) {
         reg(v,"_composition_create_canvas",create_canvas);reg(v,"_composition_create_dot",create_dot);
         reg(v,"_composition_create_resource",create_resource);reg(v,"_composition_create_framepointer",create_framepointer);
     }
-    if(th175_trace::state().replay && th175_trace::state().streams.count("_liquid_hitcount"))register_liquid_replay(v);
+    const auto &replay=th175_trace::state();
+    if(replay.replay && (!replay.use_liquid_streams || replay.streams.count("_liquid_hitcount")))register_liquid_replay(v);
     if(!bare){reg(v,"_vspace_regist",space_regist);reg(v,"_vspace_unregist",space_unregist);reg(v,"_vspace_commit",space_commit);reg(v,"_vspace_restore",space_restore);
         reg(v,"_vspace_lookup_collisions",space_lookup);reg(v,"_vspace_get_contact_list",space_contacts);reg(v,"_vspace_feedback_position",space_feedback);
+        reg(v,"_vspace_shift_position",space_shift_position);
         reg(v,"_vspace_direction_test",space_direction);reg(v,"_vspace_enable_offscreen",space_offscreen);
         // commit flag 0x40: keyframe collisions of the FramePointer in obj.frameset.
         h.space.frameset_params=[](HSQUIRRELVM vm,SQInteger index)->const probe_animation::Params*{
@@ -1638,8 +1713,12 @@ int main(int argc,char **argv) {
 #ifdef TH175_SDL
     unsigned rendered_frames=0;
 #ifdef __EMSCRIPTEN__
+    if(SQ_SUCCEEDED(result) && startup && frame_limit && h.sdl && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED){
+        h.frame_pumping=true;
+        result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
+    }
     if(SQ_SUCCEEDED(result) && frame_limit && h.sdl && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED){
-        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit);
+        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only);
         browser_report(0,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
         emscripten_set_main_loop_arg(browser_frame,session,0,1);
     }

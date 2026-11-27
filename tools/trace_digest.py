@@ -23,14 +23,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rectrace  # noqa: E402
 
-HEADER = '# th175 trace digest v1: <frame> <script records> <sha256 of canonical records, 16 hex>'
+HEADER_V1 = '# th175 trace digest v1: <frame> <script records> <sha256 of canonical records, 16 hex>'
+HEADER = HEADER_V1.replace('digest v1:', 'digest v2:')
 
 
-def frames(trace):
+def frames(trace, *, resolver_lifetimes=True):
     """(frame, count, digest, natives) per frame, in order. natives counts
     native calls by name, used only to describe a differing frame."""
     current, count, h, natives = None, 0, None, collections.Counter()
-    for rec in rectrace.script_stream(trace):
+    for rec in rectrace.script_stream(trace, resolver_lifetimes=resolver_lifetimes):
         f = rec.get('frame', 0)
         if f != current:
             if current is not None:
@@ -59,20 +60,23 @@ def make(trace, out):
 
 def read(path):
     rows = {}
-    for line in Path(path).read_text(encoding='ascii').splitlines():
+    lines = Path(path).read_text(encoding='ascii').splitlines()
+    if not lines or lines[0] not in (HEADER_V1, HEADER):
+        raise ValueError('unsupported trace digest header')
+    for line in lines[1:]:
         if not line or line.startswith('#'):
             continue
         frame, count, digest = line.split()
         rows[int(frame)] = (int(count), digest)
-    return rows
+    return rows, lines[0] == HEADER
 
 
 def check(trace, digest_path):
-    ref = read(digest_path)
+    ref, resolver_lifetimes = read(digest_path)
     last_ref = max(ref) if ref else -1
     run = {}
     first_bad = None
-    for frame, count, digest, natives in frames(trace):
+    for frame, count, digest, natives in frames(trace, resolver_lifetimes=resolver_lifetimes):
         run[frame] = (count, digest)
         if first_bad is None and frame in ref and ref[frame] != (count, digest):
             first_bad = (frame, count, digest, natives)

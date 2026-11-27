@@ -53,7 +53,7 @@ python3 -I tools/run_port_oracle.py <名称>
 
 1. ~~libm 逐位一致~~ 完成。原因不在 libm 本身：原版的数学函数把 float 转成 double 调用 CRT，再舍入成 float；宿主的 sqstdmath 用了 float 版本（sinf 等）。宿主改为同样按 double 调用后，glibc 的结果舍入成 float 与原版完全相同，`--ulps` 已默认 0。如果网页版（D 项）发现 musl 的 double 结果舍入后不同，再考虑静态重编译原版的数学函数。
 2. 绘制：plang 气泡和立绘（`canvas.plot(vm)` 目前只排队不画）、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不影响脚本对照，但影响画面，需要截图对照。
-3. 液体：真正的实现，并查明原版为什么不能逐位复现（第 21 篇）。在此之前回放时用录像里的查询结果。
+3. 液体：Windows 原版用 `--liquid-frame-sync` 固定线程消费边界，移除液体结果流后用同一份 Marisa 输入跑完两遍。第 1–41471 帧的动态粒子快照逐字节一致，74,623,895 条脚本记录严格一致，作为新基准。新调度和历史录像的首差在第 7404 帧。Chrome 关闭液体结果流与新基准对照，首差在第 7348 帧，原版动态粒子计数为 2，浏览器占位返回 0。浏览器独立求解和 41471 帧同步待完成，见[液体对照交接](notes/26-liquid-solver-handoff.md)。
 
 ### B. 录像覆盖
 

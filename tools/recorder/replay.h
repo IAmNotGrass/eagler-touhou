@@ -12,6 +12,10 @@
  *         u8 embedded, [size bytes])                            starting save
  *   KEYS  u32 n, n * (var start - previous start, var code, var hold)
  *         code = virtual key 0..255, or 0x100 = game window not in front
+ *   KRAW  u32 n, n * (var frame delta, var channel, packed ordinal and result)
+ *         channels 0..255 GetAsyncKeyState, 256..511 GetKeyState, 512 focus
+ *         rotate the u16 result left by one bit; use u8 ((ordinal-1)<<2)|result
+ *         for ordinal 1..16 and result 0..3, or 0x80 followed by the two vars
  *   PADS  u32 n, n * (var frame - previous frame, u8 slot | 0x80 if connected,
  *         [16-byte XINPUT_STATE if connected]); a state holds until the next
  *         entry for the same slot; every slot starts disconnected
@@ -26,7 +30,7 @@
 
 #define REPLAY_MAGIC "TH175RPL"
 #define REPLAY_FORMAT 1u
-#define RECORDER_VERSION 2u
+#define RECORDER_VERSION 3u
 #define SYNC_INTERVAL 60u
 
 #define TAG(a, b, c, d) ((unsigned)(a) | ((unsigned)(b) << 8) | ((unsigned)(c) << 16) | ((unsigned)(d) << 24))
@@ -34,6 +38,7 @@
 #define T_GAME TAG('G', 'A', 'M', 'E')
 #define T_SAVE TAG('S', 'A', 'V', 'E')
 #define T_KEYS TAG('K', 'E', 'Y', 'S')
+#define T_KRAW TAG('K', 'R', 'A', 'W')
 #define T_PADS TAG('P', 'A', 'D', 'S')
 #define T_STRM TAG('S', 'T', 'R', 'M')
 #define T_SYNC TAG('S', 'Y', 'N', 'C')

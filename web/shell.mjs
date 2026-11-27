@@ -1,6 +1,7 @@
 import createTh175 from './th175.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 const canvas=document.querySelector('#canvas'),button=document.querySelector('#start'),status=document.querySelector('#status');
+const configureOracle=typeof window.th175ConfigureOracle==='function'?window.th175ConfigureOracle:null;
 let core,loading=false,saving=false;
 const sync=populate=>new Promise((resolve,reject)=>core.FS.syncfs(populate,error=>error?reject(error):resolve()));
 async function loadAssets(){
@@ -55,9 +56,11 @@ button.addEventListener('click',async()=>{
       WebAssembly.instantiateStreaming(fetch('./th175.wasm'),imports).then(({instance,module})=>receive(instance,module)).catch(console.error);return {};
     };
     core=await createTh175(options);
-    window.th175Module=core;core.FS.mkdirTree('/userdata');core.FS.mount(core.IDBFS,{},'/userdata');await sync(true);
+    window.th175Module=core;core.FS.mkdirTree('/userdata');
+    if(!configureOracle){core.FS.mount(core.IDBFS,{},'/userdata');await sync(true);}
     if(picker.files.length)await loadSelectedPackages(picker.files);else await loadAssets();status.textContent='正在启动…';canvas.focus();
-    core.callMain(['/mount.tsv','lib/script/boot.nut','--sdl','--invoke-main','--show-window','--frames','4294967295','--shader-map','/shaders.tsv','--user-data','/userdata']);
+    const args=['/mount.tsv','lib/script/boot.nut','--sdl','--invoke-main','--show-window','--frames','4294967295','--shader-map','/shaders.tsv','--user-data','/userdata'];
+    core.callMain(configureOracle?configureOracle(core,args):args);
     if(!core.th175Status)throw Error('游戏未进入帧循环');
     button.hidden=true;document.querySelector('#import').hidden=true;
   }catch(error){console.error(error);status.textContent='启动失败：'+error.message;button.textContent='请刷新后重试';}
@@ -70,7 +73,7 @@ setInterval(async()=>{
   const state=core.th175Status;
   if(state?.phase==='failed')status.textContent='运行停止：'+state.error;
   else if(state?.phase==='running')status.textContent=state.frames<1500?'正在播放启动画面…':'游戏运行中';
-  if(core.th175SaveDirty && !saving){saving=true;core.th175SaveDirty=false;try{await sync(false);}catch(error){core.th175SaveDirty=true;console.error('SAVE_SYNC_ERROR',error);}finally{saving=false;}}
+  if(!configureOracle && core.th175SaveDirty && !saving){saving=true;core.th175SaveDirty=false;try{await sync(false);}catch(error){core.th175SaveDirty=true;console.error('SAVE_SYNC_ERROR',error);}finally{saving=false;}}
 },250);
 
 document.addEventListener('visibilitychange',()=>{const audio=core?.SDL3?.audioContext;if(!audio)return;const change=document.hidden?audio.suspend():audio.resume();void change.catch(console.error);});

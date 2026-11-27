@@ -117,7 +117,8 @@ class ProbeCGS {
     uintptr_t next_=1;
     SQUserPointer fresh_handle() {
         if(next_>0x7fffffff)throw std::runtime_error("CGS handle space exhausted");
-        return reinterpret_cast<SQUserPointer>(next_++);
+        // Reserve the high half of the 32-bit handle space for CGS.
+        return reinterpret_cast<SQUserPointer>(0x80000000u | next_++);
     }
     static SQUserPointer handle(HSQUIRRELVM v,SQInteger index) {
         SQUserPointer result=nullptr;
