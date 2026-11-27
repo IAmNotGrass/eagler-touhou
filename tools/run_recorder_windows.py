@@ -96,6 +96,8 @@ def main():
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME', help='sample the original liquid state from this frame')
     ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake (recording or playback; notes/27)')
+    ap.add_argument('--vspace-log', action='store_true', help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
+    ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'), help='with --vspace-log: also record every collision lookup in frames FROM..TO')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     args = ap.parse_args()
 
@@ -150,6 +152,10 @@ def main():
         env['TH175REC_LIQUID_FROM'] = str(args.liquid_diagnostic_from)
     if args.liquid_frame_sync:
         env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
+    if args.vspace_log:
+        env['TH175REC_VSPACE_LOG'] = '1'
+    if args.vspace_queries:
+        env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
     started = time.time()
     with open(run_dir / 'launcher-stdout.log', 'wb') as log:
         proc = subprocess.Popen([str(game_dir / 'th175rec.exe')] + opts, cwd=game_dir, env=env,
@@ -170,7 +176,7 @@ def main():
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    for name in ('trace.bin', 'replay.th175r', 'liquid-state.bin'):
+    for name in ('trace.bin', 'replay.th175r', 'liquid-state.bin', 'vspace-memory.bin'):
         f = run_dir / name
         if f.exists():
             print(f'{name} {f.stat().st_size} bytes')

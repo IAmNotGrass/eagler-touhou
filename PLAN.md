@@ -34,21 +34,23 @@ python3 -I tools/run_port_oracle.py <名称>
 | 移植版 trace 与对照 | 完成（第 22 篇） |
 | human-3（帧号 0–9,004）对齐 | 全部一致：12,591,449 条，浮点容忍 0（第 22 篇第六轮） |
 | story-marisa-1（Windows 上录，帧号 0–41,471）对齐 | 关闭液体结果流、对固定调度基准：粒子状态与脚本 74,622,031 条全部逐位一致（第 22 篇第八轮） |
+| reimu-2（Linux 上录的灵梦故事模式，帧号 0–93,615）对齐 | 关闭液体结果流、带原版的 vspace 内存记录、对固定调度基准 `reimu-2-sync2`：粒子状态与脚本 135,319,540 条全部逐位一致（第 22 篇第十轮） |
 | 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`，Marisa 和 human-3 的粒子状态逐帧逐位一致；绘制未做 |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
-| vspace 碰撞 | 完成（第 24 篇）；30 多万次查询与原版一致 |
+| vspace 碰撞 | 完成（第 24 篇）；四份录像的全部查询与原版一致。新实体前两次查询的单向 barrier 取决于原版未初始化的堆内存，对照时用录制器的 vspace 内存记录（`--vspace-log` / `--vspace-memory`） |
 | 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
 | libm 逐位一致 | 完成：Linux 宿主与网页版都与原版相同（按 double 调用再转 float） |
-| 网页版对照（D） | 完成：Chrome 中 Marisa 全程 41,472 帧的 trace 与 Linux 宿主逐字节相同（第 22 篇第八轮） |
+| 网页版对照（D） | 完成：Chrome 中 Marisa 全程 41,472 帧、reimu-2 全程 93,617 帧的 trace 与 Linux 宿主逐字节相同（第 22 篇第八、十轮）。网页版编译带 `-mno-nontrapping-fptoint`（越界的浮点转整数与 x86 相同），内存上限 2 GB |
 
 ## 待办
 
 字母只是分组，不是严格的先后。当前节奏：
 
-1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已录好，宿主对照进行中。
+1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已全部一致（第 22 篇第十轮）。对照基准用 `run_recorder.py --play <去掉液体流的录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 录，宿主加 `--vspace-memory <同一次运行的 vspace-memory.bin>`。
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
-3. A 的其余各项：绘制（液体、plang 气泡与立绘、`canvas.line`、tilemap 动画图块），需要截图对照。
-4. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
+3. 内存：宿主跑完 reimu-2 峰值常驻 1.5 GB，资源缓存只增不减（17,533 项），网页版需要 2 GB。应按原版的引用计数和延迟加载释放资源（第 22 篇第十轮第 55 项）。
+4. A 的其余各项：绘制（液体、plang 气泡与立绘、`canvas.line`、tilemap 动画图块），需要截图对照。
+5. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
 ### A. 主线：沿对照顺序补实现
 

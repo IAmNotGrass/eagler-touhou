@@ -7,6 +7,10 @@ textures, shaders, text, audio and a deferred Canvas queue. --title opens that
 prototype until the window is closed. Gameplay remains in progress; the browser build is handled by build_web_probe.py.
 """
 import argparse
+import atexit
+import fcntl
+import shutil
+import tempfile
 import hashlib
 import json
 from pathlib import Path
@@ -24,7 +28,7 @@ def build(vendor, work, source, sdl_root=None, giflib=None):
     files = [Path(__file__),source] + sorted(source.parent.glob('probe_*.hpp')) + units + sorted(vendor.rglob('*.h'))
     # SSE2 float math, as the original (MSVC/clang-cl x86) and wasm: x87 extended precision rounds differently.
     flags = ['-std=c++17','-m32','-msse2','-mfpmath=sse','-ffp-contract=off','-D_FILE_OFFSET_BITS=64','-O2','-fno-strict-aliasing','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS']
-    link=[]
+    link=[];gif_units=[]
     if sdl_root is not None:
         library=sdl_root/'usr/lib32'
         if not (library/'libSDL3.so').is_file():raise ValueError(f'project-local SDL3 library missing: {library}')
@@ -41,8 +45,16 @@ def build(vendor, work, source, sdl_root=None, giflib=None):
     fingerprint = digest.hexdigest()
     suffix='-sdl' if sdl_root is not None else ''
     binary, stamp = work / ('entry_probe'+suffix), work / ('build'+suffix+'.json')
-    if binary.is_file() and stamp.is_file() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint:
-        return binary
+    # Runs started together must not build the same binary at once.
+    work.mkdir(parents=True, exist_ok=True)
+    with open(work / ('build'+suffix+'.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if binary.is_file() and stamp.is_file() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint:
+            return binary
+        return compile_binary(binary, stamp, fingerprint, suffix, work, sdl_root, gif_units, giflib, flags, includes, vendor, source, units, link)
+
+
+def compile_binary(binary, stamp, fingerprint, suffix, work, sdl_root, gif_units, giflib, flags, includes, vendor, source, units, link):
     temporary = work / ('entry_probe'+suffix+'.new')
     gif_objects=[]
     if sdl_root is not None:
@@ -100,6 +112,7 @@ def main():
     parser.add_argument('--replay',type=Path,help='replay input script/streams from tools/rectrace.py input')
     parser.add_argument('--no-liquid-streams',action='store_true',help='drop recorded liquid results: the host liquid solver answers')
     parser.add_argument('--liquid-diagnostic',nargs=2,metavar=('FILE','FROM'),help='write host liquid snapshots (recorder liquid-state.bin format) from frame FROM')
+    parser.add_argument('--vspace-memory',type=Path,help='recorder vspace-memory.bin: start new vspace entities with the bounds the original had (notes/24)')
     parser.add_argument('--saves-from',type=Path,help='start from these save.dat/system.dat in a fresh userdata dir (e.g. work/oracle/fixture)')
     args = parser.parse_args()
     if args.title:
@@ -115,13 +128,15 @@ def main():
         if args.build_only:
             print(binary)
             return 0
-        mounts = work / 'mount.tsv'
+        # Per-run folder: concurrent runs must not share the mount table or the
+        # oracle saves (a run deleting another's saves changes what it reads).
+        run_dir = Path(tempfile.mkdtemp(prefix='run-', dir=work))
+        atexit.register(shutil.rmtree, run_dir, True)
+        mounts = run_dir / 'mount.tsv'
         count = mount_table(args.extract.resolve(), mounts)
         user_data = work / 'userdata'
         if args.saves_from:
-            import shutil
-            user_data = work / 'userdata-oracle'
-            if user_data.exists():shutil.rmtree(user_data)
+            user_data = run_dir / 'userdata-oracle'
             user_data.mkdir()
             for name in ('save.dat','system.dat'):
                 if (args.saves_from/name).exists():shutil.copy2(args.saves_from/name,user_data/name)
@@ -149,6 +164,7 @@ def main():
         if args.replay:command+=['--replay',str(args.replay.resolve())]
         if args.no_liquid_streams:command+=['--no-liquid-streams']
         if args.liquid_diagnostic:command+=['--liquid-diagnostic',str(Path(args.liquid_diagnostic[0]).resolve()),args.liquid_diagnostic[1]]
+        if args.vspace_memory:command+=['--vspace-memory',str(args.vspace_memory.resolve())]
         env=os.environ.copy()
         if args.mode=='sdl':
             env.setdefault('SDL_RENDER_DRIVER','opengl')

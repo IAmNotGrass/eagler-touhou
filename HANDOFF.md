@@ -446,5 +446,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第九轮（同日）：用户录了灵梦故事模式。录制时没开固定调度的 reimu-1 在有水之后回放会与实际操作分开，于是让录制器在录制时也能固定液体调度，重录的 reimu-2 去掉液体结果流回放 1,560/1,560 同步通过。宿主补了注音文字、超过 2 GB 的 trace、未绑定的着色器槽位、`_input_get_asyncstate`、`_input_invalid_period`、`_random_create_generator`，reimu-2 到第 47,770 帧与原版一致（71,449,273 条）；下一处是 `_fileparser_opencsv`。见第 22 篇第九轮。
 
+第十轮（2026-11-27/28）：reimu-2 后半。补了 CSV 解析（`_fileparser_opencsv`）、GIF 资源的竖排高度、tilemap 格子的绘制对象、canvas 的状态方法、`_gameobject_capture_interface`，vspace 句柄改从 0x40000000 起（避免对照把普通整数当句柄）。两处 vspace 的原版行为：新实体的边界不初始化，前两次查询的单向 barrier 读的是堆里的旧内容，每次运行都可能不同，录制器 `--vspace-log` 记下、宿主 `--vspace-memory` 按序使用；摘出四叉树的节点仍然收集候选（64 位下标回绕到低层格子）。另补了候选缓存。宿主跑完整份 reimu-2 与原版全部一致（135,319,540 条，粒子状态逐位一致），网页版的 trace 与 Linux 宿主逐字节相同（网页版内存上限改为 2 GB，浮点转整数改成 x86 的越界结果）。工具：`run_entry_probe.py` 可以并行跑（每次运行自己的存档目录、构建加锁），非 SDL 版宿主和文字检查重新能编译。见第 22 篇第十轮、第 24 篇。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 

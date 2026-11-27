@@ -78,14 +78,17 @@ def main():
     env=os.environ.copy();env.update(EMSDK=str(sdk),EM_CONFIG=str(config),EMCC_CORES='4')
     vendor=project/'work/vendor/squirrel-3.1';gif=project/'work/vendor/giflib-6.1.3'
     sources=[project/'tools/entry_probe.cpp',project/'tools/probe_squtil.cpp',*sorted((vendor/'squirrel').glob('*.cpp')),*[vendor/'sqstdlib'/(name+'.cpp') for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]]
-    common=['-O2','-g2','-ffp-contract=off','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=freetype','--use-port=vorbis']
+    # -mno-nontrapping-fptoint: out-of-range and NaN float->int conversions give
+    # INT_MIN like x86 cvttss2si (the original), not wasm's saturating result
+    # (+inf -> INT_MAX, NaN -> 0); reimu-2 frame 73,557 depends on it (notes/22).
+    common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=freetype','--use-port=vorbis']
     objects=[]
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
         source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
-        subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
+        subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
     command=[sys.executable,str(compiler),*common,'-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sEXPORT_NAME=createTh175','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0',
-        '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=1073741824','-sSTACK_SIZE=4194304',
+        '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=2147483648','-sSTACK_SIZE=4194304',
         '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=1','--emit-symbol-map',
         '-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,requestFullscreen','-lidbfs.js','-o',str(output/'th175.mjs')]
     print('BUILD_WEB Emscripten / SDL3 / WebGL2 / Wasm OGG',flush=True)

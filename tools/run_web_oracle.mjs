@@ -10,7 +10,7 @@ const {values: options} = parseArgs({options: {
   game: {type: 'string'}, input: {type: 'string'}, saves: {type: 'string'},
   out: {type: 'string'}, frames: {type: 'string'}, browser: {type: 'string'},
   playwright: {type: 'string'}, timeout: {type: 'string', default: '3600'}, 'script-only': {type: 'boolean'},
-  'no-liquid-streams': {type: 'boolean'},
+  'no-liquid-streams': {type: 'boolean'}, 'vspace-memory': {type: 'string'},
 }});
 for (const key of ['game', 'input', 'saves', 'out', 'frames']) {
   if (!options[key]) throw Error(`--${key} is required`);
@@ -30,6 +30,18 @@ if (!liquidStreams) {
     removedLiquidResults++;
     return '';
   });
+}
+// Recorder vspace-memory.bin (notes/24): the host reads only the 'A' records,
+// so only those are passed into the page.
+let vspaceMemory = null;
+if (options['vspace-memory']) {
+  const log = readFileSync(options['vspace-memory']);
+  if (log.subarray(0, 8).toString('latin1') !== 'THVSP001') throw Error('--vspace-memory is not a vspace memory log');
+  const kept = [log.subarray(0, 8)];
+  for (let offset = 8; offset + 48 <= log.length; offset += 48) {
+    if (log.readUInt32LE(offset) === 0x41) kept.push(log.subarray(offset, offset + 48));
+  }
+  vspaceMemory = Buffer.concat(kept).toString('base64');
 }
 const saves = {};
 for (const name of ['save.dat', 'system.dat']) {
@@ -76,7 +88,7 @@ try {
     }
     written += chunk.length;
   });
-  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams}) => {
+  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory}) => {
     let queue = Promise.resolve(), writeError;
     window.th175DrainTrace = async () => {
       await queue;
@@ -87,6 +99,7 @@ try {
         core.FS.writeFile('/userdata/' + name, Uint8Array.from(atob(data), ch => ch.charCodeAt(0)));
       }
       core.FS.writeFile('/oracle-input.txt', input);
+      if (vspaceMemory) core.FS.writeFile('/oracle-vspace.bin', Uint8Array.from(atob(vspaceMemory), ch => ch.charCodeAt(0)));
       const device = core.FS.makedev(80, 0);
       core.FS.registerDevice(device, {write(_stream, bytes, offset, length) {
         if (length <= 0) return 0;
@@ -103,9 +116,10 @@ try {
       result.push('--startup', '--replay', '/oracle-input.txt', '--trace', '/oracle-trace.bin');
       if (scriptOnly) result.push('--oracle-script-only');
       if (!liquidStreams) result.push('--no-liquid-streams');
+      if (vspaceMemory) result.push('--vspace-memory', '/oracle-vspace.bin');
       return result;
     };
-  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams});
+  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory});
   await page.goto(site.href);
   await page.locator('#packages').setInputFiles(
     ['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));

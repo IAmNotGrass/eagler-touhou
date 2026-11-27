@@ -108,6 +108,14 @@ public:
         while(n->parent){n=get(n->parent);if(!n)return 0;if(n->next)return n->next;}return 0;
     }
     void set_group(uint32_t id,uint32_t mask){auto n=get(id);if(n&&!n->killed)n->group=mask;}
+    // _gameobject_capture_interface (0f3c4fb0 -> 0f3c2e80, also run at spawn): the
+    // callbacks are read again from the instance. A missing one gets a no-op
+    // closure slotted into the instance and keeps the callback cached before.
+    void capture(HSQUIRRELVM v,uint32_t id){
+        auto n=get(id);if(!n)return;
+        const char *keys[]={"construct","destruct","interactive","determination","plot","message","kill"};
+        for(int i=0;i<7;++i){Ref function=member(v,n->instance,keys[i],true);if(!function.empty())n->callback[i]=function;}
+    }
     void overload(HSQUIRRELVM v,uint32_t id,uint32_t mask,const char *key){auto n=get(id);if(!n)return;const int bits[]={1,4,2};for(int i=0;i<3;++i)if(mask&bits[i])n->overload[i]=key?member(v,n->instance,key):Ref();}
     void limit(int32_t frames,uint32_t group){limit_frames_=frames;active_group_=group;}
     void stop(int32_t frames){stop_frames_=frames;}

@@ -77,6 +77,10 @@ def main():
                     help='wait for the liquid worker after each wake, so liquid is reproducible (notes/27); use a replay without liquid streams')
     ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME',
                     help='write liquid-state.bin snapshots from this frame (notes/27)')
+    ap.add_argument('--vspace-log', action='store_true',
+                    help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
+    ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'),
+                    help='with --vspace-log: also record every collision lookup in frames FROM..TO')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
                          '(the game then runs but never presents a frame on this machine)')
@@ -103,6 +107,10 @@ def main():
         env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
     if args.liquid_diagnostic_from is not None:
         env['TH175REC_LIQUID_FROM'] = str(args.liquid_diagnostic_from)
+    if args.vspace_log:
+        env['TH175REC_VSPACE_LOG'] = '1'
+    if args.vspace_queries:
+        env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),

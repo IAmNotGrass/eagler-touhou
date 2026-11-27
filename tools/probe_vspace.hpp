@@ -58,18 +58,43 @@ public:
         bool initialized=false,offscreen=false,alive=true;
         // Quadtree node: level -1 is unlinked; `listed` is false for nodes a world
         // change left in a dropped cell array (they stay unreachable).
-        int level=-1;uint64_t code=0;bool listed=false;std::list<Node*>::iterator where;std::array<int32_t,4> node_bounds{};
+        // Unlinked: level -1 and code all ones, as 01323aa0 and the constructor leave it.
+        int level=-1;uint64_t code=~0ull;bool listed=false;std::list<Node*>::iterator where;std::array<int32_t,4> node_bounds{};
         std::vector<Node*> contacts,filtered;
         Entity view;
+        // A root entity without original bounds (no seed): its first computed
+        // bounds also stand in for the older and previous snapshots' copies.
+        bool unset_bounds=false;
+        // [0x7e..0x80], [0x82..0x83]: the candidates of the last collection and
+        // the space revision they belong to (01324a80).
+        std::vector<Node*> cache;uint64_t cache_version=0;
+        unsigned lookups=0;std::array<int32_t,4> first_b{};   // fresh-barrier statistics
     };
+    // 01324650 leaves a new entity's current bounds [0x19..0x1c] uninitialized
+    // (the block comes from game.exe's malloc and keeps what it held before).
+    // The first two lookups copy them into the older snapshot that one-way
+    // barriers test. An oracle run supplies the original's values in creation
+    // order (recorder vspace-memory.bin, 'A' records); see notes/24. Without
+    // them a new root entity's first computed bounds are used instead: in
+    // reimu-2 that agrees with the original in 336 of 371 such barrier checks,
+    // zero bounds in 35.
+    struct Seed{uint32_t frame;std::array<int32_t,4> b;};
+    std::vector<Seed> seeds;size_t next_seed=0;bool seeds_lost=false;
+    std::function<uint32_t()> current_frame;
+    uint64_t fresh_checks=0,fresh_zero_differs=0,fresh_real_differs=0;
 private:
     struct Stack {HSQUIRRELVM v;SQInteger top;Stack(HSQUIRRELVM vm):v(vm),top(sq_gettop(vm)){}~Stack(){sq_settop(v,top);}};
     HSQUIRRELVM owner_=nullptr;
     std::map<uint32_t,std::unique_ptr<Node>> nodes_;   // every entity incl. sub-shapes
     std::vector<Node*> order_;                         // native entity list order
     std::vector<uint32_t> removed_;                    // unregistered this frame
-    uint32_t serial_=0xffff;unsigned commits_=0;
+    // Handles start at 0x40000000: the original's are heap addresses, so a small
+    // serial could equal an ordinary script integer (a rand() result, a count)
+    // and the trace comparison would read that integer as a handle.
+    uint32_t serial_=0x3fffffff;unsigned commits_=0;
     int32_t view_x_=0,view_y_=0,view_w_=1920,view_h_=1080;
+    // +0x3d8 (the quadtree's +0xa8): bumped by every link, unlink, move to the
+    // root cell, destroy and world change; candidate caches are keyed by it.
     uint64_t revision_=0;
     // Linear quadtree (01323350): world side = max(w,h) + 2*margin; level k
     // cells start at offset[k]; an unwritten offset stays 0 like the native.
@@ -119,7 +144,7 @@ private:
     void unlink(Node &n){
         if(n.level==-1)return;
         if(n.listed){auto c=cells_.find(offset_[std::min(n.level,23)]+n.code);if(c!=cells_.end())c->second.erase(n.where);n.listed=false;}
-        n.level=-1;n.code=0;++revision_;
+        n.level=-1;n.code=~0ull;++revision_;
     }
     void link(Node &n,int level,uint64_t code){
         auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;
@@ -144,8 +169,14 @@ private:
     // 01323b40: ancestors (parent first), the node's own cell, then descendant
     // cells breadth-first, children 0..3; each cell newest first.
     void collect(const Node &q,std::vector<Node*> &out){
+        // Cell index = level offset (a 32-bit int, sign-extended) + code, in
+        // 64-bit arithmetic; the native skips a negative index or one >= total.
+        // An unlinked node (level -1, code all ones) reads "offset[-1]", the
+        // high word of the total, and its descendant codes wrap around to the
+        // cells of the lower levels, several times over (reimu-2 frame 66,267).
         auto take=[&](int level,uint64_t code){
-            uint64_t index=offset_[std::min(level,23)]+code;if(index>=total_)return;
+            uint64_t base=level<0?(uint64_t)(uint32_t)(total_>>32):(uint64_t)(int64_t)(int32_t)offset_[std::min(level,23)];
+            uint64_t index=base+code;if((int64_t)index<0||index>=total_)return;
             auto c=cells_.find(index);if(c!=cells_.end())for(Node *e:c->second)out.push_back(e);
         };
         int level=q.level;uint64_t code=q.code;size_t stored=0;
@@ -321,6 +352,13 @@ private:
     }
     Node *make(Node *parent){
         auto n=std::unique_ptr<Node>(new Node);n->id=++serial_;Node *p=n.get();nodes_.emplace(p->id,std::move(n));order_.push_back(p);
+        bool seeded=false;
+        if(!seeds_lost&&next_seed<seeds.size()){
+            const Seed &s=seeds[next_seed++];uint32_t at=current_frame?current_frame():s.frame;
+            if(s.frame!=at){seeds_lost=true;fprintf(stderr,"vspace seeds: record %zu is from frame %u, host is at frame %u; seeds no longer used\n",next_seed-1,s.frame,at);}
+            else{p->cur.b=s.b;seeded=true;}
+        }
+        p->unset_bounds=!parent&&!seeded;
         if(parent){p->parent=parent;p->cur.x=parent->cur.x;p->cur.y=parent->cur.y;p->flags=parent->flags;p->mask=parent->mask;p->instance=parent->instance;}
         return p;
     }
@@ -425,14 +463,23 @@ public:
 
     // ---- 01324a80: collect contacts of `n` with entities whose maskbits meet `mask`
     void lookup(Node &n,uint32_t mask,uint32_t submask){
-        if(!n.parent){n.older=n.prev;n.prev=n.cur;if(!n.initialized)n.older=n.cur;n.initialized=true;}
+        if(!n.parent){n.older=n.prev;n.prev=n.cur;if(!n.initialized)n.older=n.cur;n.initialized=true;++n.lookups;}
         else{n.cur.dx=n.parent->cur.dx;n.cur.dy=n.parent->cur.dy;}
         n.contacts.clear();
         if(mask==0)return;
+        // Candidates are collected again only after the quadtree changed (or
+        // when none were found). The check comes before this entity's own
+        // bounds update, so a node that leaves the tree right here still uses
+        // its last list, without the view check.
+        bool cached=n.cache_version==revision_&&!n.cache.empty();
+        if(!cached){n.cache.clear();n.cache_version=revision_;}
         if(n.cur.shape!=0){
             bounds(n,n.cur);
+            if(n.unset_bounds&&!n.cur.dirty){n.older.b=n.cur.b;n.prev.b=n.cur.b;n.unset_bounds=false;}
+            if(!n.parent&&n.lookups==1)n.first_b=n.cur.b;
             std::vector<Node*> candidates;
-            if(n.level!=-1&&in_view(n))collect(n,candidates);
+            if(cached)candidates=n.cache;
+            else if(in_view(n)){collect(n,candidates);n.cache=candidates;}
             for(Node *e:candidates){
                 if(!(e->mask&mask)||e==&n)continue;
                 bool pass=e->barrier==15;
@@ -442,13 +489,20 @@ public:
                     if(!n.parent){dx=n.prev.x-n.older.x;dy=n.prev.y-n.older.y;}
                     else{dx=n.parent->prev.x-n.parent->older.x;dy=n.parent->prev.y-n.parent->older.y;
                         n.older.b={{n.cur.b[0]-dx,n.cur.b[1]-dx,n.cur.b[2]-dy,n.cur.b[3]-dy}};}
-                    uint32_t v=e->barrier&0xc,h=e->barrier&3;bool vertical=true;
-                    if(v==4)vertical=dy>=0&&n.older.b[3]<e->cur.b[2];
-                    else if(v==8)vertical=dy<1&&e->cur.b[3]<n.older.b[2];
-                    if(vertical){
-                        if(h==1)pass=dx>=0&&n.older.b[1]<e->cur.b[0];
-                        else if(h==2)pass=dx<1&&e->cur.b[1]<n.older.b[0];
-                        else pass=true;
+                    auto check=[&](const std::array<int32_t,4> &o){
+                        uint32_t v=e->barrier&0xc,h=e->barrier&3;bool vertical=true;
+                        if(v==4)vertical=dy>=0&&o[3]<e->cur.b[2];
+                        else if(v==8)vertical=dy<1&&e->cur.b[3]<o[2];
+                        if(!vertical)return false;
+                        if(h==1)return dx>=0&&o[1]<e->cur.b[0];
+                        if(h==2)return dx<1&&e->cur.b[1]<o[0];
+                        return true;
+                    };
+                    pass=check(n.older.b);
+                    if(!n.parent&&n.lookups<=2){
+                        ++fresh_checks;
+                        if(check(std::array<int32_t,4>{})!=pass)++fresh_zero_differs;
+                        if(check(n.first_b)!=pass)++fresh_real_differs;
                     }
                 }
                 if(pass){++pair_tests;if(test(n,n.cur,*e,e->cur)&&e->parent!=&n)n.contacts.push_back(e);}

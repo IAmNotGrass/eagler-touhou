@@ -1267,6 +1267,7 @@ static void hook_thread_pool(void) {
 
 #include "liquid_diagnostic.h"
 #include "liquid_frame_sync.h"
+#include "vspace_diagnostic.h"
 
 static void finish(void);
 #define CHECKPOINT_FRAMES 3600u   /* rewrite the replay once a minute, so a crash keeps most of it */
@@ -1298,6 +1299,7 @@ static unsigned nexports;
 
 __attribute__((used)) void __cdecl export_pre(export_hook *e) {
     if (e->is_frame) frame_tick();
+    if (e->idx == vspace_interactive_idx) vspace_pending();
     if (!tracing) return;
     EnterCriticalSection(&lock);
     t_u8(TAG_EXPORT); t_u16(e->idx);
@@ -1351,6 +1353,10 @@ static void hook_exports(int m) {
             export_hook *e = &exports[nexports];
             e->orig = orig; e->idx = nexports;
             e->is_frame = is_sq && str_eq(name, "avs_pre_interactive");
+            if (vspace_log && str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
+                if (*slot == 0x1660 && vspace_install(base)) vspace_interactive_idx = nexports;
+                else logm("vspace diagnostics: unsupported module layout\n", 0, 0, 0, 0);
+            }
             unsigned char *t = arena_take(20);
             if (!t) return;
             /* pushad; push e; call export_pre; add esp,4; popad; jmp [e->orig] */
@@ -1868,6 +1874,7 @@ static void finish_impl(int take_lock) {
     write_status(replay_bytes);
     if (log_h != INVALID_HANDLE_VALUE) { FlushFileBuffers(log_h); }
     if (liquid_file != INVALID_HANDLE_VALUE) { CloseHandle(liquid_file); liquid_file = INVALID_HANDLE_VALUE; }
+    vspace_finish();
 }
 static void finish(void) { finish_impl(1); }
 
@@ -1899,6 +1906,9 @@ static void init(void) {
     stop_frame = env_uint("TH175REC_FRAMES", 10, 0);
     liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
     liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
+    vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
+    vspace_query_from = env_uint("TH175REC_VSPACE_QUERY_FROM", 10, 0);
+    vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
     if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);
     capturing = env_path(L"TH175REC_RECORD", record_path, 590);

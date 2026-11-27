@@ -50,9 +50,18 @@ def compare(a, b):
     frames = joint_stable = 0
     statuses = [collections.Counter(), collections.Counter()]
     first_particle_frames = [None, None]
+    extra = None
     for left, right in itertools.zip_longest(a, b):
-        if left is None or right is None or left[0] != right[0]:
-            raise ValueError('captures cover different frames')
+        if left is None or right is None:
+            # One run went on longer (a host runs to the last frame number + 1):
+            # compare the frames both cover and report the rest.
+            side, sample = ('b', right) if left is None else ('a', left)
+            if extra is None:
+                extra = {'capture': side, 'from': sample[0], 'frames': 0}
+            extra['frames'] += 1
+            continue
+        if left[0] != right[0]:
+            raise ValueError(f'captures cover different frames ({left[0]} vs {right[0]})')
         frame, status_a, state_a, count_a, particles_a = left
         _, status_b, state_b, count_b, particles_b = right
         if low is None:
@@ -82,7 +91,7 @@ def compare(a, b):
                     for key, x, y in zip(PARTICLE_FIELDS, particle_a, particle_b) if x != y
                 })
                 break
-    return {'range': [low, high], 'frames': frames, 'joint_stable': joint_stable,
+    return {'range': [low, high], 'frames': frames, 'only_in_one_capture': extra, 'joint_stable': joint_stable,
             'statuses': [dict(counts) for counts in statuses],
             'first_particle_frames': first_particle_frames,
             'first_counter_difference': first_counter, 'first_stable_particle_difference': first_particle}
