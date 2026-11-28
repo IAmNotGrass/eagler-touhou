@@ -93,13 +93,41 @@ trace 文件很大（每 10 万帧约 3 GB），检查完就删掉，不要提�
 
 ## 环境
 
-需要能跑 Linux 宿主（`run_entry_probe.py --mode sdl`）：
+运行 Linux 宿主（`run_entry_probe.py --mode sdl`）需要：
 - 32 位编译工具链；
 - `work/vendor` 下的 SDL3、giflib、Squirrel；
 - 用 `tools/extract.py` 从自己的游戏副本解出的 `work/extract`。
 
 准备方法见 `HANDOFF.md`。Windows 上可以用 WSL2（WSLg 提供 OpenGL）。宿主会在运行时编译，第一次较慢。
 
+### 直接在 Windows 上录制和对照
+
+也可以使用 Windows 上的 Chromium 和同一份 Wasm 宿主。构建与本地资源导入见 [浏览器宿主说明](notes/15-browser-title.md)。使用 `--assets none` 构建，把产物用本地 HTTP 服务打开，再由下面的命令导入自己安装的游戏文件。需要 Node.js、Playwright 和 Chromium。Playwright 如果装在别处，用 `--playwright` 指向包的 `index.mjs`，用 `--browser` 指向本机的 Chrome。
+
+```powershell
+# 在另一终端保持此服务运行
+py -I tools/build_web_probe.py --assets none --work work/web-autoplay
+py -m http.server 8176 --bind 127.0.0.1 --directory work/web-autoplay
+```
+
+```powershell
+$common = @('--game', 'D:/Steam/steamapps/common/th175', '--frames', '3900', '--trace')
+node tools/autoplay/run_web_autoplay.mjs @common --saves recordings/menus-1/saves --agent tools/autoplay/menu_tour.nut --out work/autoplay/menus-a
+node tools/autoplay/run_web_autoplay.mjs @common --saves work/autoplay/menus-a/saves --input work/autoplay/menus-a/input.txt --out work/autoplay/menus-b
+py -I tools/rectrace.py compare work/autoplay/menus-a/trace.bin work/autoplay/menus-b/trace.bin
+```
+
+`--out` 每次用新目录。用 `--agent` 录制时输出 `input.txt` 和起始存档副本。用 `--input` 回放时只用按键和起始存档。快速摸索路线时可以省略 `--trace`，验收时两遍都加上。在网页宿主中 `--speed 4` 最多每次提交推进四帧，游戏的对照时钟仍由宿主固定，默认按正常速度运行。
+
+- `menu_tour.nut` 默认遍历设置和说明书。`--profile musicroom` 选择音乐室，进入前会检查所需的音频接口。
+- `story_route.nut` 默认演示魔理沙的故事流程。`--profile kanako` 等角色名可换人，`--profile pause` 遍历暂停流程，`--profile challenge` 尝试启动挑战。角色与挑战都取决于起始存档。Linux 宿主可先在 agent 副本的首行加 `autoplay_profile <- "kanako";` 等配置，再用原有 `--autoplay` 加载。
+- 已验收的样本和帧数见 [recordings](recordings/)。目前的严格对照在同一个 Wasm 宿主内完成。Windows 原版对照可直接使用各样本的按键与存档，参照 [原版录制流程](notes/22-port-trace.md#在宿主上录在原版上对照)。
+
 ## 接口需求
 
-（由 agent 一方填写，本机实现后删掉对应条目。）
+- 音乐室需要 `_audio_enable_analyze` 和 `_audio_get_freqamount`。进入音乐室时实测首先缺失 `_audio_enable_analyze`。
+- 按键设置需要 `_input_get_char` 与 `_input_get_devicename`，录制和回放还需要按相同顺序提供捕获的键。进入界面时实测首先缺失 `_input_get_char`。
+- 暂停后重新开始需要 `_composition_hold_resourcecache` 和 `_composition_unhold_resourcecache`。试跑在第 5,467 帧调用前者时停止。
+- 浏览器高速试跑曾在第 14,409 帧触发 `audio voice limit reached`。如果长跑再次触发，需要检查 Web Audio 的声道回收。
+
+本次使用的起始存档尚未解锁「剛欲な挑戦」。当前原版资源的标题菜单也未发现可进入自由对战的入口。魔理沙通关、其他结局、staff roll 和通关解锁画面仍待录制。
