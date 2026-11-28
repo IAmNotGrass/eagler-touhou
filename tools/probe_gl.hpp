@@ -53,6 +53,7 @@ class ProbeGL {
     GL_FN(void,ActiveTexture,(GLenum)) GL_FN(void,BindTexture,(GLenum,GLuint)) GL_FN(void,GetIntegeri_v,(GLenum,GLuint,GLint*))
     GL_FN(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) GL_FN(void,DrawArrays,(GLenum,GLint,GLsizei))
     GL_FN(void,ClearColor,(GLfloat,GLfloat,GLfloat,GLfloat)) GL_FN(void,Clear,(GLbitfield))
+    GL_FN(void,ClearBufferfv,(GLenum,GLint,const GLfloat*))
     GL_FN(void,PixelStorei,(GLenum,GLint))
     GL_FN(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
 #undef GL_FN
@@ -104,6 +105,14 @@ class ProbeGL {
         if(!SDL_FlushRenderer(renderer_))throw std::runtime_error(SDL_GetError());
         if(SDL_GL_GetCurrentContext()!=context_)throw std::runtime_error("SDL OpenGL renderer context is not current");
     }
+    ProbeGL &prepare_draw_batch(SDL_Texture *target) {
+        if(SDL_GetRenderTarget(renderer_)!=target)throw std::runtime_error("canvas SDL target is not selected");
+        // SDL may change texture bindings while creating the fallback texture.
+        if(!zero_){zero_=SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STATIC,1,1);
+            const unsigned char none[4]={0,0,0,0};if(!zero_ || !SDL_UpdateTexture(zero_,nullptr,none,4))throw std::runtime_error("cannot create the unbound-slot texture");}
+        activate();
+        return *this;
+    }
     static GLuint texture(SDL_Texture *texture) {
 #ifdef __EMSCRIPTEN__
         Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER,0);
@@ -120,6 +129,48 @@ class ProbeGL {
         return (GLuint)id;
     }
 public:
+    // Raw GL owns the context until the batch ends. Restore SDL's bindings
+    // before returning to SDL, including when a draw throws.
+    class DrawBatch {
+        friend class ProbeGL;
+        ProbeGL &gl_;
+        State state_;
+        const bool has_window_target_;
+        SDL_Texture *target_=nullptr;
+        GLuint output_=0;
+
+        void select_target(SDL_Texture *target) {
+            if(target==target_)return;
+            if(target){
+                output_=texture(target);
+                gl_.BindFramebuffer(GL_FRAMEBUFFER,gl_.fbo_);
+                gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output_,0);
+                if(gl_.CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("canvas framebuffer incomplete");
+            }else{
+                if(!has_window_target_)throw std::runtime_error("canvas batch started without a window target");
+                gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,state_.draw);
+                gl_.BindFramebuffer(GL_READ_FRAMEBUFFER,state_.read);
+                output_=0;
+            }
+            target_=target;
+        }
+    public:
+        DrawBatch(ProbeGL &gl,SDL_Texture *target):gl_(gl),state_(gl.prepare_draw_batch(target)),has_window_target_(!target) {
+            select_target(target);
+        }
+        DrawBatch(const DrawBatch&)=delete;
+        DrawBatch &operator=(const DrawBatch&)=delete;
+        void clear(SDL_Texture *target) {
+            select_target(target);
+            gl_.Disable(GL_SCISSOR_TEST);
+            gl_.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+            const GLfloat transparent[4]={};
+            gl_.ClearBufferfv(GL_COLOR,0,transparent);
+        }
+        void check_error() const {
+            GLenum error=gl_.GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
+        }
+    };
     struct Shader {
         ProbeGL *owner;GLuint program=0;GLint block_bytes=0;std::vector<GLint> samplers;std::vector<int> sampler_units;std::vector<float> values;
         explicit Shader(ProbeGL *gl):owner(gl){}~Shader(){if(program)owner->DeleteProgram(program);}
@@ -142,7 +193,7 @@ public:
         LOAD(GenVertexArrays) LOAD(BindVertexArray) LOAD(DeleteVertexArrays) LOAD(GenBuffers) LOAD(BindBuffer) LOAD(BufferData) LOAD(DeleteBuffers) LOAD(EnableVertexAttribArray) LOAD(VertexAttribPointer)
         LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
         LOAD(GenSamplers) LOAD(SamplerParameteri) LOAD(BindSampler) LOAD(DeleteSamplers) LOAD(ActiveTexture) LOAD(BindTexture) LOAD(GetIntegeri_v)
-        LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(PixelStorei) LOAD(ReadPixels)
+        LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
 #undef LOAD
         GLint major=0,minor=0;GetIntegerv(GL_MAJOR_VERSION,&major);GetIntegerv(GL_MINOR_VERSION,&minor);
 #ifdef __EMSCRIPTEN__
@@ -196,35 +247,35 @@ public:
     // TL, TR, BR, BL; the caller has selected the SDL render target.
     using Quad=std::array<std::array<float,4>,4>;
     void draw(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
-              const Quad &quad,const std::array<float,4> &color,int blend,int filter) {
+              const Quad &quad,const std::array<float,4> &color,int blend,int filter,DrawBatch *batch=nullptr) {
         if(sources.empty())throw std::runtime_error("unsupported canvas output/sampler count");
         std::vector<std::array<float,4>> points(quad.begin(),quad.end());
-        draw_primitive(shader,sources,target,width,height,points,color,blend,filter,GL_TRIANGLE_FAN);
+        draw_primitive(shader,sources,target,width,height,points,color,blend,filter,GL_TRIANGLE_FAN,batch);
     }
     // canvas.line (composition 0f376ff0 kind 2): a two-vertex line list in NDC,
     // the vertex colour only (the built-in pixel shader is `mov o0, v1`).
     void draw_line(Shader &shader,SDL_Texture *target,int width,int height,
-                   float x0,float y0,float x1,float y1,const std::array<float,4> &color,int blend) {
+                   float x0,float y0,float x1,float y1,const std::array<float,4> &color,int blend,DrawBatch *batch=nullptr) {
         std::vector<std::array<float,4>> points={{{x0,y0,0,0}},{{x1,y1,0,0}}};
-        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_LINES);
+        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_LINES,batch);
     }
 private:
     void draw_primitive(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
-              const std::vector<std::array<float,4>> &points,const std::array<float,4> &color,int blend,int filter,GLenum mode) {
+              const std::vector<std::array<float,4>> &points,const std::array<float,4> &color,int blend,int filter,GLenum mode,DrawBatch *batch) {
         if(width<=0 || height<=0 || sources.size()>4)throw std::runtime_error("unsupported canvas output/sampler count");
         if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
         if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
-        if(SDL_GetRenderTarget(renderer_)!=target)throw std::runtime_error("canvas SDL target is not selected");
-        // Direct3D 11 samples a shader slot with no resource bound as 0 in every
-        // channel. Created before the GL state is saved: SDL binds textures itself.
-        if(!zero_){zero_=SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STATIC,1,1);
-            const unsigned char none[4]={0,0,0,0};if(!zero_ || !SDL_UpdateTexture(zero_,nullptr,none,4))throw std::runtime_error("cannot create the unbound-slot texture");}
-        GLuint zero=texture(zero_);
-        activate();State state(*this);std::vector<GLuint> inputs;for(auto *source:sources)inputs.push_back(texture(source));
-        if(target){GLuint output=texture(target);for(GLuint input:inputs)if(input==output)throw std::runtime_error("canvas source/target feedback is invalid");
-            BindFramebuffer(GL_FRAMEBUFFER,fbo_);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output,0);
-            if(CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("canvas framebuffer incomplete");}
-        Viewport(0,0,width,height);for(GLenum cap:state.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        std::unique_ptr<DrawBatch> single;
+        if(!batch){single.reset(new DrawBatch(*this,target));batch=single.get();}
+        if(&batch->gl_!=this)throw std::runtime_error("canvas batch belongs to a different renderer");
+        batch->select_target(target);
+        std::vector<GLuint> inputs;
+        for(auto *source:sources){
+            GLuint input=texture(source);
+            if(input==batch->output_)throw std::runtime_error("canvas source/target feedback is invalid");
+            inputs.push_back(input);
+        }
+        Viewport(0,0,width,height);for(GLenum cap:batch->state_.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
         // Native DX11 alpha descriptor stays ONE + ONE for all composition modes.
         const GLenum src[6]={GL_ONE,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_ZERO,GL_DST_COLOR};
         const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};
@@ -235,7 +286,8 @@ private:
         for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];
             if((size_t)unit>=inputs.size()){
                 if(unit<0 || unit>=4)throw std::runtime_error("shader texture slot outside the four saved units");
-                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,zero);BindSampler(unit,sampler_);}
+                // An unbound source reads as transparent black.
+                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,texture(zero_));BindSampler(unit,sampler_);}
             Uniform1i(shader.samplers[i],unit);}
         if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
@@ -248,7 +300,7 @@ private:
         BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
         for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         DrawArrays(mode,0,(GLsizei)points.size());
-        GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
+        if(single)single->check_error();
     }
 public:
     void draw(Shader &shader,SDL_Texture *source,SDL_Texture *target,int width,int height,
@@ -263,8 +315,7 @@ public:
         if(CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("shader framebuffer incomplete");
         Viewport(0,0,width,height);for(GLenum cap:state.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
         // Use glClearBufferfv rather than changing SDL's cached glClearColor state.
-        using ClearBufferType=void (*)(GLenum,GLint,const GLfloat*);auto clearBuffer=reinterpret_cast<ClearBufferType>(SDL_GL_GetProcAddress("glClearBufferfv"));
-        if(!clearBuffer)throw std::runtime_error("glClearBufferfv unavailable");const GLfloat zero[4]={};clearBuffer(GL_COLOR,0,zero);
+        const GLfloat zero[4]={};ClearBufferfv(GL_COLOR,0,zero);
         UseProgram(shader.program);ActiveTexture(GL_TEXTURE0);BindTexture(GL_TEXTURE_2D,input);BindSampler(0,sampler_);
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         for(GLint location:shader.samplers)Uniform1i(location,0);

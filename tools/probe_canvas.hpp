@@ -26,10 +26,11 @@ struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origi
         std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;};
     std::function<Variant(float,float)> render_variant;
     std::map<std::pair<uint32_t,uint32_t>,Variant> variants;
-    const Variant *variant(float fx,float fy){
+    template<class BeforeUpload> const Variant *variant(float fx,float fy,BeforeUpload before_upload){
         if((fx==0.0f && fy==0.0f) || !render_variant)return nullptr;
         uint32_t kx,ky;std::memcpy(&kx,&fx,4);std::memcpy(&ky,&fy,4);auto key=std::make_pair(kx,ky);
         auto found=variants.find(key);if(found!=variants.end())return &found->second;
+        before_upload();
         if(variants.size()>=64)variants.clear();
         return &variants.emplace(key,render_variant(fx,fy)).first->second;
     }};
@@ -134,9 +135,30 @@ public:
             }
             ~Restore(){SDL_SetRenderTarget(renderer,target);SDL_SetRenderDrawColorFloat(renderer,r,g,b,a);}
         } restore(renderer);
+#ifdef __EMSCRIPTEN__
+        // Keep the SDL window framebuffer selected while WebGL owns offscreen targets.
+        const bool web_batch=trace_prefix.empty();
+#else
+        const bool web_batch=false;
+#endif
+        std::unique_ptr<ProbeGL::DrawBatch> batch;
+        const auto finish_batch=[&]{
+            if(batch){batch->check_error();batch.reset();}
+        };
+        const auto draw_batch=[&](SDL_Texture *target)->ProbeGL::DrawBatch* {
+            if(!trace_prefix.empty())return nullptr; // Captures read back through SDL after each command.
+            if(!batch){
+                if(web_batch && SDL_GetRenderTarget(renderer) && !SDL_SetRenderTarget(renderer,nullptr))throw std::runtime_error(SDL_GetError());
+                batch.reset(new ProbeGL::DrawBatch(backend.gl(),web_batch?nullptr:target));
+            }
+            return batch.get();
+        };
         flush([&](Canvas &canvas,const Canvas::Command &command){
             SDL_Texture *target=canvas.target?canvas.target->frames.at(0):nullptr;
-            if(!SDL_SetRenderTarget(renderer,target))throw std::runtime_error(SDL_GetError());
+            if(!web_batch && SDL_GetRenderTarget(renderer)!=target){
+                finish_batch();
+                if(!SDL_SetRenderTarget(renderer,target))throw std::runtime_error(SDL_GetError());
+            }
             if(command.kind==Canvas::Origin){canvas.render_origin=command.transform.translate;return;}
             if(command.kind==Canvas::Line){
                 // 0f376ff0 kind 2: endpoints to NDC against the logical screen and
@@ -147,12 +169,16 @@ public:
                 float sw=(float)screen_width,sh=(float)screen_height;
                 auto nx=[&](float x){float d=x-ox;d=d+d;return d/sw-1.0f;};
                 auto ny=[&](float y){float d=y-oy;d=d+d;return 1.0f-d/sh;};
-                if(!builtin_line_)builtin_line_=backend.gl().compile("#version 330\nin vec4 input_color;out vec4 result;void main(){result=input_color;}");
+                if(!builtin_line_){finish_batch();builtin_line_=backend.gl().compile("#version 330\nin vec4 input_color;out vec4 result;void main(){result=input_color;}");}
                 int viewport_width=screen_width,viewport_height=screen_height;
                 if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
-                backend.gl().draw_line(*builtin_line_,target,viewport_width,viewport_height,nx(l[0]),ny(l[1]),nx(l[2]),ny(l[3]),{{l[4],l[5],l[6],l[7]}},device_blend_);
+                backend.gl().draw_line(*builtin_line_,target,viewport_width,viewport_height,nx(l[0]),ny(l[1]),nx(l[2]),ny(l[3]),{{l[4],l[5],l[6],l[7]}},device_blend_,draw_batch(target));
             }else if(command.kind==Canvas::Clear){
-                if(!SDL_SetRenderDrawColor(renderer,0,0,0,0) || !SDL_RenderClear(renderer))throw std::runtime_error(SDL_GetError());
+                if(web_batch)draw_batch(target)->clear(target);
+                else{
+                    finish_batch();
+                    if(!SDL_SetRenderDrawColor(renderer,0,0,0,0) || !SDL_RenderClear(renderer))throw std::runtime_error(SDL_GetError());
+                }
             }else if(command.kind==Canvas::Draw){
                 auto draw_image=[&](const Canvas::Command &command){
                 auto image=command.text?command.text->image:command.image;
@@ -160,7 +186,7 @@ public:
                 const TextResource::Variant *variant=nullptr;
                 if(command.text){transform=Transform();
                     float tx=command.transform.translate[0],ty=command.transform.translate[1],ix=std::floor(tx),iy=std::floor(ty);
-                    variant=command.text->variant(tx-ix,ty-iy);
+                    variant=command.text->variant(tx-ix,ty-iy,finish_batch);
                     if(variant)image=variant->image;
                     transform.translate={{ix,iy}};
                     transform.clipped=command.transform.clipped;transform.clip=command.transform.clip;
@@ -171,8 +197,8 @@ public:
                 auto shader=command.shader?command.shader:command.text?font_shader:default_shader;
                 // Native embedded font PS: sample R; min((R-.5)*3.5+.5,1)
                 // becomes alpha, multiplied by the saturated vertex color.
-                if(!shader && command.text){if(!builtin_font_)builtin_font_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){float a=min((texture(image,input_texcord).r-0.5)*3.5+0.5,1.0);result=vec4(1,1,1,a)*clamp(input_color,0.0,1.0);}");shader=builtin_font_;}
-                if(!shader){if(!builtin_)builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*input_color;}");shader=builtin_;}
+                if(!shader && command.text){if(!builtin_font_){finish_batch();builtin_font_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){float a=min((texture(image,input_texcord).r-0.5)*3.5+0.5,1.0);result=vec4(1,1,1,a)*clamp(input_color,0.0,1.0);}");}shader=builtin_font_;}
+                if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*input_color;}");}shader=builtin_;}
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
@@ -188,13 +214,13 @@ public:
                         auto color=command.color;for(int i=0;i<3;++i)color[i]*=layer.second[i];
                         sources[0]=layer.first->frames.at(0);
                         device_blend_=command.blend;
-                        backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
+                        backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter,draw_batch(target));
                     }
                     return;
                 }
                 auto color=command.color;if(command.text)for(int i=0;i<3;++i)color[i]*=command.text->tint[i];
                 device_blend_=command.blend;
-                backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
+                backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter,draw_batch(target));
                 };
                 if(command.group){for(const auto &draw:*command.group){draw_image(draw);if(!trace_prefix.empty()){if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());trace_command(canvas,draw,target);}}}
                 else if(command.tiles){
@@ -210,10 +236,10 @@ public:
                     }
                 }else draw_image(command);
             }else throw std::runtime_error("unsupported canvas command");
-            // publish only enqueues; this is the explicit composition render boundary.
-            if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());
+            if(!batch && !SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());
             trace_command(canvas,command,target);
         });
+        finish_batch();
     }
     // --trace-frame: print a command and capture the target after it.
     void trace_command(Canvas &canvas,const Canvas::Command &command,SDL_Texture *target){

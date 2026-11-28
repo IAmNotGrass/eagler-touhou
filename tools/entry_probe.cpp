@@ -2006,14 +2006,16 @@ struct BrowserSession {
 };
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
+    constexpr int max_ticks=4;
     const double step=1000.0/60.0,now=emscripten_get_now();
     if(!session.last)session.last=now-step;
-    session.remaining+=std::min(100.0,std::max(0.0,now-session.last));session.last=now;
+    session.remaining=std::min(max_ticks*step,session.remaining+std::max(0.0,now-session.last));session.last=now;
     if(EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
     try{
       // Keep game time at 60 Hz across display refresh rates and RAF jitter.
       // Bound catch-up after browser suspension instead of replaying lost minutes.
-      for(int ticks=0;ticks<4 && session.remaining+0.01>=step;++ticks){
+      bool drew=false,stopped=false;
+      for(int ticks=0;ticks<max_ticks && session.remaining+0.01>=step;++ticks){
         session.remaining-=step;
         if(session.script_only) {
             // Drain the same canvas queues and release the same resource leases
@@ -2021,9 +2023,11 @@ static void browser_frame(void *argument){
             h.composition.flush([](auto &, const auto &){});
         } else {
             h.composition.flush(*h.sdl);
+            drew=true;
         }
         h.sdl->queue_audio(h.audio.mix(800));
-        if(!session.script_only) h.sdl->present();
+        // Submit after the final draw, before the next script can resize the window.
+        if(drew && session.remaining+0.01<step){h.sdl->present();drew=false;}
         ++session.frames;
         const auto &trace = th175_trace::state();
         if(session.frames<session.limit) {
@@ -2033,14 +2037,17 @@ static void browser_frame(void *argument){
             update_input(v);
         }
         browser_report(session.frames,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
-        if(h.sdl->quit() || session.frames>=session.limit){
-            emscripten_cancel_main_loop();
-            th175_trace::finish();
-            EM_ASM({Module['th175Status'].phase='stopped';});
-            close_vm(v);delete &session;return;
-        }
+        if(h.sdl->quit() || session.frames>=session.limit){stopped=true;break;}
         if(SQ_FAILED(sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse))){sq_getlasterror(v);const SQChar *error=nullptr;sq_getstring(v,-1,&error);throw std::runtime_error(error?error:"Squirrel frame failed");}
         if(sq_getvmstate(v)!=SQ_VMSTATE_SUSPENDED)throw std::runtime_error("game main returned before the frame boundary");
+      }
+      // An early stop may leave the final image waiting for submission.
+      if(drew)h.sdl->present();
+      if(stopped){
+          emscripten_cancel_main_loop();
+          th175_trace::finish();
+          EM_ASM({Module['th175Status'].phase='stopped';});
+          close_vm(v);delete &session;
       }
     }catch(const std::exception &e){
         fprintf(stderr,"WEB_FRAME_ERROR %s\n",e.what());
