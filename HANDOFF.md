@@ -450,5 +450,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 画面对照（2026-11-28）：录制器加了逐帧截图（包装 `D3D11CreateDeviceAndSwapChain`，在 Present 前读后备缓冲），宿主加了同样的截图，`tools/capture_image.py` 比较。原版帧号 f 对应宿主第 f+1 个渲染帧。实现了 `_liquid_plot`：reimu-2 第 5,000 帧不同像素从 218,592 降到 37,935，水块逐像素同形，剩下的是文字、画线和着色器的 ±1。第二轮补了 `canvas.line`、GIF 资源按 Sprite 画（旋转方向）、文字基线（descender + height）、注音粗细 0；关卡标题的画线圆逐像素一致。之后发现文字差的 1 像素来自取整：原版逐个字形按 floor(位置 + x) 画，宿主把整段文字画在小数位置上；按小数部分重新合成后 `SCORE:` 逐像素一致。原版 FreeType 是静态链接的 2.10.4，下载编译对比过，游戏字体的字形与宿主的 2.14.3 相同，不需要换。见第 28 篇。
 
+画面对照第三轮（2026-11-28）：录制器截图改为请求帧之后的第一次 Present，reimu-2 每 600 帧截一张（156 张），宿主一次跑完整局、每帧截 −6..+2，`tools/capture_match.c` 批量找最接近的一帧并写出三联图。开场标志是 24 位 RGB PNG，宿主建的纹理 alpha 读成 0，改为所有 PNG 转 RGBA。注音用 textbox 的第二套样式，字体名"ＭＳ ゴシック"不存在，font_ft 回退到 default.fnt，宿主原来用了正文的字体。plang 的气泡和立绘按 PLangVM 的 prepare（焦点偏移、亮度缓动）和 draw（立绘、9 宫格气泡、黑色轮廓、尾巴、`balloon.fx` 叠纸纹）实现，命令处理里的 DefineImage/SetImage（"_r" 镜像文件）、Balloon 规格、SetFocus（移到最后画）都按原版；对话帧与原版逐像素相同。宿主找纹理槽改为 "Combined" 后的第一个数字（`balloon.fx` 的纹理叫 t0/t1）。tilemap 的 Frameset 图块原版也只画第 0 帧，不用改。剩下的差异见第 28 篇：紫色烟雾等着色器把 float 的位当 int 读，sin 的参数约 10⁸，结果取决于 GPU；标题球体和火球的纹路疑为着色器超越函数的 GPU 精度差，未排除 ripple。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 

@@ -53,9 +53,66 @@ reimu-2 第 5,000 帧（教程，水刚出现）。没画液体时宿主与原�
 
 结果：第 5,000 帧不同像素 37,935 → 20,403 → 10,143（基本都是水块内部的 ±1）；第 4,900 帧 25,398 → 16,821 → 6,561（差值都不超过 7 的占绝大多数）；第 4,900 帧 25,398 → 16,821；reimu-2 第 8,795–8,807 帧（关卡标题，73 条线组成逐帧变大的圆）线条逐像素一致，整帧只剩约 850 个像素，都在注音字和右下角的读盘图标上。
 
+## 第三轮：开场标志、注音、plang 气泡和立绘
+
+### 工具
+
+- 录制器截图改为"请求帧之后的第一次 Present"：原版跳过绘制时请求的帧会截不到，现在顺延到下一次 Present，文件名是实际截到的帧号。reimu-2 每 600 帧一张（`--capture 300-93600/600`），156 张全部截到。
+- `tools/capture_match.c`：`capture_image.py match` 的批量 C 版（Python 逐字节解 PNG 一张要几秒）。`cc -O2 -o work/capture_match tools/capture_match.c $(pkg-config --cflags --libs libpng)`，`work/capture_match [--sbs 输出目录] <宿主截图目录> LO HI <原版 .cap>...`，每张原版截图在宿主 N+LO..N+HI 里找最接近的一帧，`--sbs` 写出半尺寸的"原版 | 宿主 | 差异"三联图。宿主一次跑完整局，每个原版帧截 −6..+2 九帧（`--capture-frames` 用九个 `a-b/600` 区间），156 张对照 25 秒。
+
+```bash
+python3 -I tools/run_recorder.py reimu-2-overview --play work/oracle/replays/reimu-2-noliquid.th175r --no-record --no-trace \
+  --liquid-frame-sync --capture 300-93600/600 --frames 93616
+R=$(python3 -c "print(','.join(f'{300+k}-{93600+k}/600' for k in range(-6,3)))")
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames 93617 --timeout 7200 --replay work/oracle/inputs/reimu-2.txt --trace /dev/null \
+  --saves-from work/oracle/reimu-2/fixture --no-liquid-streams --vspace-memory work/oracle/runs/reimu-2-sync2/vspace-memory.bin \
+  --capture-frames "$R" --capture-dir work/port/cap/overview2
+work/capture_match --sbs work/port/cap/sbs work/port/cap/overview2 -6 2 work/oracle/runs/reimu-2-overview/frame-*.cap
+```
+
+- `--trace-frame` 的逐条截图现在也覆盖 plang 等"一次 plot 画多张图"的绘制（每张子图一行 TRACE、一张截图）。
+
+### 发现
+
+| 发现 | 处理 |
+| --- | --- |
+| 开场的黄昏边境标志 `title/logo_01.png` 是 24 位 RGB PNG（游戏里共 44 张 RGB、24 张调色板、1 张灰度＋透明）。原版按 R8G8B8A8 上传，alpha 为 255；宿主的 SDL 按原格式建了 RGBX 纹理，画布着色器读到的 alpha 是 0，alpha 混合画上去什么也没有 | 所有 PNG 解码后统一转成 RGBA32。第 600 帧不同像素 70,740 → 9（都是 ±1） |
+| 注音纵向差 1 像素、字形也不同：注音用 textbox 自己的第二套样式（+0x24 起），字号 8、粗细 0、字体名"ＭＳ ゴシック"，构造时设定，之后没有 setter 会改（fontface 0f374ec0 只写正文样式的名字 +0x50）。没有字体叫这个别名，font_ft 回退到 `_default`（default.fnt），不是正文的字体 | 注音用默认字体。关卡标题第 8,795/8,801/8,807 帧从约 850 个不同像素降到 18/54/36（剩下的在画线圆和读盘图标上） |
+| tilemap 的 Frameset 图块：图块的 Sprite 在第一次准备时向子资源要 Image 接口（0f380df0），AnimationSet_GIF 把这个请求转给关键帧 0 的 drawable（0f37e2d0），得到第 0 帧的纹理并缓存，之后不再更新。所以图块不随时间换帧，宿主画第 0 帧是对的 | 不改；156 张对照里图块都一致 |
+| plang 的气泡和立绘没有画（`canvas.plot(vm)` 只排了一条空命令） | 按原版实现，见下 |
+| `balloon.fx` 的两个纹理叫 `t0`/`t1`，宿主按 SPIRV-Cross 的 `Combinedtex<数字>` 找纹理槽，`t1` 落到了 0 号槽 | 取 "Combined" 之后的第一个数字（游戏里的纹理名是 `g_tex`、`t0`/`t1`、`tex0`–`tex2`，第一个数字都是寄存器号） |
+
+### plang 的绘制
+
+plang.avs 的 PLangVM 本身是 composition 的 drawable：plot 时 prepare（0f8e4c30），渲染时 draw（0f8e4f10）。宿主在 plot 时做 prepare，并把 draw 要画的图按原版顺序生成一组子绘制，作为一条画布命令（`Command::group`，渲染时依次画；不占脚本画布的命令队列）。
+
+**状态**（命令处理 0f8e1530，构造 0f8e3df0 的默认值）：
+
+- 对象（`Object`/`NewObject`/`DefineObject 名,x,y,翻转`）：位置、MoveImage 偏移、图像、图像偏移和气泡锚点（`DefineImage 名,路径,x,y,锚x,锚y`，或 SetImage 的四个数）、是否用了"_r"文件、可见、翻转、透明度（初值 1）、焦点偏移（初值为非焦点偏移）、亮度（初值 1）、是否受焦点样式影响（初值是）、气泡列表。
+- `SetImage`/`ImageFile`/`LoadImage`（0f8e6bd0）：先查 DefineImage 的名字，否则当路径。翻转的对象先试 `<名>_r.<扩展名>`（预先画好的镜像图，不再镜像），没有再用原文件；不翻转的反过来。
+- `SetFocus` 和台词行的 `@名`（0f8e72d0）：找到对象才设焦点，并把它移到列表末尾（最后画、在最上面）。`@名,气泡,图像` 的第二格是该对象的气泡（同 `SelectBalloon`），第三格换图（同 `SetImage`）。
+- `Balloon,名,类型,图像,规格…`（0f8e7430/0f8e7760）：`tail=`（image/align/x/y）、`textbox=`（left/top/width/height/align/valign/wordwrap/background-image/font-size/font-family）、`anchor=`（x/y）、`style=`（border）。每格逐字符扫描 `键:` 或 `键=`。DYNAMIC 的尾巴默认 −1（没有），STATIC 默认 0。
+- 台词片段（0f8e6640）：焦点对象没有气泡时新建：定义取本行的气泡格，否则对象的 SelectBalloon，否则 DefaultBalloon（初值 "white"，init.pl 设成 LF2）；textbox 的字体、字号、粗细、字距、行距取 VM 当前的设置（之后再改不影响已有的气泡）。已有气泡时追加到最新那个气泡的 textbox。`ClearBalloon`、换页和结束清空所有对象的气泡。
+- `SetFocusOffset 焦点x,焦点y,非焦点x,非焦点y`、`SetFocusBrightness 焦点%,非焦点%`（÷100），`BalloonColor`（钳到 0–255）、`TextColor`、`FontSpacing 字距,行距`。
+
+**prepare**：每个对象若受焦点样式影响，焦点偏移向目标（是焦点对象用焦点值，否则用非焦点值）靠近：差的绝对值 ≥ 0.9 时取 `目标×0.25 + 当前×0.75`（double 计算），否则直接等于目标；亮度取 `(目标 + 当前) × 0.5`。不受影响的直接用焦点值。然后复制所有对象给 draw，再把原对象每个气泡的计数加 1（复制里是加之前的值）。
+
+**draw**（W、H 是当前目标的尺寸，没有目标时是屏幕；只画可见的对象）：
+
+1. 立绘：`x = ((图像偏移x + 焦点x) + MoveImage x) × (用了_r 文件 ? −1 : 1) + 对象x`，`y = (float)(图像偏移y + MoveImage y + 对象y) + 焦点y`。翻转与"用了_r 文件"相同时直接画在 (x, y)，否则画在 (W − x, y) 并 scale(−1, 1)。blend(1, 透明度)，颜色 = 亮度。
+2. 每个气泡：计数为 0（第一次画）时坐标都是 −65535。有 textbox 背景图时，气泡的图块用 `_plang_set_pixelshader` 设的着色器（游戏设为 `balloon.fx`：纹理 × 背景(屏幕坐标/目标尺寸) × 颜色，常量是 W、H），背景图在 1 号槽；文字由 textbox 自己设字体着色器，不受影响。
+   - STATIC：气泡图画在锚点处（翻转时镜像），文字在 `left/top − 锚点`。
+   - DYNAMIC：图像宽的三分之一取整为格 t（dynamic_16.png 是 48×96，t = 16），上三行是 9 宫格，第 3、4、5 行是三种尾巴。文字框左上角从对象锚点按尾巴的对齐方式算出（没有尾巴时居中在锚点上方），翻转时水平镜像并交换左右。先画轮廓：在半径 √border 以内的每个整数偏移（不含 0,0）画 8 块边（不含中心）和尾巴，颜色黑；再画 9 块和尾巴，颜色为 BalloonColor。边块按文字尺寸拉伸。
+   - 文字最后画，颜色 TextColor。
+
+结果：第 10,500、74,700 帧与原版逐像素相同，第 76,500 帧剩 9 个像素；第 73,500 帧（两张立绘）1,154,808 → 6,498，第 67,500 帧 959,985 → 18,810，第 26,100 帧 837,882 → 53,784，剩下的都不在气泡和立绘上。
+
+回归：reimu-2 135,319,540 条、human-3 12,591,449 条、Marisa 74,622,032 条、reimu-1 177,497,563 条脚本记录仍与原版全部一致（plang 的绘制状态不进入脚本 trace）；plang 规则检查（`tools/test_plang.cpp`，新增气泡规格、焦点排序、气泡追加、"_r" 图像、缓动）、文字 32 项、着色器 19 项、canvas 31 项检查通过，网页版编译通过。
+
 ## 剩下的差异
 
-- **注音**：关卡标题的注音字宽度和横向位置与原版相同，纵向高 1 个目标像素（注音 run 的 y 计算还差一点）。
-- **开场的黄昏边境标志**（第 600 帧）：原版字是灰色的，宿主是黑的。这一帧里画标志的 640×360 目标没有被重画（`set_clear_method(0)` 的画布保留前几帧的内容），宿主里它是黑的；还没查。
-- 水块内部的 ±1、右下角读盘图标的旋转相位。
-- 剧情的气泡和立绘（PLAN A2）。
+reimu-2 的 156 张对照（`work/port/cap/overview2-match.txt`）：16 张完全相同，29 张少于 5,000 个像素，其余的差异来自下面几类。
+
+- **剧情背景里的紫色烟雾**（第 17,100、26,100 帧）：烟雾是单帧的 GIF（`stage_underground/map_back_001.gif` 等），画到一个画布上，再用 `ground_wave.fx` 扭曲。这个着色器的常量是 `int frame; float wa;`，脚本 `pushconst(644)` 传整数，原版（composition 0f38a2f0）和宿主都先转成 float 再按 4 字节写入，着色器把 644.0f 的位当 int 读，得到 1,142,947,840，`sin(dist*50 + frame/10.0)` 的参数约 1.1×10⁸。这么大的参数，sin 的结果完全取决于 GPU 的范围缩减：原版走 D3D11→DXVK→Vulkan（Intel ANV），宿主走 OpenGL（Intel iris），两边不同，原版在别的显卡上也会不同。`steam_fluctuation.fx`、`wavelet.fx`、`wavelet2.fx` 也是同样的写法（`int frame`）。不作为宿主的错误处理。
+- **标题画面的红色球体、火球内部的纹路、火焰背景的零散亮点**：形状和位置都对，内部的细小图案不同（第 2,100 帧球体范围内几乎每个像素都差一点，最大 95）。球体用 `sphere.fx`：atan2、pow、sin、cos 算出采样坐标，再采样一个 256×256 的画布（壁纸经 ripple 动态纹理和 `bloom_step2.fx` 折射）。ripple 的 step（dynamictexture 013a1b80）只用模块自己的 CRT rand（种子 1），不读时间，按理两边一致；更可能的原因是这些着色器里的超越函数在两条 GPU 路径（DXVK/Vulkan 与 OpenGL）上的精度不同，采样坐标差一点，纹理细节就不同。未确认：可以让录制器在同一帧读出 ripple 的缓冲或那个 256×256 画布，与宿主比较，排除 ripple。火焰背景的亮点也要先确认画的是什么。
+- 水块内部的 ±1、右下角读盘图标的旋转相位、关卡标题画线圆上的少数像素。

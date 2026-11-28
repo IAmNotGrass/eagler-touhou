@@ -1,6 +1,7 @@
 // plang CSV + VM timing rules (probe_plang.hpp) against hand-written scripts; no
 // game data. Build: g++ -std=c++17 -O2 -DPROBE_PLANG_NO_SQUIRREL tools/test_plang.cpp
 #include "probe_plang.hpp"
+#include <cmath>
 #include <iostream>
 using namespace probe_plang;
 static void expect(bool ok, const char *what) { if (!ok) throw std::runtime_error(what); }
@@ -69,6 +70,36 @@ int main() {
         k.step(); expect(k.ext.shown.size() == 1 && k.ext.shown[0] == "hi" && k.vm->events[1] == 0, "text shown, event 1 reset");
         k.step(); k.step(); expect(k.log.size() == 1, "waits for event 1");
         k.vm->events[1] = 1; k.step(); expect(k.log.size() == 2 && k.ext.shown.empty(), "advanced and cleared");
+        {   // rendering state (plang.avs 0f8e7430, 0f8e72d0, 0f8e6640, 0f8e6bd0, 0f8e4c30)
+            Ext e;
+            std::vector<std::string> a(64);
+            auto cmd = [&](std::initializer_list<std::string> items) { std::vector<std::string> v(items); v.resize(64); ext_command(e, v); };
+            cmd({"Balloon", "C", "BALLOON_TYPE_DYNAMIC", "dyn.png", "tail=\"image:1; align:center; x:0; y:-6;\"", "textbox=\"background-image:paper.png;\"", "style=\"border:9\""});
+            const BalloonDef &d = e.balloon_defs.at("C");
+            expect(d.type == 1 && d.tail_image == 1 && d.tail_align == 1 && d.tail_y == -6 && d.border == 9 && d.background == "paper.png" && d.width == -1, "dynamic balloon spec");
+            cmd({"Balloon", "S", "BALLOON_TYPE_STATIC", "s.png", "anchor=\"x:53; y:133;\"", "textbox=\"left:71; top:56; width:216; height:55; align:center; valign:middle; wordwrap:break;\""});
+            const BalloonDef &st = e.balloon_defs.at("S");
+            expect(st.type == 0 && st.tail_image == 0 && st.anchor_x == 53 && st.anchor_y == 133 && st.left == 71 && st.top == 56 && st.width == 216 && st.height == 55 && st.align == 1 && st.valign == 1 && st.wordwrap == 2, "static balloon spec");
+            cmd({"SetFocusOffset", "0", "0", "-15", "10"}); cmd({"SetFocusBrightness", "100", "60"});
+            cmd({"Object", "a", "1", "2", "false"}); cmd({"NewObject", "b", "0", "0", "true"});
+            expect(e.objects.front().focus_x == -15 && e.objects.back().flip, "object defaults");
+            expect(e.set_focus("a") == 0 && e.objects.back().name == "a" && e.focused == &e.objects.back(), "focus moves the object last");
+            expect(e.set_focus("missing") != 0 && e.focused->name == "a", "unknown focus keeps the old one");
+            cmd({"DefaultBalloon", "C"});
+            e.append_text("one", ""); e.append_text(" two", "");
+            expect(e.focused->balloons.size() == 1 && e.focused->balloons.front().text == "one two", "pieces share a balloon");
+            e.clear_balloons(); expect(e.focused->balloons.empty(), "cleared");
+            e.exists = [](const std::string &f) { return f == "p/01_r.png" || f == "q/01.png"; };
+            cmd({"DefineImage", "face", "p/01.png", "-5", "0", "220", "148"});
+            e.set_image("b", "face", 0, 0, 0, 0);
+            Object &b = *e.find("b");
+            expect(b.image_path == "p/01_r.png" && b.mirrored_file && b.def_x == -5 && b.anchor_x == 220, "flipped object prefers _r");
+            e.set_image("a", "q/01.png", 1, 2, 3, 4);
+            expect(e.find("a")->image_path == "q/01.png" && !e.find("a")->mirrored_file && e.find("a")->anchor_y == 4, "plain image");
+            auto copy = prepare(e);
+            expect(copy.size() == 2 && e.find("a")->focus_x == -11.25f && e.find("a")->focus_y == 7.5f && e.find("a")->brightness == 1.0f, "focused object eases a quarter of the way");
+            expect(e.find("b")->focus_x == -15 && std::fabs(e.find("b")->brightness - 0.8f) < 1e-6f, "unfocused brightness halves toward 0.6");
+        }
         std::cout << "PLANG_CHECK ok\n";
         return 0;
     } catch (const std::exception &e) { std::cerr << "PLANG_CHECK failed: " << e.what() << "\n"; return 1; }

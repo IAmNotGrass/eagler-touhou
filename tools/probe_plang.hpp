@@ -16,6 +16,7 @@
 #include <squirrel.h>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -339,21 +340,61 @@ inline int core_command(Core &vm, std::vector<std::string> &argv) {
 }
 
 // ---------------------------------------------------------------- PLangEx
+// Balloon definition ("Balloon" command, 0f8e7430; specs 0f8e7760, tail 0f8e7920,
+// textbox 0f8e7a90). Field order follows the native 0x60-byte record.
+struct BalloonDef {
+    int type = 1;                      // +0x00: 1 BALLOON_TYPE_DYNAMIC, 0 BALLOON_TYPE_STATIC
+    std::string image, background;     // +0x04 image, +0x08 textbox background-image
+    int anchor_x = 0, anchor_y = 0;    // +0x0c anchor x/y
+    int left = 0, top = 0, width = -1, height = -1;   // +0x14.. textbox box
+    int border = 0;                    // +0x24 style border (outline radius squared)
+    int align = 1, valign = 1, wordwrap = 0;           // +0x28.. textbox align/valign/wordwrap
+    int tail_image = 0, tail_x = 0, tail_y = 0, tail_align = 0;   // +0x34.. tail
+    int font_size = -1;                // +0x44
+    std::string font_family;           // +0x48
+};
+// A balloon on an object: the definition, the textbox (its style taken from the
+// VM's font settings when the balloon is created) and the text appended to it.
+struct Balloon {
+    BalloonDef def;
+    std::string text, face;
+    int size = 16, weight = 400, char_spacing = 0, line_spacing = 0;
+    int shown = 0;                     // +0x74: prepare() calls since creation
+    std::shared_ptr<void> render;      // renderer cache (text texture), opaque here
+};
+struct ImageDef { std::string path; int x = 0, y = 0, anchor_x = 0, anchor_y = 0; };   // DefineImage
+// Object record (0x70 bytes after the list links, created at 0f8e28f9).
 struct Object {
-    std::string name, balloon_side, image;
-    int x = 0, y = 0, image_x = 0, image_y = 0;
-    bool visible = false, focus_style = true;
-    float alpha = 0;
+    std::string name, selected_balloon, image;
+    int x = 0, y = 0, image_x = 0, image_y = 0;          // +0x18 position, +0x20 MoveImage offset
+    std::string image_path;                               // +0x28 the loaded file ("" = none)
+    int def_x = 0, def_y = 0, anchor_x = 0, anchor_y = 0; // +0x2c.. image offset and balloon anchor
+    bool mirrored_file = false, visible = false, flip = false;   // +0x3c "_r" file, +0x3d, +0x3e
+    float alpha = 1;                                      // +0x40
+    float focus_x = 0, focus_y = 0, brightness = 1;       // +0x5c.. eased by prepare()
+    bool focus_style = true;                              // +0x68
+    std::list<Balloon> balloons;                          // +0x6c
 };
 struct Ext {
     Core *core = nullptr;
     bool disabled = false;                      // wrapper +0x14
     std::list<Object> objects;
     std::map<std::string, std::string> aliases;
-    std::map<std::string, std::vector<std::string>> settings;  // rendering state, raw arguments
+    std::map<std::string, std::vector<std::string>> settings;  // raw arguments of state-only commands
     std::string focus, locale;
     bool subtitles = false;
     std::vector<std::string> shown;             // text pieces shown since the last clear
+    // Rendering state (constructor 0f8e3df0 defaults).
+    Object *focused = nullptr;                  // +0x28
+    std::string default_balloon = "white";      // +0x44
+    std::map<std::string, ImageDef> images;     // +0x2c DefineImage
+    std::map<std::string, BalloonDef> balloon_defs;   // +0x3c
+    std::string font_face = "\xef\xbc\xad\xef\xbc\xb3 \xe3\x82\xb4\xe3\x82\xb7\xe3\x83\x83\xe3\x82\xaf";  // "ＭＳ ゴシック"
+    int font_size = 16, font_weight = 400, char_spacing = 0, line_spacing = 0;
+    int text_color[3] = {0, 0, 0}, balloon_color[3] = {255, 255, 255};
+    float focus_on_x = 0, focus_on_y = 0, focus_on_brightness = 1;     // +0x124..
+    float focus_off_x = 0, focus_off_y = 0, focus_off_brightness = 0.5f;
+    std::function<bool(const std::string &)> exists;   // a resource file loads (SetImage)
     Object *find(const std::string &name) {     // 0f8e4960
         if (disabled) return nullptr;
         auto alias = aliases.find(name);
@@ -361,8 +402,173 @@ struct Ext {
         for (auto &o : objects) if (o.name == target) return &o;
         return nullptr;
     }
-    void clear_balloons() { shown.clear(); }    // 0f8e4a80
+    // 0f8e4a80: every object's balloons go.
+    void clear_balloons() { shown.clear(); for (auto &o : objects) o.balloons.clear(); }
+    // 0f8e72d0: focus the object and move it to the end of the list (drawn last).
+    int set_focus(const std::string &name) {
+        if (disabled) return E_FAIL;
+        focus = name;
+        Object *o = find(name);
+        if (!o) return E_FAIL;
+        focused = o;
+        for (auto it = objects.begin(); it != objects.end(); ++it)
+            if (&*it == o) { objects.splice(objects.end(), objects, it); break; }
+        return 0;
+    }
+    // 0f8e6bd0 (ImageFile/LoadImage/SetImage): a DefineImage name or a path. A
+    // flipped object first tries "<name>_r.<ext>" (a mirrored file, drawn
+    // unmirrored); otherwise the plain file, then the "_r" one.
+    int set_image(const std::string &object, const std::string &image, int a, int b, int c, int d) {
+        if (disabled) return E_FAIL;
+        Object *o = find(object);
+        if (!o) return E_FAIL;
+        o->image = image; o->image_path.clear();
+        auto def = images.find(image);
+        std::string path = image;
+        if (def != images.end()) { path = def->second.path; o->def_x = def->second.x; o->def_y = def->second.y; o->anchor_x = def->second.anchor_x; o->anchor_y = def->second.anchor_y; }
+        else { o->def_x = a; o->def_y = b; o->anchor_x = c; o->anchor_y = d; }
+        std::string mirrored = path;
+        size_t dot = path.rfind('.');
+        if (dot != std::string::npos) mirrored = path.substr(0, dot) + "_r" + path.substr(dot);
+        auto load = [&](const std::string &p) { return exists && exists(p); };
+        if (o->flip) {
+            if (load(mirrored)) { o->image_path = mirrored; o->mirrored_file = true; }
+            else if (load(path)) { o->image_path = path; o->mirrored_file = false; }
+        } else {
+            if (load(path)) { o->image_path = path; o->mirrored_file = false; }
+            else if (load(mirrored)) { o->image_path = mirrored; o->mirrored_file = true; }
+        }
+        return 0;
+    }
+    // 0f8e6640: a text piece goes to the focused object's balloon. The first
+    // piece creates the balloon (definition: the row's balloon column, else the
+    // object's SelectBalloon, else DefaultBalloon); later pieces are appended
+    // to the newest balloon's textbox.
+    int append_text(const std::string &text, const std::string &column) {
+        if (disabled) return E_FAIL;
+        if (!text.empty() && text[0] == '@') { set_focus(text.substr(1)); if (!column.empty()) default_balloon = column; return 0; }
+        if (!focused) return E_FAIL;
+        std::string name = default_balloon;
+        if (!focused->selected_balloon.empty()) name = focused->selected_balloon;
+        if (!column.empty()) name = column;
+        auto def = balloon_defs.find(name);
+        if (def == balloon_defs.end()) return E_FAIL;
+        if (focused->balloons.empty()) {
+            Balloon b; b.def = def->second; b.text = text;
+            b.face = def->second.font_family.empty() ? font_face : def->second.font_family;
+            b.size = def->second.font_size > 0 ? def->second.font_size : font_size;
+            b.weight = font_weight; b.char_spacing = char_spacing; b.line_spacing = line_spacing;
+            focused->balloons.push_back(std::move(b));
+        } else {
+            focused->balloons.back().text += text;
+            focused->balloons.back().render.reset();
+        }
+        return 0;
+    }
 };
+
+// PLangVM prepare (0f8e4c30), run when the VM is plotted: focus-styled objects
+// ease toward the focused/unfocused offset (by a quarter per call, snapping
+// within 0.9) and brightness (halfway per call); then every object is copied
+// for the draw (0f8e4f10), and each balloon's call count goes up after its copy
+// was taken (a balloon is drawn off screen on its first draw).
+inline std::vector<Object> prepare(Ext &ext) {
+    auto ease = [](float current, float target) {
+        double d = std::fabs((double)(current - target));
+        return d >= 0.9 ? (float)((double)target * 0.25 + (double)current * 0.75) : target;
+    };
+    std::vector<Object> copy;
+    for (auto &o : ext.objects) {
+        if (o.focus_style) {
+            bool on = &o == ext.focused;
+            o.focus_x = ease(o.focus_x, on ? ext.focus_on_x : ext.focus_off_x);
+            o.focus_y = ease(o.focus_y, on ? ext.focus_on_y : ext.focus_off_y);
+            o.brightness = ((on ? ext.focus_on_brightness : ext.focus_off_brightness) + o.brightness) * 0.5f;
+        } else { o.focus_x = ext.focus_on_x; o.focus_y = ext.focus_on_y; o.brightness = ext.focus_on_brightness; }
+        copy.push_back(o);
+        for (auto &b : o.balloons) ++b.shown;
+    }
+    return copy;
+}
+
+// Spec parsers of the Balloon command: each scans its cell one character at a
+// time for "key:" or "key=" (in the native order), skips spaces and reads an
+// integer or a word ending at space, ';', '"', tab or a line break.
+inline bool spec_key(const char *p, const char *key) {
+    size_t n = strlen(key);
+    return strncmp(p, key, n) == 0 && (p[n] == ':' || p[n] == '=');
+}
+inline const char *spec_value(const char *p) { while (*p == ' ') ++p; return p; }
+inline std::string spec_word(const char *p) {
+    std::string w;
+    while (*p && *p != ' ' && *p != ';' && *p != '"' && *p != '\t' && *p != '\r' && *p != '\n') w += *p++;
+    return w;
+}
+inline void parse_tail(BalloonDef &d, const char *p) {          // 0f8e7920
+    for (; *p; ++p) {
+        if (spec_key(p, "image")) { p = spec_value(p + 6); d.tail_image = atoi(p); }
+        else if (spec_key(p, "align")) {
+            p = spec_value(p + 6); d.tail_align = 0;
+            if (!strncmp(p, "right", 5)) d.tail_align = 2; else if (!strncmp(p, "center", 6)) d.tail_align = 1;
+        }
+        else if (spec_key(p, "x")) { p = spec_value(p + 2); d.tail_x = atoi(p); }
+        else if (spec_key(p, "y")) { p = spec_value(p + 2); d.tail_y = atoi(p); }
+        if (!*p) break;
+    }
+}
+inline void parse_textbox(BalloonDef &d, const char *p) {       // 0f8e7a90
+    for (; *p; ++p) {
+        if (spec_key(p, "left")) { p = spec_value(p + 5); d.left = atoi(p); }
+        else if (spec_key(p, "top")) { p = spec_value(p + 4); d.top = atoi(p); }
+        else if (spec_key(p, "width")) { p = spec_value(p + 6); d.width = atoi(p); }
+        else if (spec_key(p, "height")) { p = spec_value(p + 7); d.height = atoi(p); }
+        else if (spec_key(p, "align")) {
+            p = spec_value(p + 6);
+            if (!strncmp(p, "left", 4)) d.align = 0; else if (!strncmp(p, "right", 5)) d.align = 2;
+            else if (!strncmp(p, "center", 6) || !strncmp(p, "middle", 6)) d.align = 1;
+        }
+        else if (spec_key(p, "valign")) {
+            p = spec_value(p + 7);
+            if (!strncmp(p, "top", 3)) d.valign = 0; else if (!strncmp(p, "bottom", 6)) d.valign = 2;
+            else if (!strncmp(p, "center", 6) || !strncmp(p, "middle", 6)) d.valign = 1;
+        }
+        else if (spec_key(p, "wordwrap")) {
+            p = spec_value(p + 9);
+            if (!strncmp(p, "none", 4)) d.wordwrap = 0; else if (!strncmp(p, "trim", 4)) d.wordwrap = 1; else if (!strncmp(p, "break", 5)) d.wordwrap = 2;
+        }
+        else if (spec_key(p, "background-image")) { p = spec_value(p + 17); d.background = spec_word(p); }
+        else if (spec_key(p, "font-size")) { p = spec_value(p + 10); d.font_size = atoi(p); }
+        else if (spec_key(p, "font-family")) { p = spec_value(p + 12); d.font_family = spec_word(p); }
+        if (!*p) break;
+    }
+}
+// 0f8e7430/0f8e7760: Balloon,name,type,image,spec... (specs until an empty cell).
+inline void define_balloon(Ext &ext, const std::vector<std::string> &argv) {
+    if (ext.disabled) return;
+    BalloonDef d; d.image = argv[3];
+    if (argv[2] == "BALLOON_TYPE_DYNAMIC") { d.type = 1; d.tail_image = -1; }
+    else if (argv[2] == "BALLOON_TYPE_STATIC") d.type = 0;
+    else return;
+    for (size_t i = 4; i < argv.size() && !argv[i].empty(); ++i) {
+        const char *s = argv[i].c_str();
+        if (!strncmp(s, "tail", 4) && (s[4] == '{' || s[4] == '=')) parse_tail(d, s);
+        else if (!strncmp(s, "textb", 5)) parse_textbox(d, s);
+        else if (!strncmp(s, "ancho", 5)) {
+            for (const char *p = s; *p; ++p) {
+                if (spec_key(p, "x")) { p = spec_value(p + 2); d.anchor_x = atoi(p); }
+                else if (spec_key(p, "y")) { p = spec_value(p + 2); d.anchor_y = atoi(p); }
+                if (!*p) break;
+            }
+        }
+        else if (!strncmp(s, "style", 5) && (s[5] == '[' || s[5] == '=')) {
+            for (const char *p = s; *p; ++p) {
+                if (spec_key(p, "border")) { p = spec_value(p + 7); d.border = atoi(p); }
+                if (!*p) break;
+            }
+        }
+    }
+    ext.balloon_defs[argv[1]] = d;
+}
 
 // CommandHandler (0f8e3120): one step per interactive(), first step on the
 // command's own frame.
@@ -409,7 +615,8 @@ struct ExtTask : Task {
                 ext->clear_balloons();
                 return 0;
             }
-            ext->shown.push_back(t);            // 0f8e6640 draws it into the focused balloon
+            ext->shown.push_back(t);
+            ext->append_text(t, tokens.front().second);   // 0f8e6640: into the focused object's balloon
             tokens.pop_front();
             return RUNNING;
         }
@@ -431,7 +638,8 @@ inline int ext_command(Ext &ext, std::vector<std::string> &argv) {
     auto num = [&](int i) { return argv[i].empty() ? 0 : atoi(argv[i].c_str()); };
     if (name == "DefineObject" || name == "Object" || name == "NewObject") {
         if (ext.disabled) return E_FAIL;
-        Object o; o.name = argv[1]; o.x = num(2); o.y = num(3);
+        Object o; o.name = argv[1]; o.x = num(2); o.y = num(3); o.flip = argv[4] == "true";
+        o.focus_x = ext.focus_off_x; o.focus_y = ext.focus_off_y;   // +0x5c from VM +0x130
         ext.objects.push_back(o);
         return 0;
     }
@@ -463,7 +671,7 @@ inline int ext_command(Ext &ext, std::vector<std::string> &argv) {
         return start_task(ext, std::move(t));
     }
     if (name == "Alias") { if (ext.disabled) return E_FAIL; ext.aliases[argv[2]] = argv[1]; return 0; }
-    if (name == "SetFocus") { ext.focus = argv[1]; return 0; }
+    if (name == "SetFocus") { ext.set_focus(argv[1]); return 0; }
     if (name == "ClearBalloon") { ext.clear_balloons(); return 0; }
     if (name == "SetLocale") { ext.locale = argv[1]; return 0; }
     if (name == "EnableSub") { ext.subtitles = argv[1] == "true"; return 0; }
@@ -472,7 +680,22 @@ inline int ext_command(Ext &ext, std::vector<std::string> &argv) {
         if (Object *o = ext.find(argv[1])) o->focus_style = argv[2] == "true";
         return 0;
     }
-    if (name == "SetImage") { if (Object *o = ext.find(argv[1])) o->image = argv[2]; ext.settings[name] = argv; return 0; }
+    if (name == "SetImage" || name == "ImageFile" || name == "LoadImage") {
+        ext.set_image(argv[1], argv[2], num(3), num(4), num(5), num(6)); ext.settings[name + "\x1f" + argv[1]] = argv; return 0;
+    }
+    auto clamp255 = [](int v) { return v < 0 ? 0 : v > 255 ? 255 : v; };
+    if (name == "DefineImage") { if (!ext.disabled) ext.images[argv[1]] = ImageDef{argv[2], num(3), num(4), num(5), num(6)}; }
+    else if (name == "SetDefaultBalloon" || name == "DefaultBalloon") ext.default_balloon = argv[1];
+    else if (name == "SelectBalloon") { if (Object *o = ext.find(argv[1])) o->selected_balloon = argv[2]; }
+    else if (name == "Balloon") define_balloon(ext, argv);
+    else if (name == "FontFace") ext.font_face = argv[1].empty() ? Ext().font_face : argv[1];
+    else if (name == "FontSize") ext.font_size = std::max(1, num(1));
+    else if (name == "FontWeight") ext.font_weight = std::max(0, num(1));
+    else if (name == "TextColor") { ext.text_color[0] = num(1); ext.text_color[1] = num(2); ext.text_color[2] = num(3); }
+    else if (name == "BalloonColor") { for (int i = 0; i < 3; ++i) ext.balloon_color[i] = clamp255(num(1 + i)); }
+    else if (name == "FontSpacing") { ext.char_spacing = num(1); ext.line_spacing = num(2); }
+    else if (name == "SetFocusOffset") { ext.focus_on_x = (float)num(1); ext.focus_on_y = (float)num(2); ext.focus_off_x = (float)num(3); ext.focus_off_y = (float)num(4); }
+    else if (name == "SetFocusBrightness") { ext.focus_on_brightness = (float)num(1) / 100.0f; ext.focus_off_brightness = (float)num(2) / 100.0f; }
     static const char *state_only[] = {"ImageFile", "LoadImage", "DefineImage", "SetDefaultBalloon", "DefaultBalloon",
         "SelectBalloon", "BlankLineSkip", "FontFace", "FontSize", "FontWeight", "RubyFontFace", "RubyFontSize",
         "TextColor", "Balloon", "BalloonColor", "FontSpacing", "SetFocusOffset", "SetFocusBrightness"};
@@ -486,10 +709,11 @@ inline int ext_command(Ext &ext, std::vector<std::string> &argv) {
 inline int ext_row(Ext &ext, const char *text, std::vector<std::string> &argv) {
     if (!text || !*text) { ext.clear_balloons(); return 0; }
     if (*text == '@') {
+        // "@name[,balloon[,image]]": focus (0f8e72d0), the object's balloon and its image.
         std::string who = text + 1;
-        ext.focus = who;
-        if (!argv[0].empty() && !ext.disabled) if (Object *o = ext.find(who)) o->balloon_side = argv[0];
-        if (!argv[1].empty()) ext.settings["SelectBalloon\x1f" + who] = {"SelectBalloon", who, argv[1]};
+        ext.set_focus(who);
+        if (!argv[0].empty() && !ext.disabled) if (Object *o = ext.find(who)) o->selected_balloon = argv[0];
+        if (!argv[1].empty()) ext.set_image(who, argv[1], 0, 0, 0, 0);
         return 0;
     }
     auto t = std::unique_ptr<ExtTask>(new ExtTask(&ext));
@@ -577,6 +801,8 @@ inline SQInteger createvm(HSQUIRRELVM v) {
     instance->core->commands = &command_list();
     instance->core->row_handlers = &row_list();
     instance->core->events[1] = 1;  // keep the standalone host's deterministic default
+    // SetImage needs to know which files load (it tries the "_r" variants).
+    instance->ext.exists = [](const std::string &file) { std::vector<char> bytes; return loader() && loader()(file, bytes); };
     if (!instance->core->load(path)) instance->core.reset();
     else { instance->ext.core = instance->core.get(); instance->core->bound = &instance->ext; }
     sq_pushobject(v, vm_class()); sq_createinstance(v, -1); sq_remove(v, -2);
@@ -621,7 +847,7 @@ inline SQInteger m_setposition(HSQUIRRELVM v) {
 inline std::vector<std::string> padded(std::initializer_list<std::string> items) { std::vector<std::string> a(items); a.resize(a.size() + 64); return a; }
 inline SQInteger m_goto(HSQUIRRELVM v) { PLANG_SELF const SQChar *l = ""; sq_getstring(v, 2, &l); if (in->core && !in->ext.disabled) { auto a = padded({"GoTo", l}); in->core->go_to(a); } return 0; }
 inline SQInteger m_gosub(HSQUIRRELVM v) { PLANG_SELF const SQChar *l = ""; sq_getstring(v, 2, &l); if (in->core && !in->ext.disabled) { auto a = padded({"GoSub", l}); in->core->gosub(a); } return 0; }
-inline SQInteger m_message(HSQUIRRELVM v) { PLANG_SELF const SQChar *t = ""; sq_getstring(v, 2, &t); in->ext.shown.push_back(t); return 0; }
+inline SQInteger m_message(HSQUIRRELVM v) { PLANG_SELF const SQChar *t = ""; sq_getstring(v, 2, &t); in->ext.shown.push_back(t); in->ext.append_text(t, ""); return 0; }
 inline SQInteger m_clear_balloon(HSQUIRRELVM v) { PLANG_SELF in->ext.clear_balloons(); return 0; }
 inline SQInteger m_wait_input(HSQUIRRELVM v) { PLANG_SELF if (in->core) { auto a = padded({"WaitInput"}); ext_command(in->ext, a); } return 0; }
 inline SQInteger m_set(HSQUIRRELVM v) {

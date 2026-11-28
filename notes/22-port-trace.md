@@ -243,4 +243,4 @@ python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/por
 
 1. 换下一份录像（PLAN 的 B 项）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。
 2. ~~网页版对照~~ 完成：Chrome 里 Marisa 全程与 Linux 宿主逐字节相同。以后每份新录像也在浏览器里跑一遍。
-3. 绘制：液体（`_liquid_plot`）、plang 气泡与立绘、`canvas.line`、tilemap 动画图块。这些不进入脚本 trace，需要截图对照。
+3. 绘制：用截图对照（第 28 篇）。液体、`canvas.line`、plang 气泡与立绘已完成；tilemap 的 Frameset 图块原版只画第 0 帧。

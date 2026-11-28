@@ -80,6 +80,7 @@ struct Host {
     HSQOBJECT tile_delegate;bool tile_delegate_ready=false;   // shared delegate of tilemap tables
     std::shared_ptr<ProbeGL::Shader> default_shaders[3];
     std::shared_ptr<ProbeGL::Shader> balloon_shader;
+    std::map<std::string,std::shared_ptr<ProbeSDL::Image>> plang_images;   // plang faces and balloons (resource cache on)
 #endif
 };
 
@@ -210,13 +211,14 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
     }
 }
 static std::shared_ptr<probe_canvas::TextResource> plot_text(HSQUIRRELVM v,SQInteger index);
+static void plang_plot(HSQUIRRELVM v,probe_canvas::Canvas &canvas,probe_plang::Instance &in);
 static SQInteger canvas_plot(HSQUIRRELVM v){
     SQUserPointer candidate=nullptr;
-    // A plang VM is a composition drawable (its balloons and faces). The draw is
-    // queued like any other; rendering it is not implemented yet.
+    // A plang VM is a composition drawable that draws its faces and balloons
+    // itself (plang_plot below).
     if(sq_gettop(v)==2&&SQ_SUCCEEDED(sq_getinstanceup(v,2,&candidate,&probe_plang::type_tag()))&&candidate){
         auto self=canvas_instance(v);if(!self)return SQ_ERROR;
-        try{self->append(probe_canvas::Canvas::Draw);host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+        try{plang_plot(v,*self,*(probe_plang::Instance*)candidate);host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
     }
     if(sq_gettop(v)==2&&SQ_SUCCEEDED(sq_getinstanceup(v,2,&candidate,&render_type_tag))&&candidate&&((RenderMetadata*)candidate)->tile_layer){
         auto self=canvas_instance(v);if(!self)return SQ_ERROR;
@@ -232,6 +234,138 @@ static SQInteger canvas_plot(HSQUIRRELVM v){
     try{auto &command=text?self->append(probe_canvas::Canvas::Draw):self->plot(image);command.text=text;command.extra=std::move(extra);
         if(!text){capture_sprite_region(v,2,command);apply_framepointer(v,2,command);}
         host(v).composition.chain=self;sq_push(v,1);return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+}
+// plang VM drawing. Plotting runs PLangVM prepare (0f8e4c30: focus easing and a
+// copy of every object); the draw (0f8e4f10) is made here into a group of
+// image/text draws, in the native order, for the canvas to render.
+//  - Faces: translate((def + focus + MoveImage offset) * sign + x, ...), where a
+//    flipped object without its "_r" file is mirrored about the target width;
+//    blend(1, alpha), colour = brightness.
+//  - Balloons (only on visible objects): a static balloon is its image; a dynamic
+//    one is a 9-slice frame cut from its image in thirds (t = (int)(width / 3)):
+//    first an outline, the eight edge pieces in black at every integer offset
+//    within radius sqrt(border), then the nine pieces and the tail (row
+//    tail + 3 of the image) in the balloon colour. With a textbox background
+//    image the pieces use the balloon pixel shader (_plang_set_pixelshader,
+//    balloon.fx: texel * background(screen uv) * colour; constants = target
+//    size), the background in texture slot 1. The text box draws last with its
+//    own font shader, in the text colour. A balloon's first draw is at -65535.
+static uint32_t hash_path(const std::string &path);
+static std::string normalize(std::string name);
+struct PlangText {std::shared_ptr<probe_canvas::TextResource> text;float width=0,height=0;};
+static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &name){
+    std::string path=normalize(name);if(path.empty())return nullptr;
+    auto cached=h.plang_images.find(path);if(cached!=h.plang_images.end())return cached->second;
+    auto file=h.files.find(hash_path(path));if(file==h.files.end()){h.plang_images[path]=nullptr;return nullptr;}
+    std::ifstream input(file->second.c_str(),std::ios::binary);std::vector<char> bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    std::shared_ptr<ProbeSDL::Image> image(h.sdl->image(bytes).release());
+    return h.plang_images[path]=image;
+}
+static PlangText &plang_text(Host &h,probe_plang::Balloon &b){
+    if(b.render)return *(PlangText*)b.render.get();
+    probe_text::Options o;o.face=b.face;o.size=b.size;o.weight=b.weight;o.char_spacing=b.char_spacing;o.line_spacing=b.line_spacing;
+    auto text=std::make_shared<probe_canvas::TextResource>();
+    auto bitmap=h.fonts.render(b.text,o);
+    if(!bitmap.rgba.empty())text->image=std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba).release());
+    text->origin_x=bitmap.origin_x;text->origin_y=bitmap.origin_y;text->tint=bitmap.tint;
+    for(auto &layer:bitmap.layers)text->layers.push_back({std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
+    probe_text::Fonts *fonts=&h.fonts;ProbeSDL *sdl=h.sdl.get();std::string source=b.text;
+    text->render_variant=[fonts,sdl,source,o](float fx,float fy){
+        auto v=fonts->render(source,o,fx,fy);probe_canvas::TextResource::Variant out;
+        if(!v.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,v.rgba).release());
+        for(auto &layer:v.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,layer.rgba).release()),layer.tint});
+        out.origin_x=v.origin_x;out.origin_y=v.origin_y;return out;};
+    auto made=std::make_shared<PlangText>();made->text=text;made->width=(float)bitmap.width;made->height=(float)bitmap.height;
+    b.render=made;return *made;
+}
+static void plang_plot(HSQUIRRELVM v,probe_canvas::Canvas &canvas,probe_plang::Instance &in){
+    using Command=probe_canvas::Canvas::Command;
+    auto &h=host(v);auto objects=probe_plang::prepare(in.ext);
+    auto group=std::make_shared<std::vector<Command>>();
+    // Composition +0x403c/+0x4040: the target being drawn (the screen without one).
+    int screen_w=canvas.target?canvas.target->width:h.composition.screen_width,screen_h=canvas.target?canvas.target->height:h.composition.screen_height;
+    const float W=(float)screen_w;
+    auto &ext=in.ext;
+    std::array<float,3> balloon_color,text_color;for(int i=0;i<3;++i){balloon_color[i]=(float)ext.balloon_color[i]/255.0f;text_color[i]=(float)ext.text_color[i]/255.0f;}
+    for(auto &o:objects){
+        if(!o.visible)continue;
+        if(!o.image_path.empty())if(auto face=plang_image(h,o.image_path)){
+            Command c;c.kind=probe_canvas::Canvas::Draw;c.image=face;
+            float sign=o.mirrored_file?-1.0f:1.0f;
+            float fx=(((float)o.def_x+o.focus_x)+(float)o.image_x)*sign+(float)o.x;
+            float fy=(float)(o.def_y+o.image_y+o.y)+o.focus_y;
+            if(o.flip==o.mirrored_file)c.transform.translate={{fx,fy}};
+            else{c.transform.translate={{W-fx,fy}};c.transform.scale(-1.0f,1.0f);}
+            c.blend=1;c.color={{o.brightness,o.brightness,o.brightness,o.alpha}};group->push_back(c);
+        }
+        for(auto &b:o.balloons){
+            auto &d=b.def;auto &text=plang_text(h,b);
+            auto background=d.background.empty()?nullptr:plang_image(h,d.background);
+            std::shared_ptr<ProbeGL::Shader> shader;
+            if(background && h.balloon_shader){shader=h.balloon_shader;shader->values={(float)screen_w,(float)screen_h};}
+            float x50=(float)(o.image_x+o.def_x+o.anchor_x+o.x)+o.focus_x,y4c=(float)(o.image_y+o.anchor_y+o.def_y+o.y)+o.focus_y;
+            float tx=((float)d.left+x50)-(float)d.anchor_x,ty=((float)d.top+y4c)-(float)d.anchor_y;
+            if(b.shown==0)x50=y4c=tx=ty=-65535.0f;
+            const float tw=text.width,th=text.height;
+            auto piece=[&](const std::shared_ptr<ProbeSDL::Image> &image,float cx,float cy,float cw,float ch,float px,float py,float sx,float sy,const std::array<float,3> &rgb){
+                Command c;c.kind=probe_canvas::Canvas::Draw;c.image=image;c.transform.clipped=true;c.transform.clip={{cx,cy,cw,ch}};
+                c.transform.translate={{px,py}};if(sx!=1.0f || sy!=1.0f)c.transform.scale(sx,sy);
+                c.color={{rgb[0],rgb[1],rgb[2],1.0f}};c.blend=1;c.shader=shader;if(shader)c.extra.push_back(background);group->push_back(c);
+            };
+            if(auto image=plang_image(h,d.image)){
+                if(d.type==0){
+                    Command c;c.kind=probe_canvas::Canvas::Draw;c.image=image;c.color={{balloon_color[0],balloon_color[1],balloon_color[2],1.0f}};c.blend=1;
+                    if(!o.flip)c.transform.translate={{x50-(float)d.anchor_x,y4c-(float)d.anchor_y}};
+                    else{tx=(W-(((float)d.left+x50)-(float)d.anchor_x))-(float)d.width;
+                        c.transform.translate={{(W-x50)+(float)d.anchor_x,y4c-(float)d.anchor_y}};c.transform.scale(-1.0f,1.0f);}
+                    c.shader=shader;if(shader)c.extra.push_back(background);group->push_back(c);
+                }else{
+                    tx=(float)(o.def_x+o.anchor_x+o.x)+o.focus_x;ty=(float)(o.anchor_y+o.def_y+o.y)+o.focus_y;
+                    if(b.shown==0)tx=ty=-65535.0f;
+                    const float iw=(float)image->width,t=(float)(int)(iw/3.0f),t2=t+t;
+                    int tail=d.tail_image,align=d.tail_align;
+                    if(tail<0){tx=tx-tw*0.5f;ty=ty-(th-t);}
+                    else if(align==0){ty=ty-th;tx=t+tx;}
+                    else if(align==1){ty=ty-th;tx=tx-tw*0.5f;}
+                    else if(align==2){ty=ty-th;tx=tx-(t+tw);}
+                    ty=ty-t;
+                    if(o.flip){tx=(W-tx)-tw;if(align==0)align=2;else if(align==2)align=0;tail=tail==0?2:tail==2?0:tail;}
+                    auto tail_x=[&](float X){return align==0?X+t:align==1?(tw*0.5f+X)-t*1.5f:align==2?(X+tw+t)-t2:X;};
+                    const std::array<float,3> black={{0,0,0}};
+                    int border=d.border,r=(int)std::sqrt((double)border)+1;
+                    for(int dy=-r;dy<=r;++dy)for(int dx=-r;dx<=r;++dx){
+                        if((!dx && !dy) || dx*dx+dy*dy>border)continue;
+                        float X=(float)(int)((float)d.left+tx)+(float)dx,Y=(float)(int)((float)d.top+ty)+(float)dy;
+                        piece(image,0,0,t,t,X-t,Y-t,1,1,black);
+                        piece(image,t,0,t,t,X,Y-t,tw/t,1,black);
+                        piece(image,t2,0,t,t,X+tw,Y-t,1,1,black);
+                        piece(image,0,t,t,t,X-t,Y,1,th/t,black);
+                        piece(image,t2,t,t,t,X+tw,Y,1,th/t,black);
+                        piece(image,0,t2,t,t,X-t,Y+th,1,1,black);
+                        piece(image,t,t2,t,t,X,Y+th,tw/t,1,black);
+                        piece(image,t2,t2,t,t,X+tw,Y+th,1,1,black);
+                        if(d.tail_image>=0)piece(image,0,(float)(tail+3)*t,iw,t,(float)d.tail_x+tail_x(X),((Y+th)+t)+(float)d.tail_y,1,1,black);
+                    }
+                    float X=(float)(int)((float)d.left+tx),Y=(float)(int)((float)d.top+ty);
+                    piece(image,0,0,t,t,X-t,Y-t,1,1,balloon_color);
+                    piece(image,t,0,t,t,X,Y-t,tw/t,1,balloon_color);
+                    piece(image,t2,0,t,t,X+tw,Y-t,1,1,balloon_color);
+                    piece(image,0,t,t,t,X-t,Y,1,th/t,balloon_color);
+                    piece(image,t2,t,t,t,X+tw,Y,1,th/t,balloon_color);
+                    piece(image,0,t2,t,t,X-t,Y+th,1,1,balloon_color);
+                    piece(image,t,t2,t,t,X,Y+th,tw/t,1,balloon_color);
+                    piece(image,t2,t2,t,t,X+tw,Y+th,1,1,balloon_color);
+                    piece(image,t,t,t,t,X,Y,tw/t,th/t,balloon_color);
+                    if(d.tail_image>=0)piece(image,0,(float)(tail+3)*t,iw,t,(float)d.tail_x+tail_x(X),((Y+th)+t)+(float)d.tail_y,1,1,balloon_color);
+                }
+            }
+            if(text.text->image || !text.text->layers.empty()){
+                Command c;c.kind=probe_canvas::Canvas::Draw;c.text=text.text;c.transform.translate={{tx,ty}};
+                c.color={{text_color[0],text_color[1],text_color[2],1.0f}};c.blend=1;group->push_back(c);
+            }
+        }
+    }
+    canvas.append(probe_canvas::Canvas::Draw).group=group;
 }
 // Canvas state setters (composition 0f388530 / 0f3886b0 / 0f3887f0 / 0f3888e0):
 // set_clippingarea(l, t, r, b) and default_clipping(i, 6 floats) / default_color(i,

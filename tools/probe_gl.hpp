@@ -180,8 +180,12 @@ public:
             if(block!=-1)continue; // Block members are uploaded as raw binary32 bytes, including int fields.
             GetActiveUniform(shader->program,i,sizeof(name),nullptr,&size,&type,name);GLint location=GetUniformLocation(shader->program,name);
             if(type==GL_SAMPLER_2D && size==1){
-                int unit=0;std::string uniform=name;size_t at=uniform.find("Combinedtex");
-                if(at!=std::string::npos){at+=11;if(at>=uniform.size() || uniform[at]<'0' || uniform[at]>'3')throw std::runtime_error("unsupported texture binding");unit=uniform[at]-'0';}
+                // SPIRV-Cross names a combined sampler "SPIRV_Cross_Combined<texture><sampler>";
+                // the game's textures are g_tex (t0), t0/t1 (balloon.fx) or tex0..tex2, so the
+                // first digit after "Combined" is the texture register (none: register 0).
+                int unit=0;std::string uniform=name;size_t at=uniform.find("Combined");
+                if(at!=std::string::npos){size_t digit=uniform.find_first_of("0123456789",at+8);
+                    if(digit!=std::string::npos){if(uniform[digit]>'3')throw std::runtime_error("unsupported texture binding");unit=uniform[digit]-'0';}}
                 shader->samplers.push_back(location);shader->sampler_units.push_back(unit);
             }
             else throw std::runtime_error(std::string("unsupported shader uniform: ")+name);

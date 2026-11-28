@@ -167,6 +167,14 @@ public:
     SDL_Texture *png(const std::vector<char> &bytes) {
         SDL_Surface *surface=SDL_LoadPNG_IO(SDL_IOFromConstMem(bytes.data(),bytes.size()),true);
         if(!surface)throw std::runtime_error(error("SDL_LoadPNG_IO"));
+        // The original uploads every image as R8G8B8A8; an RGB PNG (title/logo_01.png and
+        // 43 others) gets alpha 255. Left as RGB24, SDL makes an RGBX texture whose alpha the
+        // canvas shaders read as 0, and an alpha-blended plot draws nothing.
+        if(surface->format!=SDL_PIXELFORMAT_RGBA32){
+            SDL_Surface *rgba=SDL_ConvertSurface(surface,SDL_PIXELFORMAT_RGBA32);SDL_DestroySurface(surface);
+            if(!rgba)throw std::runtime_error(error("SDL_ConvertSurface"));
+            surface=rgba;
+        }
         SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);
         SDL_DestroySurface(surface);
         if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface"));

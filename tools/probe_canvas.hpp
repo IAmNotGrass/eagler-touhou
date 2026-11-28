@@ -51,6 +51,9 @@ struct Canvas {
         size_t frame=0;                                  // GIF frame drawn (FramePointer)
         std::array<float,8> line={{0,0,0,0,0,0,0,0}};    // Line: x0,y0,x1,y1,r,g,b,a
         std::array<float,2> frame_offset={{0,0}};        // keyframe offset; center() subtracts it
+        // A drawable that draws several images itself (a plang VM, PLangVM 0f8e4f10):
+        // the image/text draws it makes, prepared at plot time.
+        std::shared_ptr<std::vector<Command>> group;
     };
     size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
     std::vector<Command> commands;
@@ -85,7 +88,8 @@ class Engine {
     int device_blend_=1;
     std::vector<std::shared_ptr<TextResource>> retired_text_;
     std::vector<std::shared_ptr<TileLayer>> retired_tiles_;
-    void retire(Canvas::Command &command){if(command.tiles)retired_tiles_.push_back(std::move(command.tiles));if(command.text)retired_text_.push_back(std::move(command.text));if(command.image)retired_.push_back(std::move(command.image));for(auto &image:command.extra)retired_.push_back(std::move(image));command.extra.clear();}
+    std::vector<std::shared_ptr<std::vector<Canvas::Command>>> retired_groups_;
+    void retire(Canvas::Command &command){if(command.group)retired_groups_.push_back(std::move(command.group));if(command.tiles)retired_tiles_.push_back(std::move(command.tiles));if(command.text)retired_text_.push_back(std::move(command.text));if(command.image)retired_.push_back(std::move(command.image));for(auto &image:command.extra)retired_.push_back(std::move(image));command.extra.clear();}
 public:
     std::shared_ptr<Canvas> chain;
     std::shared_ptr<ProbeGL::Shader> default_shader,font_shader;
@@ -101,7 +105,7 @@ public:
     }
     template<class Execute> void flush(Execute execute) {
         // Release the previous frame's leases, then retire skipped draw resources.
-        retired_.clear();retired_text_.clear();retired_tiles_.clear();
+        retired_.clear();retired_text_.clear();retired_tiles_.clear();retired_groups_.clear();
         // Native pre_render updates ALL canvases before render consumes any of them.
         for(auto &canvas:pending_) {
             canvas->render_origin={{0,0}};
@@ -111,13 +115,15 @@ public:
         for(auto &canvas:pending_) {
             for(size_t i=canvas->read;i!=canvas->end;i=(i+1)%canvas->capacity){
                 auto &command=canvas->commands[i];
-                if(command.kind!=Canvas::Draw || command.image || command.text || command.tiles){execute(*canvas,command);if(command.kind==Canvas::Draw)retire(command);}
+                if(command.kind!=Canvas::Draw || command.image || command.text || command.tiles || command.group){execute(*canvas,command);if(command.kind==Canvas::Draw)retire(command);}
             }
         }
         pending_.clear();
         // read stays at published_begin until the next pre_render, as in native.
     }
+    ProbeSDL *trace_backend_=nullptr;
     void flush(ProbeSDL &backend) {
+        trace_backend_=&backend;
         // Keep target leases valid until the SDL state restoration completes.
         auto keep_alive=pending_;
         SDL_Renderer *renderer=backend.renderer();
@@ -190,7 +196,8 @@ public:
                 device_blend_=command.blend;
                 backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
                 };
-                if(command.tiles){
+                if(command.group){for(const auto &draw:*command.group){draw_image(draw);if(!trace_prefix.empty()){if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());trace_command(canvas,draw,target);}}}
+                else if(command.tiles){
                     const auto &layer=*command.tiles;if(layer.map->destroyed)return;layer.map->valid();
                     auto clip=command.transform.clipped?command.transform.clip:std::array<float,4>{{0,0,65535,65535}};
                     auto scale=command.transform.scaled_after?command.transform.after:command.transform.before;
@@ -205,16 +212,20 @@ public:
             }else throw std::runtime_error("unsupported canvas command");
             // publish only enqueues; this is the explicit composition render boundary.
             if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());
-            if(!trace_prefix.empty()){
+            trace_command(canvas,command,target);
+        });
+    }
+    // --trace-frame: print a command and capture the target after it.
+    void trace_command(Canvas &canvas,const Canvas::Command &command,SDL_Texture *target){
+            if(!trace_prefix.empty() && !command.group){
                 const auto &t=command.transform;auto *img=command.text?(command.text->image?command.text->image.get():nullptr):command.image.get();
                 printf("TRACE %u canvas=%p target=%p type=%d image=%p size=%dx%d sprite=%d rect=%g,%g,%g,%g frame=%d translate=%g,%g center=%d:%g,%g before=%d:%g,%g rotate=%d:%g after=%d:%g,%g clip=%d blend=%d color=%g,%g,%g,%g text=%d\n",
                     trace_index,(void*)&canvas,(void*)target,(int)command.kind,(void*)command.image.get(),img?img->width:0,img?img->height:0,(int)command.sprite,
                     command.sprite_rect[0],command.sprite_rect[1],command.sprite_rect[2],command.sprite_rect[3],command.frame,t.translate[0],t.translate[1],
                     (int)t.centered,t.center[0],t.center[1],(int)t.scaled_before,t.before[0],t.before[1],(int)t.rotated,t.angle,(int)t.scaled_after,t.after[0],t.after[1],
                     (int)t.clipped,command.blend,command.color[0],command.color[1],command.color[2],command.color[3],(int)(bool)command.text);
-                backend.capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
+                trace_backend_->capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
             }
-        });
     }
 };
 }

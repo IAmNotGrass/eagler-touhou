@@ -65,5 +65,5 @@
 ## 已知差异与未实现
 
 - 事件标志所在的内存由 malloc 分配，没有清零。录到的 4 个 VM 都在设置之前就读到事件 1 为真，宿主据此把事件 1 的初值设为 1。
-- 气泡、立绘、字幕（`getsub`）的绘制和内容未实现。宿主接受 `canvas.plot(vm)`，但不画任何东西。human-3 没有译文表，`getsub` 始终返回空，与原版一致。
+- 气泡和立绘的绘制已实现（第 28 篇第三轮）：`canvas.plot(vm)` 按 PLangVM 的 prepare/draw 画出立绘和气泡，相关命令（DefineImage、SetImage、Balloon、SetFocus 等）的状态也按原版保存。字幕（`getsub`）未实现；human-3 没有译文表，`getsub` 始终返回空，与原版一致。
 - `BlankLineSkip` 只记录参数（原版会切换"第 0 列为空的行是否也交给台词处理"）。

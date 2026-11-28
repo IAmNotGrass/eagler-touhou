@@ -36,7 +36,7 @@ python3 -I tools/run_port_oracle.py <名称>
 | story-marisa-1（Windows 上录，帧号 0–41,471）对齐 | 关闭液体结果流、对固定调度基准：粒子状态与脚本 74,622,031 条全部逐位一致（第 22 篇第八轮） |
 | reimu-2（Linux 上录的灵梦故事模式，帧号 0–93,615）对齐 | 关闭液体结果流、带原版的 vspace 内存记录、对固定调度基准 `reimu-2-sync2`：粒子状态与脚本 135,319,540 条全部逐位一致（第 22 篇第十轮） |
 | 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`，Marisa 和 human-3 的粒子状态逐帧逐位一致；绘制未做 |
-| plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制未做 |
+| plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制也已完成（第 28 篇第三轮），reimu-2 的对话帧与原版逐像素相同 |
 | vspace 碰撞 | 完成（第 24 篇）；四份录像的全部查询与原版一致。新实体前两次查询的单向 barrier 取决于原版未初始化的堆内存，对照时用录制器的 vspace 内存记录（`--vspace-log` / `--vspace-memory`） |
 | 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
 | libm 逐位一致 | 完成：Linux 宿主与网页版都与原版相同（按 double 调用再转 float） |
@@ -49,7 +49,7 @@ python3 -I tools/run_port_oracle.py <名称>
 1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已全部一致（第 22 篇第十轮）。对照基准用 `run_recorder.py --play <去掉液体流的录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 录，宿主加 `--vspace-memory <同一次运行的 vspace-memory.bin>`。
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
 3. ~~内存~~ 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB，过程中稳定在 450–560 MiB；网页版 wasm 堆峰值 382 MiB（原来超过 1 GB 失败）。剩下的主要是纹理，与原版开着的资源缓存一致。
-4. A 的其余各项：绘制（开场标志、注音位置、plang 气泡与立绘、tilemap 动画图块），用第 28 篇的截图对照。
+4. ~~A 的其余各项~~ 完成（第 28 篇第三轮）：开场标志、注音、plang 气泡与立绘已与原版逐像素一致，tilemap 的 Frameset 图块原版本来就只画第 0 帧。截图对照剩下的见第 28 篇"剩下的差异"：紫色烟雾等 `int frame` 着色器的大参数 sin（GPU 相关，不算宿主错误）；标题球体、火球等的细小纹路，疑为 `sphere.fx` 等超越函数在两条 GPU 路径上的精度差，未排除 ripple。
 5. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
 ### A. 主线：沿对照顺序补实现
@@ -57,7 +57,7 @@ python3 -I tools/run_port_oracle.py <名称>
 完成标准：每份录像全部没有差异，然后换下一份。human-3 已达到（第 22 篇第六轮）。
 
 1. ~~libm 逐位一致~~ 完成。原因不在 libm 本身：原版的数学函数把 float 转成 double 调用 CRT，再舍入成 float；宿主的 sqstdmath 用了 float 版本（sinf 等）。宿主改为同样按 double 调用后，glibc 的结果舍入成 float 与原版完全相同，`--ulps` 已默认 0。如果网页版（D 项）发现 musl 的 double 结果舍入后不同，再考虑静态重编译原版的数学函数。
-2. 绘制：用逐帧截图对照（第 28 篇：录制器 `--capture`、宿主 `--capture-frames`、`tools/capture_image.py`）。液体已画（reimu-2 第 5,000 帧水块逐像素同形）。画线、GIF 资源的 Sprite 几何、文字基线、注音粗细已按原版改好（第 28 篇第二轮）。文字按绘制位置的小数部分逐字取整后，`SCORE:` 等文字与原版逐像素一致。剩下：注音纵向差 1 像素、开场标志（保留内容的画布在宿主里是黑的）、plang 气泡和立绘（`canvas.plot(vm)` 只排队不画）、tilemap 动画图块按时间轴取帧。
+2. 绘制：用逐帧截图对照（第 28 篇：录制器 `--capture`、宿主 `--capture-frames`、`tools/capture_image.py`）。液体已画（reimu-2 第 5,000 帧水块逐像素同形）。画线、GIF 资源的 Sprite 几何、文字基线、注音粗细已按原版改好（第 28 篇第二轮）。文字按绘制位置的小数部分逐字取整后，`SCORE:` 等文字与原版逐像素一致。第三轮（第 28 篇）：开场标志（RGB 的 PNG 补 alpha 255）、注音（用默认字体）、plang 气泡和立绘（按 PLangVM 的 prepare/draw 实现）都已逐像素一致；reimu-2 每 600 帧一张的 156 张对照里，剩下的一类是 `ground_wave.fx` 等把 float 的位当 `int frame` 读、sin 参数约 10⁸，结果取决于 GPU（原版走 DXVK/Vulkan，宿主走 OpenGL），不算宿主错误；另一类是标题球体、火球内部的细小纹路，疑为着色器超越函数在两条 GPU 路径上的精度差（ripple 的 step 只用种子固定的 rand，未在真实运行里比过）。
 3. ~~液体~~ 完成。原版的不确定性来自工作线程的调度（积压决定步长），录制器 `--liquid-frame-sync` 固定后逐位可复现；宿主按同样的调度实现了求解器，粒子状态逐位一致（第 27 篇）。历史上异步调度录的录像（不带固定调度）在有水之后与宿主不同，对照时要用固定调度基准。
 
 ### B. 录像覆盖

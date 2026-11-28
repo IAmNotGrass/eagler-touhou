@@ -182,10 +182,12 @@ public:
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
         struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;};std::vector<Placement> placed;
         // Ruby (0f375460, layout 0f375b10, drawing 0f374440): the ruby runs use their
-        // own style, size 8 with the base face and weight 0 (constructor 0f373b30,
-        // never changed by a setter): font_ft thins the outline by (0-400)/100 = -4
-        // (FT_Outline_Embolden, 26.6 units), as screenshots show. Only the first base
-        // run carries the ruby; its line gets (int)ruby height + run height + 1.
+        // own style (constructor 0f373b30, textbox +0x24), size 8, weight 0 and face
+        // "ＭＳ ゴシック", none changed by a setter (fontface 0f374ec0 writes only the
+        // base style's name). No font has that alias, so font_ft uses `_default`
+        // (default.fnt), not the base face. Weight 0: font_ft thins the outline by
+        // (0-400)/100 = -4 (FT_Outline_Embolden, 26.6 units). Only the first base run
+        // carries the ruby; its line gets (int)ruby height + run height + 1.
         struct RubyLayout{size_t first_cp,last_cp,first_glyph=0,last_glyph=0;std::vector<Glyph> glyphs;std::array<float,3> tint;bool placed=false;};
         std::vector<RubyLayout> rubies;
         {std::vector<size_t> cp_byte;size_t byte=0;const std::string &t=formatted.text;
@@ -193,7 +195,7 @@ public:
             for(auto &r:formatted.rubies){RubyLayout l;l.first_cp=l.last_cp=SIZE_MAX;
                 for(size_t ci=0;ci<cp_byte.size();++ci)if(cp_byte[ci]>=r.first && cp_byte[ci]<r.last){if(l.first_cp==SIZE_MAX)l.first_cp=ci;l.last_cp=ci;}
                 if(l.first_cp==SIZE_MAX)throw std::runtime_error("textbox ruby without base text");
-                Options ro=o;ro.size=8;ro.weight=0;
+                Options ro=o;ro.face=Options().face;ro.size=8;ro.weight=0;
                 for(auto rc:decode(r.text))l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));
                 if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
                 l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}

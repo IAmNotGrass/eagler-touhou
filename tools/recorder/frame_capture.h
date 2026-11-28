@@ -8,6 +8,9 @@
  *   "THCAP001", frame, width, height, DXGI format, row bytes, then the rows
  *   top to bottom as the texture stores them (4 bytes per pixel).
  * TH175REC_CAPTURE is a comma list of frames or ranges "a-b" or "a-b/step".
+ * The game does not present every recorder frame (it skips drawing when it
+ * falls behind), so each requested frame is captured at the first Present at
+ * or after it; the file name is the frame actually presented.
  * Everything here only reads; a failed capture is logged and skipped. */
 typedef struct { DWORD a; WORD b, c; BYTE d[8]; } capture_guid;
 typedef struct {
@@ -41,11 +44,23 @@ static void capture_parse(const char *s) {
     }
 }
 
+/* The smallest requested frame greater than `after`, or 0 when none is left. */
+static unsigned capture_next_after(unsigned after) {
+    unsigned best = 0;
+    for (unsigned i = 0; i < capture_count; ++i) {
+        unsigned from = capture_ranges[i].from, to = capture_ranges[i].to, step = capture_ranges[i].step, f;
+        if (after < from) f = from;
+        else { f = from + ((after - from) / step + 1) * step; if (f > to || f < from) continue; }
+        if (!best || f < best) best = f;
+    }
+    return best;
+}
+static unsigned capture_pending = ~0u;   /* next requested frame; ~0 until first computed */
 static int capture_wanted(unsigned f) {
-    for (unsigned i = 0; i < capture_count; ++i)
-        if (f >= capture_ranges[i].from && f <= capture_ranges[i].to && (f - capture_ranges[i].from) % capture_ranges[i].step == 0)
-            return 1;
-    return 0;
+    if (capture_pending == ~0u) capture_pending = capture_next_after(0);
+    if (!capture_pending || f < capture_pending) return 0;
+    capture_pending = capture_next_after(f);
+    return 1;
 }
 
 static void capture_write(unsigned f, const capture_tex_desc *desc, const capture_mapped *m) {
@@ -102,7 +117,7 @@ done:
 
 static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
     /* One capture per frame: the first Present of a wanted frame. */
-    if (capture_wanted(frame) && capture_last != frame) {
+    if (capture_last != frame && capture_wanted(frame)) {
         capture_last = frame;
         capture_back_buffer(chain, frame);
     }
