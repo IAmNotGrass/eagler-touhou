@@ -11,6 +11,7 @@
 #include "probe_gif.hpp"
 #include "probe_gl.hpp"
 #include <cstdio>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sstream>
@@ -28,7 +29,11 @@ public:
     SDL_Renderer *renderer(){return renderer_;}
     struct Image {
         int width=0,height=0;std::vector<SDL_Texture*> frames;std::vector<int> delays;
-        ~Image(){for(SDL_Texture *texture:frames)SDL_DestroyTexture(texture);}
+        // Live images, for the host's --memstat report.
+        static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
+        Image(){live().insert(this);}
+        Image(const Image&)=delete;Image &operator=(const Image&)=delete;
+        ~Image(){live().erase(this);for(SDL_Texture *texture:frames)SDL_DestroyTexture(texture);}
     };
     std::unique_ptr<Image> rgba(int width,int height,const std::vector<unsigned char> &pixels) {
         if(width<=0 || height<=0 || width>8192 || height>8192 || pixels.size()!=(size_t)width*height*4)
@@ -149,7 +154,12 @@ public:
     }
     void poll(){SDL_Event event;while(SDL_PollEvent(&event)){if(event.type==SDL_EVENT_QUIT || event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED)quit_=true;}}
     bool quit()const{return quit_;}
-    void queue_audio(const std::vector<float> &pcm){if(pcm.empty())return;if(!SDL_PutAudioStreamData(audio_,pcm.data(),pcm.size()*sizeof(float)))throw std::runtime_error(error("SDL_PutAudioStreamData"));}
+    // At most ~0.2 s waits for the device: a run faster than real time (oracle
+    // replays) or a display above 60 Hz otherwise queued audio without bound
+    // (about 4 KB per frame) and played it later and later.
+    void queue_audio(const std::vector<float> &pcm){if(pcm.empty())return;
+        if(SDL_GetAudioStreamQueued(audio_)>(int)(48000*2*sizeof(float)/5))return;
+        if(!SDL_PutAudioStreamData(audio_,pcm.data(),pcm.size()*sizeof(float)))throw std::runtime_error(error("SDL_PutAudioStreamData"));}
     void present() {
         if(!SDL_RenderPresent(renderer_))throw std::runtime_error(error("SDL_RenderPresent"));
 

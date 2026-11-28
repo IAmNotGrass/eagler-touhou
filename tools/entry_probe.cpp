@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <malloc.h>
 #include <map>
+#include <set>
 #include <memory>
 #include <cmath>
 #include <regex>
@@ -83,6 +85,11 @@ struct Host {
 
 // Metadata mode has no rendering. SDL canvases own a native-style command queue.
 struct RenderMetadata {
+    // Live render objects, for the TH175_MEMSTAT report.
+    static std::set<const RenderMetadata*> &live(){static std::set<const RenderMetadata*> objects;return objects;}
+    struct Registration{const RenderMetadata *owner;explicit Registration(const RenderMetadata *o):owner(o){live().insert(o);}
+        ~Registration(){live().erase(owner);}Registration(const Registration&)=delete;Registration &operator=(const Registration&)=delete;};
+    Registration registration{this};
     std::string kind,path;
     std::vector<char> bytes;
     SQInteger capacity=0;
@@ -1242,13 +1249,20 @@ static SQInteger audio_create(HSQUIRRELVM v){
     if(type!=1 && type!=4)return sq_throwerror(v,"unsupported audio device type");
     std::string logical=normalize(path);auto found=host(v).files.find(hash_path(logical));if(found==host(v).files.end())return sq_throwerror(v,("audio resource not mounted: "+logical).c_str());
     std::unique_ptr<AudioInstance> instance(new AudioInstance);instance->sound=std::make_shared<probe_audio::Sound>();auto &sound=*instance->sound;sound.path=found->second;sound.type=type;
-    try{if(type==1)sound.load();auto config=host(v).files.find(hash_path(logical+".ini"));
+    try{if(type==1){sound.load();
+#ifdef __EMSCRIPTEN__
+            // Web Audio keeps its own copy: upload sound effects now and drop the
+            // wasm one (if the audio context is not up yet, play() uploads later).
+            if(!sound.web_id && (sound.web_id=th175_web_audio_upload(sound.pcm.data(),(int)(sound.pcm.size()/2))))sound.release_pcm();
+#endif
+        }
+        auto config=host(v).files.find(hash_path(logical+".ini"));
         if(config!=host(v).files.end()){std::ifstream input(config->second);std::string text((std::istreambuf_iterator<char>(input)),{});sound.configure(text);}
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
     sq_newclass(v,SQFalse);sq_settypetag(v,-1,&audio_tag);
     struct Method{const char *name;SQFUNCTION function;};for(auto m:{Method{"_get",audio_get},Method{"_set",audio_set},Method{"is_playing",audio_is_playing}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_newslot(v,-3,SQFalse);}
     sq_createinstance(v,-1);sq_remove(v,-2);sq_setinstanceup(v,-1,instance.release());sq_setreleasehook(v,-1,release_audio);
-    printf("AUDIO loaded type=%d path=%s samples=%u\n",(int)type,logical.c_str(),(unsigned)sound.pcm.size()/2);return 1;
+    printf("AUDIO loaded type=%d path=%s samples=%u\n",(int)type,logical.c_str(),(unsigned)sound.frame_count);return 1;
 }
 static SQInteger audio_play(HSQUIRRELVM v){
     if(sq_gettop(v)!=2 && sq_gettop(v)!=3)return sq_throwerror(v,"_audio_play(sound[, repeats])");
@@ -1796,6 +1810,40 @@ static SQInteger space_shift_position(HSQUIRRELVM v) {
     sq_push(v, 4);  // Native returns one result without pushing, exposing dy.
     return 1;
 }
+// TH175_MEMSTAT=N: every N rendered frames, where the host's memory is.
+static unsigned memstat=getenv("TH175_MEMSTAT")?(unsigned)atoi(getenv("TH175_MEMSTAT")):0;
+static void memory_report(unsigned frame){
+    long pages=0,resident=0;if(FILE *f=fopen("/proc/self/statm","r")){if(fscanf(f,"%ld %ld",&pages,&resident)!=2)resident=0;fclose(f);}
+#ifdef __GLIBC__
+    struct mallinfo2 m=mallinfo2();size_t heap=m.uordblks+m.hblkhd;
+#else
+    size_t heap=0;
+#endif
+    size_t images=0,image_bytes=0;
+#ifdef TH175_SDL
+    for(auto *i:ProbeSDL::Image::live()){++images;image_bytes+=(size_t)i->width*i->height*4*i->frames.size();}
+#endif
+    size_t sounds=0,decoded=0,pcm_bytes=0;
+#ifdef TH175_SDL
+    for(auto *s:probe_audio::Sound::live()){++sounds;if(!s->pcm.empty())++decoded;pcm_bytes+=s->pcm.capacity()*sizeof(float);}
+#endif
+    std::map<std::string,std::pair<size_t,size_t>> kinds;
+    for(auto *m:RenderMetadata::live()){auto &k=kinds[m->kind];++k.first;k.second+=m->bytes.size();}
+    printf("MEMSTAT frame=%u rss_mib=%.1f heap_mib=%.1f squirrel_mib=%.1f images=%zu image_mib=%.1f sounds=%zu decoded=%zu pcm_mib=%.1f objects=",frame,resident*4096.0/1048576,heap/1048576.0,::squirrel_bytes()/1048576.0,images,image_bytes/1048576.0,sounds,decoded,pcm_bytes/1048576.0);
+    for(auto &k:kinds)printf("%s:%zu(%.1fMiB) ",k.first.c_str(),k.second.first,k.second.second/1048576.0);
+    printf("\n");fflush(stdout);
+}
+static void memory_report_vm(HSQUIRRELVM v,unsigned frame){
+    memory_report(frame);
+    auto &t=th175_trace::state();
+    printf("MEMSTAT2 frame=%u vspace_nodes=%zu vspace_alive=%zu gameobjects=%zu trace_ids=%zu trace_user_ids=%zu audio_queued_mib=%.1f\n",frame,host(v).space.node_count(),host(v).space.size(),host(v).objects.node_count(),t.ids.size(),t.user_ids.size(),
+#ifdef TH175_SDL
+        host(v).sdl?host(v).sdl->queued()/1048576.0:0.0
+#else
+        0.0
+#endif
+        );fflush(stdout);
+}
 static void close_vm(HSQUIRRELVM v){if(host(v).liquid_diagnostic){fclose(host(v).liquid_diagnostic);host(v).liquid_diagnostic=nullptr;}
     // With original seeds: how often other start bounds would have changed a barrier check.
     {auto &s=host(v).space;if(!s.seeds.empty())fprintf(stderr,"vspace fresh barrier checks %llu: zero bounds differ %llu, first bounds differ %llu; seeds used %zu of %zu%s\n",
@@ -1811,7 +1859,8 @@ static std::string browser_scene_label(HSQUIRRELVM v){
     sq_settop(v,top);return result;
 }
 EM_JS(void,browser_report,(unsigned frames,int vmstate,unsigned attempts,unsigned completed,unsigned canvases,unsigned resources,const char *scene),{
-    Module['th175Status']={phase:frames?'running':'starting',frames,vmstate,attempts,completed,canvases,resources,scene:UTF8ToString(scene)};
+    // wasmHeapMiB: the size wasm memory has grown to (it never shrinks), i.e. the peak.
+    Module['th175Status']={phase:frames?'running':'starting',frames,vmstate,attempts,completed,canvases,resources,scene:UTF8ToString(scene),wasmHeapMiB:Math.round(HEAP8.length/1048576)};
 });
 EM_JS(void,browser_error,(const char *message),{
     Module['th175Status']={...(Module['th175Status']||{}),phase:'failed',error:UTF8ToString(message)};
@@ -2049,7 +2098,10 @@ int main(int argc,char **argv) {
             if(startup && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             while(SQ_SUCCEEDED(result) && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED && rendered_frames<frame_limit){
                 Uint64 begin=SDL_GetTicksNS();
-                h.composition.trace_prefix=rendered_frames+1==trace_frame?trace_prefix:"";h.composition.trace_index=0;h.composition.flush(*h.sdl);
+                h.composition.trace_prefix=rendered_frames+1==trace_frame?trace_prefix:"";h.composition.trace_index=0;
+                // TH175_NODRAW: drain the canvas queues without drawing (memory diagnosis, like the browser's script-only mode).
+                static bool no_draw=getenv("TH175_NODRAW")!=nullptr;
+                if(no_draw)h.composition.flush([](auto &,const auto &){});else h.composition.flush(*h.sdl);
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
@@ -2060,6 +2112,7 @@ int main(int argc,char **argv) {
                 // A traced frame is one resume, as in the original (one avs_pre_interactive).
                 if(th175_trace::state().on && rendered_frames>=frame_limit)break;
                 if(rendered_frames<frame_limit){th175_trace::begin_frame();if(th175_trace::state().on)write_engine_globals(v);}
+                if(memstat && rendered_frames%memstat==0)memory_report_vm(v,rendered_frames);
                 // Startup and the first resume run on the kernel's main thread; ticks run on the
                 // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread).
                 if(startup && rendered_frames==1)msvc_holdrand=1;

@@ -48,7 +48,7 @@ python3 -I tools/run_port_oracle.py <名称>
 
 1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已全部一致（第 22 篇第十轮）。对照基准用 `run_recorder.py --play <去掉液体流的录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 录，宿主加 `--vspace-memory <同一次运行的 vspace-memory.bin>`。
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
-3. 内存：宿主跑完 reimu-2 峰值常驻 1.5 GB，资源缓存只增不减（17,533 项），网页版需要 2 GB。应按原版的引用计数和延迟加载释放资源（第 22 篇第十轮第 55 项）。
+3. ~~内存~~ 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB，过程中稳定在 450–560 MiB；网页版 wasm 堆峰值 382 MiB（原来超过 1 GB 失败）。剩下的主要是纹理，与原版开着的资源缓存一致。
 4. A 的其余各项：绘制（开场标志、注音位置、plang 气泡与立绘、tilemap 动画图块），用第 28 篇的截图对照。
 5. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
@@ -94,5 +94,6 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/26-liquid-solver-handoff.md`：Windows 上的会话交接液体对照时的记录（固定调度基准、浏览器对照命令）。
 - `notes/27-liquid.md`：液体引擎：工作线程调度、原生函数、粒子与网格、每一步的计算顺序、粒子快照对照。
 - `notes/28-frame-capture.md`：逐帧截图对照：录制器截原版后备缓冲、宿主截图、帧的对应、液体绘制的结果和剩下的画面差异。
+- `notes/29-memory.md`：宿主内存：`TH175_MEMSTAT` 测量、BGM 解码、vspace 节点释放、音频队列。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。
 - `WINDOWS-CHECK.md`（临时）：在 Windows 原生环境构建录像 mod、回放 human-3 并与 Linux 上的原版录制逐帧对照的任务说明，数据在 `share/human-3/`。结果交回后删除。

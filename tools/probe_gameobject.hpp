@@ -31,6 +31,9 @@ class ProbeGameObjects {
     HSQUIRRELVM owner_=nullptr;
     std::map<std::string,Factory> factories_;
     std::map<uint32_t,std::shared_ptr<Node>> nodes_;
+public:
+    size_t node_count()const{return nodes_.size();}   // memory report
+private:
     uint32_t first_=0,last_=0,serial_=0,active_group_=0xefffffffu;
     int32_t limit_frames_=-1,stop_frames_=0;
     bool clearing_=false;

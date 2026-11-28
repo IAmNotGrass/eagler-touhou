@@ -436,13 +436,16 @@ inline void finish() {
 // Object ids name lifetimes: Squirrel is built with SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS
 // and frees through here, so a reused address gets a fresh id.
 #ifdef SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS
-void *sq_vm_malloc(SQUnsignedInteger size) { return malloc(size); }
-void *sq_vm_realloc(void *p, SQUnsignedInteger, SQUnsignedInteger size) {
+// Bytes the Squirrel VM holds (reported by the host's --memstat).
+inline long long &squirrel_bytes() { static long long bytes = 0; return bytes; }
+void *sq_vm_malloc(SQUnsignedInteger size) { squirrel_bytes() += (long long)size; return malloc(size); }
+void *sq_vm_realloc(void *p, SQUnsignedInteger old, SQUnsignedInteger size) {
+    squirrel_bytes() += (long long)size - (long long)old;
     void *q = realloc(p, size);
     if (q != p) th175_trace::forget(p);
     return q;
 }
-void sq_vm_free(void *p, SQUnsignedInteger) { th175_trace::forget(p); free(p); }
+void sq_vm_free(void *p, SQUnsignedInteger size) { squirrel_bytes() -= (long long)size; th175_trace::forget(p); free(p); }
 #endif
 
 #define sq_newclosure th175_trace::newclosure

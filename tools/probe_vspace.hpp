@@ -17,6 +17,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <set>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,7 @@ private:
     std::map<uint32_t,std::unique_ptr<Node>> nodes_;   // every entity incl. sub-shapes
     std::vector<Node*> order_;                         // native entity list order
     std::vector<uint32_t> removed_;                    // unregistered this frame
+    std::vector<Node*> destroyed_;                     // freed at the next frame(), as 013248e0 / avs_interactive
     // Handles start at 0x40000000: the original's are heap addresses, so a small
     // serial could equal an ordinary script integer (a rand() result, a count)
     // and the trace comparison would read that integer as a handle.
@@ -365,7 +367,7 @@ private:
     void destroy(Node *n){                                                         // 013248e0
         for(Node *s:n->subs)destroy(s);n->subs.clear();
         if(!n->parent)removed_.push_back(n->id);
-        n->alive=false;n->instance=Ref();unlink(*n);++revision_;
+        n->alive=false;n->instance=Ref();unlink(*n);++revision_;destroyed_.push_back(n);
         order_.erase(std::remove(order_.begin(),order_.end(),n),order_.end());
     }
     Node *sub(Node &n,uint32_t bit){for(Node *s:n.subs)if(s->bit==bit)return s;return nullptr;}
@@ -390,12 +392,28 @@ public:
 
     Space(){build_tree(0x400,0x400,6,0);}
     void initialize(HSQUIRRELVM v){owner_=v;}
-    void close(){order_.clear();cells_.clear();nodes_.clear();}
+    void close(){order_.clear();cells_.clear();destroyed_.clear();nodes_.clear();}
     size_t size()const{size_t n=0;for(auto &e:nodes_)if(e.second->alive&&!e.second->parent)++n;return n;}
+    size_t node_count()const{return nodes_.size();}   // incl. destroyed ones (memory report)
     unsigned commits()const{return commits_;}
     const Entity* get(uint32_t id){Node *n=find(id);if(!n||n->parent)return nullptr;sync_view(*n);return &n->view;}
     Node *node(uint32_t id){return find(id);}
-    void frame(){removed_.clear();}                                              // avs_interactive
+    // avs_interactive: entities destroyed since the last frame are freed (the
+    // native's pending list, 01321660). Other entities' contact lists keep reading
+    // them as removed (null); candidate caches holding them are already stale,
+    // because every destroy changes the revision.
+    void frame(){
+        removed_.clear();
+        if(destroyed_.empty())return;
+        std::set<const Node*> dead(destroyed_.begin(),destroyed_.end());
+        for(auto &e:nodes_){Node &n=*e.second;if(dead.count(&n))continue;
+            for(Node *&c:n.contacts)if(c&&dead.count(c))c=nullptr;
+            for(Node *&c:n.filtered)if(c&&dead.count(c))c=nullptr;
+            for(Node *c:n.cache)if(dead.count(c)){n.cache.clear();break;}
+        }
+        for(Node *d:destroyed_)nodes_.erase(d->id);
+        destroyed_.clear();
+    }
     // 01323350: nodes in cells move to the root, then the cell array is
     // replaced, so linked nodes keep level 0 but are reachable again only after
     // their bounds are recomputed.

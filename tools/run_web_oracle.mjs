@@ -126,7 +126,7 @@ try {
   await page.locator('#start').click();
   progress = setInterval(() => {
     void page.evaluate(() => window.th175Module?.th175Status).then(state => {
-      if (state?.phase === 'running') console.log(`BROWSER_REPLAY frames=${state.frames}/${frames}`);
+      if (state?.phase === 'running') console.log(`BROWSER_REPLAY frames=${state.frames}/${frames} wasm_heap_mib=${state.wasmHeapMiB}`);
     }).catch(() => {});
   }, 30000);
   try {

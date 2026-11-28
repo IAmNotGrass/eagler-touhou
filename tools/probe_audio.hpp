@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <cerrno>
 #include <cstring>
+#include <set>
 #include <vector>
 #include <memory>
 #include <algorithm>
@@ -23,6 +24,11 @@
 #include <sstream>
 namespace probe_audio {
 struct Sound {
+    // Live sounds, for the host's TH175_MEMSTAT report.
+    static std::set<const Sound*> &live(){static std::set<const Sound*> sounds;return sounds;}
+    struct Registration{const Sound *owner;explicit Registration(const Sound *o):owner(o){live().insert(o);}
+        ~Registration(){live().erase(owner);}Registration(const Registration&)=delete;Registration &operator=(const Registration&)=delete;};
+    Registration registration{this};
     std::string path;int type=1,polyphony_type=0,polyphony_max=0,interval=0;
     int source_rate=48000;
     float volume=1;size_t loop_begin=0,loop_end=SIZE_MAX;uint64_t last_play=0;
@@ -30,6 +36,24 @@ struct Sound {
     int web_id=0;~Sound(){if(web_id)th175_web_audio_release(web_id);}
 #endif
     std::vector<float> pcm; // F32 stereo at 48000 Hz, loaded on demand for BGM.
+    // Length of the decoded sound in 48 kHz frames; kept when the PCM is released.
+    size_t frame_count=0;
+    // Decoded and ready to play: the PCM here, or the Web Audio buffer in a browser.
+    bool ready()const{
+#ifdef __EMSCRIPTEN__
+        return web_id!=0 || !pcm.empty();
+#else
+        return !pcm.empty();
+#endif
+    }
+    void release_pcm(){std::vector<float>().swap(pcm);}
+    // Drop everything decoded; the next play decodes again.
+    void unload(){
+        release_pcm();
+#ifdef __EMSCRIPTEN__
+        if(web_id){th175_web_audio_release(web_id);web_id=0;}
+#endif
+    }
     void configure(const std::string &text){
         if(type==4){std::ifstream f(path,std::ios::binary);char header[128]={};f.read(header,sizeof(header));
             for(int i=0;i+16<128;i++)if(std::memcmp(header+i,"\x01vorbis",7)==0){uint32_t rate;std::memcpy(&rate,header+i+12,4);if(rate>0 && rate<=192000)source_rate=rate;break;}}
@@ -45,7 +69,7 @@ struct Sound {
         if(!std::isfinite(volume) || volume<0 || interval<0)throw std::runtime_error("invalid audio configuration");
     }
     void load(){
-        if(!pcm.empty())return;
+        if(ready())return;
         if(type==1){
             SDL_AudioSpec src;Uint8 *raw=nullptr;Uint32 size=0;
             if(!SDL_LoadWAV(path.c_str(),&src,&raw,&size))throw std::runtime_error(std::string("WAV decode: ")+SDL_GetError());
@@ -62,16 +86,30 @@ struct Sound {
             struct Close{OggVorbis_File *file;~Close(){ov_clear(file);}} close{&file};
             vorbis_info *info=ov_info(&file,-1);
             if(!info || info->channels<1 || info->channels>8 || info->rate<=0)throw std::runtime_error("invalid OGG format");
-            source_rate=info->rate;int channels=info->channels,section=0;std::vector<float> samples;
+            source_rate=info->rate;int channels=info->channels,section=0;
+            // Resample while decoding (one SDL stream), so only the 48 kHz result is
+            // held: decoding a whole track, converting it and copying it kept three
+            // copies of a BGM in the wasm heap at once (notes/29).
+            SDL_AudioSpec src={SDL_AUDIO_F32,channels,source_rate},dst={SDL_AUDIO_F32,2,48000};
+            SDL_AudioStream *stream=SDL_CreateAudioStream(&src,&dst);if(!stream)throw std::runtime_error(SDL_GetError());
+            struct Destroy{SDL_AudioStream *s;~Destroy(){SDL_DestroyAudioStream(s);}} destroy{stream};
+            ogg_int64_t total=ov_pcm_total(&file,-1);
+            if(total>0)pcm.reserve((size_t)(total*48000/source_rate+4096)*2);
+            auto drain=[&]{int available=SDL_GetAudioStreamAvailable(stream);if(available<=0)return;
+                if(pcm.size()+(size_t)available/sizeof(float)>64*1024*1024)throw std::runtime_error("OGG memory limit");
+                size_t at=pcm.size();pcm.resize(at+available/sizeof(float));
+                int got=SDL_GetAudioStreamData(stream,pcm.data()+at,available);if(got<0)throw std::runtime_error(SDL_GetError());
+                pcm.resize(at+got/sizeof(float));};
+            std::vector<float> chunk;
             for(;;){float **planes=nullptr;long count=ov_read_float(&file,&planes,4096,&section);
                 if(count==0)break;if(count<0)throw std::runtime_error("OGG decode failed");
                 auto *part=ov_info(&file,section);if(!part || part->channels!=channels || part->rate!=source_rate)throw std::runtime_error("changing OGG format is unsupported");
-                if(samples.size()+(size_t)count*channels>64*1024*1024)throw std::runtime_error("OGG memory limit");
-                size_t at=samples.size();samples.resize(at+count*channels);for(long i=0;i<count;i++)for(int c=0;c<channels;c++)samples[at+i*channels+c]=planes[c][i];
+                chunk.resize((size_t)count*channels);for(long i=0;i<count;i++)for(int c=0;c<channels;c++)chunk[i*channels+c]=planes[c][i];
+                if(!SDL_PutAudioStreamData(stream,chunk.data(),(int)(chunk.size()*sizeof(float))))throw std::runtime_error(SDL_GetError());
+                drain();
             }
-            SDL_AudioSpec src={SDL_AUDIO_F32,channels,source_rate},dst={SDL_AUDIO_F32,2,48000};Uint8 *data=nullptr;int length=0;
-            if(!SDL_ConvertAudioSamples(&src,(const Uint8*)samples.data(),samples.size()*sizeof(float),&dst,&data,&length))throw std::runtime_error(SDL_GetError());
-            pcm.resize(length/sizeof(float));std::memcpy(pcm.data(),data,length);SDL_free(data);
+            if(!SDL_FlushAudioStream(stream))throw std::runtime_error(SDL_GetError());
+            drain();
 #else
             int descriptors[2];if(pipe(descriptors))throw std::runtime_error("OGG decoder pipe");
             pid_t pid=fork();if(pid<0){close(descriptors[0]);close(descriptors[1]);throw std::runtime_error("OGG decoder fork");}
@@ -85,11 +123,24 @@ struct Sound {
         }
         if(pcm.empty() || pcm.size()%2)throw std::runtime_error("empty/invalid decoded audio");
         for(float x:pcm)if(!std::isfinite(x))throw std::runtime_error("non-finite audio sample");
+        frame_count=pcm.size()/2;
     }
 };
 struct Voice {std::shared_ptr<Sound> sound;size_t position=0;int repeats=1;};
 class Mixer {
     std::vector<Voice> voices_;
+    // The original streams BGM (audio_xa2); decoding whole tracks and keeping
+    // them for every BGM object the scripts hold grew without bound (notes/22
+    // round 11). The two most recently played BGMs stay decoded; older ones are
+    // released when they are not playing and decoded again on their next play.
+    std::vector<std::weak_ptr<Sound>> recent_bgm_;
+    bool has_voice(const Sound *s)const{for(auto &v:voices_)if(v.sound.get()==s)return true;return false;}
+    void remember_bgm(const std::shared_ptr<Sound> &s){
+        std::vector<std::weak_ptr<Sound>> kept{s};
+        for(auto &w:recent_bgm_){auto old=w.lock();if(!old || old==s)continue;
+            if(kept.size()<2 || has_voice(old.get()))kept.push_back(old);else old->unload();}
+        recent_bgm_.swap(kept);
+    }
 public:
     uint64_t frames=0;float bgm_position=0;int bgm_loops=0;
     void stop(const std::shared_ptr<Sound> &s){
@@ -107,6 +158,7 @@ public:
 #ifdef __EMSCRIPTEN__
         frames=(uint64_t)(th175_web_audio_clock()*48000);
         if(!s->web_id){s->web_id=th175_web_audio_upload(s->pcm.data(),s->pcm.size()/2);if(!s->web_id)throw std::runtime_error("Web Audio PCM upload failed");}
+        s->release_pcm();   // Web Audio keeps its own copy; the wasm heap does not need it.
 #endif
         if(repeats<0)throw std::runtime_error("negative audio loop count");
         if(s->type==4 || s->polyphony_type==2 || s->polyphony_type==4)stop(s);
@@ -114,10 +166,10 @@ public:
         size_t count=0;for(auto &v:voices_)count+=v.sound==s;if(s->polyphony_type==1 && count>=(size_t)s->polyphony_max)return;
         if(voices_.size()>=256)throw std::runtime_error("audio voice limit reached");
 #ifdef __EMSCRIPTEN__
-        th175_web_audio_play(s->web_id,repeats,s->type==4,s->volume,std::min(s->loop_begin,s->pcm.size()/2),std::min(s->loop_end,s->pcm.size()/2));
+        th175_web_audio_play(s->web_id,repeats,s->type==4,s->volume,std::min(s->loop_begin,s->frame_count),std::min(s->loop_end,s->frame_count));
 #endif
         Voice voice;voice.sound=s;voice.repeats=repeats;voices_.push_back(voice);s->last_play=frames;
-        if(s->type==4){bgm_position=0;bgm_loops=0;}
+        if(s->type==4){bgm_position=0;bgm_loops=0;remember_bgm(s);}
     }
     std::vector<float> mix(size_t count){
 #ifdef __EMSCRIPTEN__
