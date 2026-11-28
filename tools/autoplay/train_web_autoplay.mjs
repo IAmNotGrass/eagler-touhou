@@ -6,6 +6,7 @@ import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
 import {parseArgs} from 'node:util';
+import {better, evaluate} from './practice_score.mjs';
 
 const {values: opts} = parseArgs({options: {
   game: {type: 'string'}, saves: {type: 'string'}, 'seed-input': {type: 'string'},
@@ -14,6 +15,8 @@ const {values: opts} = parseArgs({options: {
   trials: {type: 'string', default: '12'}, seed: {type: 'string', default: '1'},
   focus: {type: 'string'}, edits: {type: 'string', default: '1'},
   character: {type: 'string', default: 'marisa'}, target: {type: 'string'},
+  defensive: {type: 'boolean'}, 'max-knockdowns': {type: 'string'}, runner: {type: 'string'},
+  'collect-risk': {type: 'boolean'}, 'dodge-model': {type: 'string'},
   url: {type: 'string'}, browser: {type: 'string'}, playwright: {type: 'string'},
   speed: {type: 'string', default: '4'}, timeout: {type: 'string'}, python: {type: 'string'},
   'windows-recorder': {type: 'string'},
@@ -23,6 +26,7 @@ for (const name of ['game', 'saves', 'out', 'frames', 'from']) {
 }
 if (opts['seed-input'] && opts['seed-replay']) throw Error('Supply only one of --seed-input and --seed-replay');
 if (opts['windows-recorder'] && process.platform !== 'win32') throw Error('--windows-recorder requires Windows');
+if (opts['dodge-model'] && !opts.defensive) throw Error('--dodge-model requires --defensive');
 const integer = (value, min, max) => {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < min || n > max) throw Error(`Invalid integer: ${value}`);
@@ -34,6 +38,12 @@ const seedPrefix = integer(opts['seed-prefix'] ?? frames, 1, frames);
 const focus = integer(opts.focus ?? to - from, 1, to - from);
 const edits = integer(opts.edits, 1, 8);
 const initialSeed = integer(opts.seed, 0, 0xffffffff);
+const maxKnockdowns = integer(opts['max-knockdowns'] ?? frames, 0, frames);
+const model = opts['dodge-model'] ? JSON.parse(readFileSync(opts['dodge-model'], 'utf8')).dodgeKnobs : undefined;
+if (opts['dodge-model'] && (!Array.isArray(model) || model.length !== 3 ||
+    !model.every(value => Number.isSafeInteger(value) && value >= 0 && value <= 500) || model[2] === 0)) {
+  throw Error('Invalid dodge model');
+}
 const target = opts.target ?? `ending/${opts.character}`;
 if (!/^[a-z][a-z0-9_]*$/.test(opts.character) ||
     !/^(?:tutorial:[1-9][0-9]*|[a-z][a-zA-Z0-9_/]*)$/.test(target)) throw Error('Invalid character or target');
@@ -47,7 +57,8 @@ const tactics = [['RIGHT'], ['LEFT'], ['UP'], ['UP', 'LEFT', 'Z'], ['UP', 'RIGHT
   ['LEFT', 'Z'], ['RIGHT', 'Z'], ['Z'], ['DOWN', 'X'], ['X'], ['C'], ['RIGHT', 'C'],
   ['RIGHT', 'X'], ['UP', 'X'], ['UP', 'RIGHT', 'X'], []];
 const controller = readFileSync(new URL('./practice_agent.nut', import.meta.url), 'utf8');
-const runner = fileURLToPath(new URL('./run_web_autoplay.mjs', import.meta.url));
+const defensive = opts.defensive || opts['collect-risk'] ? readFileSync(new URL('./defensive_policy.nut', import.meta.url), 'utf8') : '';
+const runner = opts.runner ? resolve(opts.runner) : fileURLToPath(new URL('./run_web_autoplay.mjs', import.meta.url));
 const bootstrapAgent = fileURLToPath(new URL('./story_route.nut', import.meta.url));
 const rectrace = fileURLToPath(new URL('../rectrace.py', import.meta.url));
 const python = opts.python ?? (process.platform === 'win32' ? 'py' : 'python3');
@@ -75,7 +86,7 @@ function readKeys(lines) {
   return keys;
 }
 
-function makeAgent(keys, path) {
+function makeAgent(keys, path, knobs) {
   const spans = [], starts = Array(codes.length).fill(0);
   for (let i = 0, previous = 0; i <= keys.length; ++i) {
     const mask = keys[i] ?? 0, changes = mask ^ previous;
@@ -87,7 +98,12 @@ function makeAgent(keys, path) {
     previous = mask;
   }
   spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  writeFileSync(path, `practice_character <- "${opts.character}";\npractice_actions <- ${JSON.stringify(spans)};\n${controller}`);
+  const collect = !knobs && opts['collect-risk'];
+  const settings = knobs ?? [94, 17, 24, 27];
+  const observe = collect ? 'practice_measure_only <- true;\npractice_collect_risk <- true;\n' : '';
+  const policy = knobs || collect
+    ? `practice_control_from <- ${from};\npractice_knobs <- ${JSON.stringify(settings)};\n${observe}${defensive}\n` : '';
+  writeFileSync(path, `practice_character <- "${opts.character}";\npractice_actions <- ${JSON.stringify(spans)};\n${policy}${controller}`);
 }
 
 let rng = initialSeed;
@@ -111,38 +127,6 @@ function mutate(parent) {
   return {keys, changes};
 }
 const digest = (keys) => createHash('sha256').update(Buffer.from(keys.buffer)).digest('hex');
-
-function evaluate(lines) {
-  let best = [0, 0, 0, -frames], result = null;
-  let previousCount = 0, tutorialHits = 0;
-  for (const line of lines) {
-    const match = /^AUTOPLAY_OBSERVATION (\d+) (\S+) (-?\d+) (\d+) (-?\d+) (-?\d+)$/.exec(line);
-    if (!match) continue;
-    const [, n, event, stage, count, enemy, player] = match;
-    const frame = Number(n), tutorial = event.startsWith('tutorial_');
-    if (tutorial) tutorialHits += Math.max(0, Number(count) - previousCount);
-    previousCount = Number(count);
-    const ending = event.startsWith('ending/');
-    const boss = /_stage(\d+)/.exec(event);
-    const rank = ending ? 10000 : boss ? 100 + Number(boss[1]) * 2 + Number(event.includes('_win'))
-      : tutorial && event.endsWith('_end') ? 90 : tutorial ? 10 : 1;
-    const reached = target.startsWith('tutorial:') ? tutorialHits >= Number(target.slice(9))
-      : event === target || (target === 'ending/flandre' && /^ending\/flandre[ABC]$/.test(event));
-    const detail = tutorial ? tutorialHits : Number(enemy) >= 0 ? -Number(enemy) : -1000000;
-    const score = [Number(reached), rank, detail, -frame];
-    if (better(score, best)) {
-      best = score;
-      result = {frame, event, stage: Number(stage), tutorialHits, enemyLife: Number(enemy), playerLife: Number(player)};
-    }
-  }
-  return {score: best, result, reached: best[0] === 1};
-}
-function better(a, b) {
-  for (let i = 0; i < a.length; ++i) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return false;
-}
 
 async function run(command, args, logFile, echo = false) {
   const lines = [];
@@ -195,7 +179,13 @@ for (let i = 0; i <= trials; ++i) {
   const location = join(out, 'attempts', String(i).padStart(4, '0'));
   mkdirSync(location);
   let candidate = {keys: startingKeys, changes: []};
-  if (i) {
+  if (i && opts.defensive) {
+    const presets = [[84, 16, 22, 22], [106, 18, 30, 31], [126, 19, 28, 33]];
+    const spacing = presets[i - 1] ?? (best.knobs ?? presets[i % presets.length]).slice(0, 4).map((value, slot) =>
+      Math.max([48, 8, 12, 5][slot], value + random(13) - 6));
+    const knobs = [...spacing, ...(model ?? [])];
+    candidate = {keys: startingKeys, changes: [], knobs};
+  } else if (i) {
     let attempt = 0;
     do { candidate = mutate(best); }
     while (seen.has(digest(candidate.keys)) && ++attempt < 100);
@@ -204,15 +194,15 @@ for (let i = 0; i <= trials; ++i) {
     seen.add(hash);
   }
   const agent = join(location, 'policy.nut');
-  makeAgent(candidate.keys, agent);
+  makeAgent(candidate.keys, agent, candidate.knobs);
   const game = join(location, 'game');
   const attemptLog = join(location, 'run.log');
   const attempt = await browserRun(['--agent', agent, '--saves', startingSaves, '--out', game], attemptLog);
   if (attempt.code !== 0 && !best) throw Error(`Starting episode failed. See ${attemptLog}`);
-  const evaluation = attempt.code === 0 ? evaluate(attempt.lines) : null;
+  const evaluation = attempt.code === 0 ? evaluate(attempt.lines, {target, maxKnockdowns}) : null;
   const kept = evaluation !== null && (!best || better(evaluation.score, best.score));
-  if (kept) best = {...evaluation, index: i, keys: candidate.keys, agent, game};
-  const row = {index: i, changes: candidate.changes, kept, evaluation, exitCode: attempt.code};
+  if (kept) best = {...evaluation, index: i, keys: candidate.keys, knobs: candidate.knobs, agent, game};
+  const row = {index: i, changes: candidate.changes, knobs: candidate.knobs, kept, evaluation, exitCode: attempt.code};
   history.push(row);
   writeFileSync(join(out, 'history.json'), JSON.stringify(history, null, 2) + '\n');
   console.log(JSON.stringify(row));
@@ -226,7 +216,7 @@ const a = await browserRun(['--agent', best.agent, '--saves', originalSaves, '--
 if (a.code !== 0) throw Error('Best candidate failed during verification. See verified-agent.log');
 const input = join(first, 'input.txt'), saves = join(first, 'saves');
 if (!readFileSync(input).equals(readFileSync(join(best.game, 'input.txt'))) ||
-    JSON.stringify(evaluate(a.lines)) !== JSON.stringify({score: best.score, result: best.result, reached: best.reached})) {
+    JSON.stringify(evaluate(a.lines, {target, maxKnockdowns})) !== JSON.stringify({score: best.score, result: best.result, reached: best.reached})) {
   throw Error('Best candidate changed its input or outcome during verification');
 }
 const b = await browserRun(['--input', input, '--saves', saves, '--out', second, '--trace'], join(out, 'verified-input.log'));
@@ -238,7 +228,7 @@ mkdirSync(join(sample, 'saves'), {recursive: true});
 copyFileSync(input, join(sample, 'input.txt'));
 for (const name of ['save.dat', 'system.dat']) copyFileSync(join(saves, name), join(sample, 'saves', name));
 const summary = {target, character: opts.character, frames, trials: history.length - 1, from, to, seed: initialSeed,
-  seedPrefix, focus, edits,
+  seedPrefix, focus, edits, maxKnockdowns, knobs: best.knobs,
   selectedTrial: best.index, result: best.result, reachedTarget: best.reached, changedFromSeed: best.index > 0,
   comparison: compare.lines.find(line => line.startsWith('identical: '))};
 writeFileSync(join(sample, 'result.json'), JSON.stringify(summary, null, 2) + '\n');

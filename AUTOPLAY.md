@@ -138,6 +138,12 @@ node tools/autoplay/train_web_autoplay.mjs @common --seed-replay share/story-mar
 - `history.json` 记录各次试跑与分数。训练结束后重新用获选的 agent 录制，再仅用按键回放一次，脚本 trace 必须逐条一致。改良路线达到指定目标且通过对照才导出到 `sample/`。其余已通过对照的最佳路线保留在 `best-partial/`。两者均附有 `result.json`，其中 `reachedTarget` 是本轮指定目标的结果。
 - Windows 可以加 `--windows-recorder C:/录制器/th175rec.exe`。找到达标的改良路线后，它会从隔离的原版游戏副本生成 `original/sample.rpy`，再用原版回放核对同步检查，并保存原版与宿主的对照结果。也可对已有的 `sample/` 单独运行 `tools/autoplay/export_windows_sample.mjs`。安装目录和起始存档只用于读取。
 
+### 减少倒地
+
+`--defensive` 从 `--from` 指定的帧开始，按自机、敌人和附近弹体的位置与速度选动作。之前的输入保持一致，便于从同一个关卡比较路线。通关样本按倒地、续关、受击、失血和耗时排序。倒地以战斗中生命值降到零为准，续关计数也用于补计未采到零血的情况。`--max-knockdowns N` 可设硬上限，例如设为 0 时只有零倒地达标路线可进入 `sample/`。
+
+`--collect-risk` 可在基线路线的日志里记录实际受击和预测弹道。`calibrate_dodge_gpu.mjs --observations <run.log> --out <model.json>` 使用 Chromium WebGPU 批量拟合闪避阈值，再用留出的帧评估。`--defensive --dodge-model <model.json>` 可以用该模型参加试跑。最终选路仍以实际通关和倒地计数为准。
+
 ## 接口需求
 
 - 音乐室需要 `_audio_enable_analyze` 和 `_audio_get_freqamount`。进入音乐室时实测首先缺失 `_audio_enable_analyze`。

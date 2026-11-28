@@ -38,16 +38,19 @@ for (const name of ['game.exe', 'data.cga', 'data.cgb', 'steam_api.dll']) {
 for (const name of ['save.dat', 'system.dat']) copyFileSync(join(sample, 'saves', name), join(sandbox, name));
 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:TH175REC_|SteamAppId$|SteamGameId$)/i.test(key)));
-Object.assign(env, {SteamAppId: '1440500', SteamGameId: '1440500', TH175REC_LIQUID_FRAME_SYNC: '1'});
+Object.assign(env, {SteamAppId: '1440500', SteamGameId: '1440500'});
+// The saved .rpy supplies its liquid results during normal playback.
+const recordingEnv = {...env, TH175REC_LIQUID_FRAME_SYNC: '1'};
 const args = ['--batch', '--game-dir', sandbox, '--frames', String(frames)];
 const rectrace = fileURLToPath(new URL('../rectrace.py', import.meta.url));
-function run(command, parameters, log) {
-  const done = spawnSync(command, parameters, {cwd: sandbox, env, windowsHide: true, encoding: 'utf8'});
+function run(command, parameters, log, childEnv = env) {
+  const done = spawnSync(command, parameters, {cwd: sandbox, env: childEnv, windowsHide: true, encoding: 'utf8'});
   if (done.error) throw done.error;
   writeFileSync(log, done.stdout + done.stderr);
   return done.status;
 }
-if (run(recorder, [...args, '--trace', first, '--input', input, '--record', replay], join(out, 'recording.txt')) !== 0) {
+if (run(recorder, [...args, '--trace', first, '--input', input, '--record', replay],
+  join(out, 'recording.txt'), recordingEnv) !== 0) {
   throw Error('Windows recording failed. See recording.txt');
 }
 const recorded = readFileSync(join(first, 'status.txt'), 'utf8');
