@@ -123,6 +123,21 @@ py -I tools/rectrace.py compare work/autoplay/menus-a/trace.bin work/autoplay/me
 - `story_route.nut` 默认演示魔理沙的故事流程。`--profile kanako` 等角色名可换人，`--profile pause` 遍历暂停流程，`--profile challenge` 尝试启动挑战。角色与挑战都取决于起始存档。Linux 宿主可先在 agent 副本的首行加 `autoplay_profile <- "kanako";` 等配置，再用原有 `--autoplay` 加载。
 - 已验收的样本和帧数见 [recordings](recordings/)。目前的严格对照在同一个 Wasm 宿主内完成。Windows 原版对照可直接使用各样本的按键与存档，参照 [原版录制流程](notes/22-port-trace.md#在宿主上录在原版上对照)。
 
+### 自动练习
+
+`train_web_autoplay.mjs` 每轮都从同一份起始存档运行。它改动指定帧区间内的移动、攻击、擦弹和吸水组合（默认键位为方向键、X、Z、C），读取故事事件、教程计数和战斗状态给尝试评分，再从表现更好的按键继续探索。训练可以从内置 agent、上轮的 `input.txt` 或已有的键盘录像起步。已有录像提供普通按键，游戏状态和同步结果由每次新运行重新计算。每次训练生成的按键和评分留在本地输出目录。
+
+```powershell
+$common = @('--game', 'D:/Steam/steamapps/common/th175', '--saves', 'recordings/story-marisa-1/saves')
+node tools/autoplay/train_web_autoplay.mjs @common --seed-replay share/story-marisa-1/story-marisa-1.rpy --out work/autoplay/practice-marisa --frames 5100 --from 3920 --to 4233 --target tutorial:1 --trials 4 --seed 5
+```
+
+- `--from` 和 `--to` 限制允许改动的帧段（含起点）。`--seed-prefix N` 只保留种子在第 N 帧前的按键。从上一轮继续练习时，用 `--seed-input` 加载它输出的 `input.txt`，为新一轮指定输出目录和随机种子。
+- 长路线可以用 `--focus N` 把变动集中在当前最佳路线卡住的附近，用 `--edits N` 让一次尝试可以改动多个动作段。
+- 默认训练目标是当前角色的结局事件，例如 `ending/marisa`。`--target marisa_stage1` 可以先练进第一关，`--target tutorial:3` 可以先练教程计数。长路线宜按可实测的检查点推进。
+- `history.json` 记录各次试跑与分数。训练结束后重新用获选的 agent 录制，再仅用按键回放一次，脚本 trace 必须逐条一致。改良路线达到指定目标且通过对照才导出到 `sample/`。其余已通过对照的最佳路线保留在 `best-partial/`。两者均附有 `result.json`，其中 `reachedTarget` 是本轮指定目标的结果。
+- Windows 可以加 `--windows-recorder C:/录制器/th175rec.exe`。找到达标的改良路线后，它会从隔离的原版游戏副本生成 `original/sample.rpy`，再用原版回放核对同步检查，并保存原版与宿主的对照结果。也可对已有的 `sample/` 单独运行 `tools/autoplay/export_windows_sample.mjs`。安装目录和起始存档只用于读取。
+
 ## 接口需求
 
 - 音乐室需要 `_audio_enable_analyze` 和 `_audio_get_freqamount`。进入音乐室时实测首先缺失 `_audio_enable_analyze`。
