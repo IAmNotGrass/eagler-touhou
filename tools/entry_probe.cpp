@@ -81,6 +81,33 @@ struct Host {
     std::shared_ptr<ProbeGL::Shader> default_shaders[3];
     std::shared_ptr<ProbeGL::Shader> balloon_shader;
     std::map<std::string,std::shared_ptr<ProbeSDL::Image>> plang_images;   // plang faces and balloons (resource cache on)
+    // --record-input PATH: the keys the game read each frame, written as
+    // "<frame> <key> <hold>" lines, the format of tools/run_recorder.py --input
+    // and of the host's --replay: the key is down for frames [frame, frame+hold).
+    // UNFOCUS covers the frames the window was not in front (no key reads down).
+    // A line is written when its key goes up; keys still down are closed at exit.
+    struct InputLog {
+        FILE *file=nullptr;unsigned start[257]={},last=0;bool down[257]={};
+        static const std::vector<int> &keys(){   // what the live keyboard path can read (key_query)
+            static const std::vector<int> k=[]{std::vector<int> v={8,13,27,32,37,38,39,40};for(int c=65;c<=90;++c)v.push_back(c);v.push_back(0x100);return v;}();
+            return k;}
+        void line(unsigned from,int key,unsigned hold){
+            if(key==0x100)fprintf(file,"%u UNFOCUS %u\n",from,hold);else fprintf(file,"%u 0x%02x %u\n",from,key,hold);fflush(file);}
+        template<class Down> void sample(unsigned frame,Down is_down){
+            for(int key:keys()){bool d=is_down(key);
+                if(d && !down[key]){down[key]=true;start[key]=frame;}
+                else if(!d && down[key]){down[key]=false;line(start[key],key,frame-start[key]);}}
+            last=frame;}
+        ~InputLog(){close();}
+        void close(){if(!file)return;for(int key:keys())if(down[key]){down[key]=false;line(start[key],key,last-start[key]+1);}
+            fprintf(file,"# end after frame %u\n",last);fclose(file);file=nullptr;}
+    } input_log;
+    // --autoplay PATH: a Squirrel agent that plays. It runs on its own thread of the
+    // game VM, in its own table (it reads the game through the root table, `::`);
+    // frame(n) returns the keys held on frame n (VK integers or key names), which
+    // replace the keyboard. Tracing is off while it runs (no records, no object ids),
+    // so its recorded keys replay into the same trace without it.
+    std::string autoplay_path;HSQOBJECT agent_thread,agent_env;HSQUIRRELVM agent_vm=nullptr;bool agent_keys[256]={};
 #endif
 };
 
@@ -1586,6 +1613,7 @@ static bool key_query(Host &h,int key,bool focused){
         return (queries.read((unsigned)key,replay.frame)&0x8000)!=0;
     }
     if(replay.replay)return !replay.unfocused && key>=0 && key<256 && replay.held[key];
+    if(h.agent_vm)return focused && key>=0 && key<256 && h.agent_keys[key];
     int length=0;const bool *keys=SDL_GetKeyboardState(&length);
     SDL_Scancode scan=SDL_SCANCODE_UNKNOWN;
     if(key>=65 && key<=90)scan=(SDL_Scancode)(SDL_SCANCODE_A+key-65);
@@ -1608,19 +1636,55 @@ static SQInteger input_asyncstate(HSQUIRRELVM v){
     if(key==1 || key==2 || key==4 || key==0xd8 || key==0xd9)return sq_throwerror(v,"_input_get_asyncstate for mouse buttons is not implemented");
     sq_pushbool(v,h.input_focused && key_query(h,(int)key,h.input_focused));return 1;
 }
+// --autoplay: the agent's code is not the game's, so the trace is switched off
+// around it (natives it calls leave no records and take no ids).
+struct TraceOff {bool was;TraceOff():was(th175_trace::state().on){th175_trace::state().on=false;}~TraceOff(){th175_trace::state().on=was;}};
+static void agent_load(HSQUIRRELVM v){
+    auto &h=host(v);TraceOff off;
+    std::ifstream input(h.autoplay_path,std::ios::binary);if(!input)throw std::runtime_error("cannot read autoplay agent "+h.autoplay_path);
+    std::string source((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    HSQUIRRELVM t=sq_newthread(v,1024);sq_getstackobj(v,-1,&h.agent_thread);sq_addref(v,&h.agent_thread);sq_pop(v,1);
+    if(SQ_FAILED(sq_compilebuffer(t,source.c_str(),(SQInteger)source.size(),h.autoplay_path.c_str(),SQTrue)))throw std::runtime_error("autoplay agent does not compile");
+    sq_newtable(t);sq_getstackobj(t,-1,&h.agent_env);sq_addref(t,&h.agent_env);
+    if(SQ_FAILED(sq_call(t,1,SQFalse,SQTrue)))throw std::runtime_error("autoplay agent failed while loading");
+    sq_settop(t,0);h.agent_vm=t;printf("AUTOPLAY agent %s\n",h.autoplay_path.c_str());
+}
+static void agent_frame(HSQUIRRELVM v,unsigned frame){
+    auto &h=host(v);TraceOff off;HSQUIRRELVM t=h.agent_vm;
+    sq_pushobject(t,h.agent_env);sq_pushstring(t,"frame",-1);
+    if(SQ_FAILED(sq_get(t,-2))){sq_settop(t,0);throw std::runtime_error("autoplay agent has no frame(n)");}
+    sq_pushobject(t,h.agent_env);sq_pushinteger(t,(SQInteger)frame);
+    if(SQ_FAILED(sq_call(t,2,SQTrue,SQTrue))){sq_settop(t,0);throw std::runtime_error("autoplay agent frame() failed");}
+    memset(h.agent_keys,0,sizeof h.agent_keys);
+    if(sq_gettype(t,-1)==OT_ARRAY){
+        for(SQInteger i=0,n=sq_getsize(t,-1);i<n;++i){sq_pushinteger(t,i);if(SQ_FAILED(sq_get(t,-2)))continue;
+            if(sq_gettype(t,-1)==OT_INTEGER){SQInteger k=0;sq_getinteger(t,-1,&k);if(k>0 && k<256)h.agent_keys[k]=true;}
+            else if(sq_gettype(t,-1)==OT_STRING){const SQChar *name=nullptr;sq_getstring(t,-1,&name);unsigned k=name?th175_trace::key_code(name):0;if(k>0 && k<256)h.agent_keys[k]=true;}
+            sq_pop(t,1);}
+    }else if(sq_gettype(t,-1)!=OT_NULL){sq_settop(t,0);throw std::runtime_error("autoplay agent frame() must return an array of keys or null");}
+    sq_settop(t,0);
+}
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.space.frame();
     if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
     h.liquid.frame();
     h.sdl->poll();bool focused=SDL_GetKeyboardFocus()!=nullptr;
     auto &replay=th175_trace::state();bool downs[32]={};
+    // The agent plays instead of the keyboard, with the window counted as in front.
+    if(!h.autoplay_path.empty() && !replay.replay){if(!h.agent_vm)agent_load(v);agent_frame(v,replay.frame);focused=true;}
     auto &queries=replay.key_queries;
     if(queries.enabled){
         focused=queries.read(th175_trace::KeyQueries::focus,replay.frame)!=0;
         // The original checks the foreground window a second time on the parent-window path.
         if(!focused)queries.read(th175_trace::KeyQueries::focus,replay.frame);
     }
+    // A key-script replay (no exact K samples) decides focus itself, as the
+    // recorder's --input does: in front unless an UNFOCUS line covers the frame.
+    else if(replay.replay)focused=!replay.unfocused;
     h.input_focused=focused;   // input.avs 0130ca34, read again by _input_get_asyncstate
+    // Exact replays are not re-recorded: an extra query would advance their samples.
+    if(h.input_log.file && !queries.enabled)
+        h.input_log.sample(replay.frame,[&](int key){return key==0x100?!focused:key_query(h,key,focused);});
     // Every binding is queried, even after one is down (the original reads them all).
     for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
     // The keys are still queried (the recorded query order depends on it), then dropped.
@@ -2098,6 +2162,12 @@ int main(int argc,char **argv) {
         else if(option=="--trace-frame" && i+2<argc){trace_frame=(unsigned)std::stoul(argv[++i]);trace_prefix=argv[++i];}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
         else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
+#ifdef TH175_SDL
+        else if(option=="--autoplay" && i+1<argc)h.autoplay_path=argv[++i];
+        else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");
+            if(!h.input_log.file){fprintf(stderr,"cannot write input log %s\n",path.c_str());close_vm(v);return 2;}
+            fprintf(h.input_log.file,"# th175 host input: <frame> <key> <hold>, frames as tools/run_recorder.py --input counts them\n");}
+#endif
         else if(option=="--capture-frames" && i+1<argc){
             std::string spec=argv[++i];size_t at=0;
             while(at<spec.size()){

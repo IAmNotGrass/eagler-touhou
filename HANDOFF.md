@@ -452,5 +452,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 画面对照第三轮（2026-11-28）：录制器截图改为请求帧之后的第一次 Present，reimu-2 每 600 帧截一张（156 张），宿主一次跑完整局、每帧截 −6..+2，`tools/capture_match.c` 批量找最接近的一帧并写出三联图。开场标志是 24 位 RGB PNG，宿主建的纹理 alpha 读成 0，改为所有 PNG 转 RGBA。注音用 textbox 的第二套样式，字体名"ＭＳ ゴシック"不存在，font_ft 回退到 default.fnt，宿主原来用了正文的字体。plang 的气泡和立绘按 PLangVM 的 prepare（焦点偏移、亮度缓动）和 draw（立绘、9 宫格气泡、黑色轮廓、尾巴、`balloon.fx` 叠纸纹）实现，命令处理里的 DefineImage/SetImage（"_r" 镜像文件）、Balloon 规格、SetFocus（移到最后画）都按原版；对话帧与原版逐像素相同。宿主找纹理槽改为 "Combined" 后的第一个数字（`balloon.fx` 的纹理叫 t0/t1）。tilemap 的 Frameset 图块原版也只画第 0 帧，不用改。剩下的差异见第 28 篇：紫色烟雾等着色器把 float 的位当 int 读，sin 的参数约 10⁸，结果取决于 GPU；标题球体和火球的纹路疑为着色器超越函数的 GPU 精度差，未排除 ripple。
 
+宿主录像（2026-11-28）：`run_entry_probe.py --title --record` 在宿主上玩时记下按键（`input.txt`，录制器 `--input` 的按键脚本格式）和起始存档（`saves/`），并按对照配置运行；原版 `run_recorder.py --input … --saves …` 回放同一份按键得到基准。宿主记下再回放逐条相同，原版回放宿主记下的按键与宿主 trace 一致。按键脚本回放时的前台状态改为由脚本决定（与录制器相同），human-3 仍一致。见第 22 篇。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 

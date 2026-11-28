@@ -50,7 +50,8 @@ python3 -I tools/run_port_oracle.py <名称>
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
 3. ~~内存~~ 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB，过程中稳定在 450–560 MiB；网页版 wasm 堆峰值 382 MiB（原来超过 1 GB 失败）。剩下的主要是纹理，与原版开着的资源缓存一致。
 4. ~~A 的其余各项~~ 完成（第 28 篇第三轮）：开场标志、注音、plang 气泡与立绘已与原版逐像素一致，tilemap 的 Frameset 图块原版本来就只画第 0 帧。截图对照剩下的见第 28 篇"剩下的差异"：紫色烟雾等 `int frame` 着色器的大参数 sin（GPU 相关，不算宿主错误）；标题球体、火球等的细小纹路，疑为 `sphere.fx` 等超越函数在两条 GPU 路径上的精度差，未排除 ripple。
-5. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
+5. 宿主录像（第 22 篇"在宿主上录、在原版上对照"）：`run_entry_probe.py --title --record` 记下宿主上玩的按键和起始存档，原版用 `run_recorder.py --input … --saves …` 回放得到基准再对照。人玩的和 autoplay 程序生成的按键脚本都走这条路。autoplay 的任务说明见 `AUTOPLAY.md`（宿主 `--autoplay agent.nut` 接口已加）；建议跑在宿主上（比实时快、能直接读脚本状态），目标是覆盖面（其他角色、free battle、挑战、音乐室、设置、各角色结局），放在单独的目录，不改 `probe_*.hpp` / `entry_probe.cpp`。
+6. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
 ### A. 主线：沿对照顺序补实现
 

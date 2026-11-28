@@ -216,8 +216,13 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
     // Copy: the native may register natives and reallocate s.natives.
     const SQFUNCTION fn = s.natives[i].fn;
     SQInteger top = sq_gettop(v);
-    u8(TAG_NCALL); u16((unsigned)i); u8((unsigned)s.depth); u8((unsigned)top);
-    for (SQInteger k = 1; k <= top && k <= 32; ++k) value(v, k);
+    // Off only while the host runs code of its own in the VM (an --autoplay agent):
+    // its native calls leave no records and take no object ids.
+    const bool record = s.on;
+    if (record) {
+        u8(TAG_NCALL); u16((unsigned)i); u8((unsigned)s.depth); u8((unsigned)top);
+        for (SQInteger k = 1; k <= top && k <= 32; ++k) value(v, k);
+    }
     ++s.depth;
     SQInteger r = fn(v);
     --s.depth;
@@ -242,8 +247,10 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
     }
     if (flags & NF_RESOURCE) ++s.resource_requests;
     if (flags & NF_LOADCLEAR) s.resource_requests = 0;
-    u8(TAG_NRET); u16((unsigned)i); u32((unsigned)r);
-    if (r == 1) value(v, -1);
+    if (record) {
+        u8(TAG_NRET); u16((unsigned)i); u32((unsigned)r);
+        if (r == 1) value(v, -1);
+    }
     return r;
 }
 

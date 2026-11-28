@@ -239,6 +239,31 @@ python3 -I tools/run_entry_probe.py --mode sdl --main --frames 9005 --replay wor
 python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/port/human-3/trace.bin --port
 ```
 
+## 在宿主上录、在原版上对照
+
+宿主可以记下游玩时的按键，交给原版回放，用来对照宿主上实际玩过的内容（人玩或 autoplay 程序）。
+
+```bash
+# 宿主上玩并录下（窗口按对照配置 1920×1080；关窗口结束）
+python3 -I tools/run_entry_probe.py --title --record            # 默认 work/recordings/<时间>/
+# 原版回放同一份按键，得到基准（固定液体调度，记 vspace 内存）
+python3 -I tools/run_recorder.py <名字> --input work/recordings/<时间>/input.txt --saves work/recordings/<时间>/saves \
+  --no-record --liquid-frame-sync --vspace-log --frames <帧数>
+# 宿主带那次的 vspace 记录回放，对照
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames <帧数> --replay work/recordings/<时间>/input.txt \
+  --saves-from work/recordings/<时间>/saves --trace work/port/<名字>.bin --no-liquid-streams \
+  --vspace-memory work/oracle/runs/<名字>/vspace-memory.bin --timeout 14400
+python3 -I tools/rectrace.py compare work/oracle/runs/<名字>/trace.bin work/port/<名字>.bin --port
+```
+
+- `--record [DIR]`：开始前把当前存档（`work/entry-probe/userdata`）复制到 `DIR/saves`，按键写进 `DIR/input.txt`，并按对照配置运行（带 trace，默认写到 `/dev/null`）：时间、帧率、音频位置都按录制器的固定值给，否则同样的按键在原版里会走出不同的局面。对照配置跑一局约 220 帧/秒，实时游玩够用。
+- `--record-input PATH`（宿主 `entry_probe`）：每帧记下游戏读到的按键，格式就是 `run_recorder.py --input` 和宿主 `--replay` 的按键脚本（`<帧号> <按键> <按住帧数>`，按住的是 [帧号, 帧号+帧数)；窗口不在前台的帧记为 `UNFOCUS`）。按键松开时写一行，结束时补上还按着的。精确回放（带 K 行的录像）不再记录：多查一次按键会打乱它的样本。
+- 按键脚本回放（没有 K 行）时，宿主的"窗口在前台"改为由脚本决定（没有 UNFOCUS 就在前台），与录制器的 `--input` 相同；原来取的是宿主窗口的实际焦点。human-3 仍全部一致。
+- `run_recorder.py --saves DIR`：原版从这份存档开始，而不是 `work/oracle/fixture`。
+- `--autoplay agent.nut`：Squirrel 写的自动游玩程序（`AUTOPLAY.md`）。宿主在游戏 VM 上为它开一个线程、给它一张自己的表，每帧在读按键之前调用它的 `frame(n)`，返回的键代替键盘。它运行时 trace 关闭（`th175_trace` 的原生调用在 trace 关闭时不再记录，不占对象编号），所以它录下的按键不带它回放，trace 逐条相同：`tools/autoplay/example_mash.nut` 跑 6,000 帧，5,127,151 条 identical。
+
+验证：宿主回放 `story-mash`（4,000 帧）同时记录，再回放记下的按键，两份 trace 逐条相同（3,363,154 条）；原版用 `--input` 回放这份记下的按键，与宿主的 trace 一致（3,282,319 条，原版多出最后一帧的帧号）。
+
 ## 下一步
 
 1. 换下一份录像（PLAN 的 B 项）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。

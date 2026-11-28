@@ -65,6 +65,8 @@ def main():
     ap.add_argument('label')
     ap.add_argument('--frames', type=int, default=0, help='terminate after N frames (0 = run until closed)')
     ap.add_argument('--input', type=Path, help='synthetic key script: "<frame> <key> [hold]" per line')
+    ap.add_argument('--saves', type=Path, help='start from the save.dat/system.dat in this folder instead of work/oracle/fixture '
+                    '(e.g. the saves/ of a host recording, run_entry_probe.py --record)')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     ap.add_argument('--play', type=Path, help='play back a .th175r replay')
     ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
@@ -98,7 +100,7 @@ def main():
             sys.exit(f'missing {BUILD / name}; run tools/build_recorder.py first')
 
     game_dir = ORACLE / 'game'
-    prepare(game_dir, ORACLE / 'fixture')
+    prepare(game_dir, args.saves.resolve() if args.saves else ORACLE / 'fixture')
     run_dir = ORACLE / 'runs' / args.label
     if run_dir.exists():
         shutil.rmtree(run_dir)

@@ -7,6 +7,7 @@ textures, shaders, text, audio and a deferred Canvas queue. --title opens that
 prototype until the window is closed. Gameplay remains in progress; the browser build is handled by build_web_probe.py.
 """
 import argparse
+import time
 import atexit
 import fcntl
 import shutil
@@ -116,6 +117,11 @@ def main():
     parser.add_argument('--capture-dir',type=Path,help='folder for --capture-frames (frame-NNNNNN.png)')
     parser.add_argument('--vspace-memory',type=Path,help='recorder vspace-memory.bin: start new vspace entities with the bounds the original had (notes/24)')
     parser.add_argument('--saves-from',type=Path,help='start from these save.dat/system.dat in a fresh userdata dir (e.g. work/oracle/fixture)')
+    parser.add_argument('--record-input',type=Path,help='write the keys the game read as a key script ("<frame> <key> <hold>", tools/run_recorder.py --input format)')
+    parser.add_argument('--autoplay',type=Path,help='a Squirrel agent whose frame(n) returns the keys to hold (AUTOPLAY.md); replaces the keyboard')
+    parser.add_argument('--record',nargs='?',type=Path,const=Path(''),metavar='DIR',
+        help='record a session for oracle comparison (default work/recordings/<time>): the starting saves go to DIR/saves, '
+             'the keys to DIR/input.txt, and the run uses the oracle configuration (traced; --trace defaults to /dev/null)')
     args = parser.parse_args()
     if args.title:
         args.mode='sdl';args.main=True;args.show_window=True
@@ -143,6 +149,17 @@ def main():
             for name in ('save.dat','system.dat'):
                 if (args.saves_from/name).exists():shutil.copy2(args.saves_from/name,user_data/name)
         user_data.mkdir(exist_ok=True)
+        record_dir=None
+        if args.record is not None:
+            # The oracle configuration is the traced one: clocks, frame rates and audio
+            # positions are pinned as in the recorder, so the original replays the keys
+            # into the same game.
+            record_dir=(args.record if str(args.record) else project/'work/recordings'/time.strftime('%Y%m%d-%H%M%S')).resolve()
+            (record_dir/'saves').mkdir(parents=True,exist_ok=True)
+            for name in ('save.dat','system.dat'):
+                if (user_data/name).exists():shutil.copy2(user_data/name,record_dir/'saves'/name)
+            args.record_input=record_dir/'input.txt'
+            if not args.trace:args.trace=Path('/dev/null')
         command = [str(binary),str(mounts),args.entry]
         if args.mode != 'filesystem':command.append('--' + args.mode)
         command += ['--user-data',str(user_data)]
@@ -167,6 +184,8 @@ def main():
         if args.no_liquid_streams:command+=['--no-liquid-streams']
         if args.liquid_diagnostic:command+=['--liquid-diagnostic',str(Path(args.liquid_diagnostic[0]).resolve()),args.liquid_diagnostic[1]]
         if args.vspace_memory:command+=['--vspace-memory',str(args.vspace_memory.resolve())]
+        if args.autoplay:command+=['--autoplay',str(args.autoplay.resolve())]
+        if args.record_input:args.record_input.parent.mkdir(parents=True,exist_ok=True);command+=['--record-input',str(args.record_input.resolve())]
         if args.capture_frames:
             if not args.capture_dir:parser.error('--capture-frames needs --capture-dir')
             args.capture_dir.mkdir(parents=True,exist_ok=True)
@@ -178,7 +197,9 @@ def main():
             if args.headless:
                 env.update(SDL_VIDEO_DRIVER='dummy',SDL_AUDIO_DRIVER='dummy',SDL_RENDER_DRIVER='software')
         print(f'Probe mode={args.mode}; {count} mounted hashes; userdata={user_data}',flush=True)
-        return subprocess.run(command,timeout=args.timeout if args.timeout is not None else None if args.title else 20,env=env).returncode
+        returncode=subprocess.run(command,timeout=args.timeout if args.timeout is not None else None if args.title else 20,env=env).returncode
+        if record_dir:print(f'RECORDED {record_dir} (input.txt, saves/): replay with --replay {record_dir/"input.txt"} --saves-from {record_dir/"saves"} --trace FILE',flush=True)
+        return returncode
     except subprocess.TimeoutExpired:
         print('Probe reached the execution time limit',file=sys.stderr)
         return 124
