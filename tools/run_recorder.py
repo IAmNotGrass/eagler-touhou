@@ -81,6 +81,8 @@ def main():
                     help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
     ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'),
                     help='with --vspace-log: also record every collision lookup in frames FROM..TO')
+    ap.add_argument('--capture', metavar='FRAMES',
+                    help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
                          '(the game then runs but never presents a frame on this machine)')
@@ -111,6 +113,8 @@ def main():
         env['TH175REC_VSPACE_LOG'] = '1'
     if args.vspace_queries:
         env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
+    if args.capture:
+        env['TH175REC_CAPTURE'] = args.capture
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),

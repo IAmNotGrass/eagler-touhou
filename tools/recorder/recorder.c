@@ -1383,7 +1383,7 @@ enum {
     F_QPC, F_QPF, F_GTC, F_GTC64, F_SYSFT, F_SYSFTP, F_LOCALTIME, F_SYSTIME, F_TGT,
     F_GAKS, F_GKS, F_GFW, F_GCP, F_GCI, F_XIGS, F_CREATETHREAD, F_HEAPFREE, F_EXIT, F_TERMINATE, F_MODGPA,
     F_DI8CREATE, F_CREATEFILEW, F_CREATEFILEA, F_DELETEFILEW, F_DELETEFILEA, F_MOVEFILEEXW, F_MOVEFILEA,
-    F_GFAW, F_GFAA, F_GFAEXW, F_COUNT
+    F_GFAW, F_GFAA, F_GFAEXW, F_D3D11CDS, F_COUNT
 };
 static void *real[F_COUNT];
 
@@ -1686,6 +1686,9 @@ static BOOL WINAPI hk_GetFileAttributesExW(LPCWSTR name, int level, void *info) 
 }
 
 /* need: 0 always, 1 only with a save redirect, 2 only with PIN_NODINPUT */
+#include "frame_capture.h"
+
+/* need: 0 always, 1 with a save redirect, 2 with DirectInput hidden, 3 with captures requested */
 static const struct { const char *dll, *name; unsigned f; void *hook; int need; } wrapped[] = {
     {"kernel32.dll", "GetProcAddress", F_MODGPA, (void *)hk_ModGPA, 0},
     {"kernel32.dll", "ExitProcess", F_EXIT, (void *)hk_ExitProcess, 0},
@@ -1717,10 +1720,12 @@ static const struct { const char *dll, *name; unsigned f; void *hook; int need; 
     {"user32.dll", "GetCursorInfo", F_GCI, (void *)hk_GCI, 0},
     {"xinput1_3.dll", (const char *)2, F_XIGS, (void *)hk_XIGS, 0},
     {"dinput8.dll", "DirectInput8Create", F_DI8CREATE, (void *)hk_DI8Create, 2},
+    {"d3d11.dll", "D3D11CreateDeviceAndSwapChain", F_D3D11CDS, (void *)hk_D3D11CreateDeviceAndSwapChain, 3},
 };
 #define NWRAPPED (sizeof wrapped / sizeof wrapped[0])
 static int wrap_wanted(unsigned i) {
-    return wrapped[i].need == 0 || (wrapped[i].need == 1 && save_dir[0]) || (wrapped[i].need == 2 && (pins & PIN_NODINPUT));
+    return wrapped[i].need == 0 || (wrapped[i].need == 1 && save_dir[0]) || (wrapped[i].need == 2 && (pins & PIN_NODINPUT))
+        || (wrapped[i].need == 3 && capture_count);
 }
 
 /* ---------------------------------------------------------------- mapper hooks */
@@ -1875,6 +1880,7 @@ static void finish_impl(int take_lock) {
     if (log_h != INVALID_HANDLE_VALUE) { FlushFileBuffers(log_h); }
     if (liquid_file != INVALID_HANDLE_VALUE) { CloseHandle(liquid_file); liquid_file = INVALID_HANDLE_VALUE; }
     vspace_finish();
+    if (capture_count) logm("capture: %u frames written, %u failed\n", capture_written, capture_failed, 0, 0);
 }
 static void finish(void) { finish_impl(1); }
 
@@ -1909,6 +1915,11 @@ static void init(void) {
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
     vspace_query_from = env_uint("TH175REC_VSPACE_QUERY_FROM", 10, 0);
     vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
+    {
+        char spec[512];
+        DWORD n = GetEnvironmentVariableA("TH175REC_CAPTURE", spec, sizeof spec);
+        if (n && n < sizeof spec) capture_parse(spec);
+    }
     if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);
     capturing = env_path(L"TH175REC_RECORD", record_path, 590);

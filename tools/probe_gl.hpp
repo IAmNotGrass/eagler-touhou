@@ -193,7 +193,21 @@ public:
     using Quad=std::array<std::array<float,4>,4>;
     void draw(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
               const Quad &quad,const std::array<float,4> &color,int blend,int filter) {
-        if(width<=0 || height<=0 || sources.empty() || sources.size()>4)throw std::runtime_error("unsupported canvas output/sampler count");
+        if(sources.empty())throw std::runtime_error("unsupported canvas output/sampler count");
+        std::vector<std::array<float,4>> points(quad.begin(),quad.end());
+        draw_primitive(shader,sources,target,width,height,points,color,blend,filter,GL_TRIANGLE_FAN);
+    }
+    // canvas.line (composition 0f376ff0 kind 2): a two-vertex line list in NDC,
+    // the vertex colour only (the built-in pixel shader is `mov o0, v1`).
+    void draw_line(Shader &shader,SDL_Texture *target,int width,int height,
+                   float x0,float y0,float x1,float y1,const std::array<float,4> &color,int blend) {
+        std::vector<std::array<float,4>> points={{{x0,y0,0,0}},{{x1,y1,0,0}}};
+        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_LINES);
+    }
+private:
+    void draw_primitive(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
+              const std::vector<std::array<float,4>> &points,const std::array<float,4> &color,int blend,int filter,GLenum mode) {
+        if(width<=0 || height<=0 || sources.size()>4)throw std::runtime_error("unsupported canvas output/sampler count");
         if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
         if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
         if(SDL_GetRenderTarget(renderer_)!=target)throw std::runtime_error("canvas SDL target is not selected");
@@ -222,16 +236,17 @@ public:
         if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
             BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}
-        std::array<float,32> vertices;
-        for(size_t i=0;i<4;++i){for(size_t j=0;j<4;++j)vertices[i*8+j]=quad[i][j];
+        std::vector<float> vertices(points.size()*8);
+        for(size_t i=0;i<points.size();++i){for(size_t j=0;j<4;++j)vertices[i*8+j]=points[i][j];
             // SDL target textures store their top row at low GL Y, as static uploads do.
             if(target)vertices[i*8+1]=-vertices[i*8+1];
             for(size_t j=0;j<4;++j)vertices[i*8+4+j]=color[j];}
-        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,sizeof(vertices),vertices.data(),GL_STREAM_DRAW);
+        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
         for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
-        DrawArrays(GL_TRIANGLE_FAN,0,4);
+        DrawArrays(mode,0,(GLsizei)points.size());
         GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
     }
+public:
     void draw(Shader &shader,SDL_Texture *source,SDL_Texture *target,int width,int height,
               const Quad &quad,const std::array<float,4> &color,int blend,int filter){
         draw(shader,std::vector<SDL_Texture*>{source},target,width,height,quad,color,blend,filter);

@@ -1,7 +1,12 @@
 // Single-producer composition queue, reconstructed from the local native Canvas.
 #ifndef TH175_PROBE_CANVAS_HPP
 #define TH175_PROBE_CANVAS_HPP
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -12,7 +17,22 @@
 namespace probe_canvas {
 struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;std::array<float,3> tint={{1,1,1}};
     // Mixed-colour text: one texture per colour, same size and origin as `image`.
-    std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;};
+    std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
+    // The native draws every glyph run at floor(position + run x + offset), so a
+    // fractional position moves glyphs individually. The text is composed again
+    // with that fraction folded in (one cached variant per fraction) and drawn at
+    // the floored position; `render_variant` is set by settext.
+    struct Variant {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;
+        std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;};
+    std::function<Variant(float,float)> render_variant;
+    std::map<std::pair<uint32_t,uint32_t>,Variant> variants;
+    const Variant *variant(float fx,float fy){
+        if((fx==0.0f && fy==0.0f) || !render_variant)return nullptr;
+        uint32_t kx,ky;std::memcpy(&kx,&fx,4);std::memcpy(&ky,&fy,4);auto key=std::make_pair(kx,ky);
+        auto found=variants.find(key);if(found!=variants.end())return &found->second;
+        if(variants.size()>=64)variants.clear();
+        return &variants.emplace(key,render_variant(fx,fy)).first->second;
+    }};
 using TileImages=std::map<uint16_t,std::shared_ptr<ProbeSDL::Image>>;
 struct TileLayer {std::shared_ptr<probe_tilemap::State> map;std::shared_ptr<TileImages> images;size_t index=0;};
 struct Canvas {
@@ -60,7 +80,9 @@ struct Canvas {
 class Engine {
     std::vector<std::shared_ptr<Canvas>> pending_;
     std::vector<std::shared_ptr<ProbeSDL::Image>> retired_;
-    std::shared_ptr<ProbeGL::Shader> builtin_,builtin_font_;
+    std::shared_ptr<ProbeGL::Shader> builtin_,builtin_font_,builtin_line_;
+    // The device blend state: a line sets none and draws with the last image's.
+    int device_blend_=1;
     std::vector<std::shared_ptr<TextResource>> retired_text_;
     std::vector<std::shared_ptr<TileLayer>> retired_tiles_;
     void retire(Canvas::Command &command){if(command.tiles)retired_tiles_.push_back(std::move(command.tiles));if(command.text)retired_text_.push_back(std::move(command.text));if(command.image)retired_.push_back(std::move(command.image));for(auto &image:command.extra)retired_.push_back(std::move(image));command.extra.clear();}
@@ -110,17 +132,35 @@ public:
             SDL_Texture *target=canvas.target?canvas.target->frames.at(0):nullptr;
             if(!SDL_SetRenderTarget(renderer,target))throw std::runtime_error(SDL_GetError());
             if(command.kind==Canvas::Origin){canvas.render_origin=command.transform.translate;return;}
-            if(command.kind==Canvas::Line)return;   // queued like the native; line rasterization is not implemented
-            if(command.kind==Canvas::Clear){
+            if(command.kind==Canvas::Line){
+                // 0f376ff0 kind 2: endpoints to NDC against the logical screen and
+                // the canvas origin (both ints there), single precision; the built-in
+                // pixel shader outputs the vertex colour; the blend is the device's.
+                const auto &l=command.line;
+                float ox=(float)(int)canvas.render_origin[0],oy=(float)(int)canvas.render_origin[1];
+                float sw=(float)screen_width,sh=(float)screen_height;
+                auto nx=[&](float x){float d=x-ox;d=d+d;return d/sw-1.0f;};
+                auto ny=[&](float y){float d=y-oy;d=d+d;return 1.0f-d/sh;};
+                if(!builtin_line_)builtin_line_=backend.gl().compile("#version 330\nin vec4 input_color;out vec4 result;void main(){result=input_color;}");
+                int viewport_width=screen_width,viewport_height=screen_height;
+                if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
+                backend.gl().draw_line(*builtin_line_,target,viewport_width,viewport_height,nx(l[0]),ny(l[1]),nx(l[2]),ny(l[3]),{{l[4],l[5],l[6],l[7]}},device_blend_);
+            }else if(command.kind==Canvas::Clear){
                 if(!SDL_SetRenderDrawColor(renderer,0,0,0,0) || !SDL_RenderClear(renderer))throw std::runtime_error(SDL_GetError());
             }else if(command.kind==Canvas::Draw){
                 auto draw_image=[&](const Canvas::Command &command){
-                auto image=command.text?command.text->image:command.image;if(!image)return;
+                auto image=command.text?command.text->image:command.image;
                 auto transform=command.transform;
-                if(command.text){transform=Transform();transform.translate=command.transform.translate;
+                const TextResource::Variant *variant=nullptr;
+                if(command.text){transform=Transform();
+                    float tx=command.transform.translate[0],ty=command.transform.translate[1],ix=std::floor(tx),iy=std::floor(ty);
+                    variant=command.text->variant(tx-ix,ty-iy);
+                    if(variant)image=variant->image;
+                    transform.translate={{ix,iy}};
                     transform.clipped=command.transform.clipped;transform.clip=command.transform.clip;
-                    transform.translate[0]+=command.text->origin_x;transform.translate[1]+=command.text->origin_y;
+                    transform.translate[0]+=variant?variant->origin_x:command.text->origin_x;transform.translate[1]+=variant?variant->origin_y:command.text->origin_y;
                 }
+                if(!image)return;
                 transform.translate[0]-=canvas.render_origin[0];transform.translate[1]-=canvas.render_origin[1];
                 auto shader=command.shader?command.shader:command.text?font_shader:default_shader;
                 // Native embedded font PS: sample R; min((R-.5)*3.5+.5,1)
@@ -137,15 +177,17 @@ public:
                 // Browser CSS/DPR can resize the window framebuffer independently
                 // of game coordinates. Offscreen targets still keep pixel units.
                 if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
-                if(command.text && !command.text->layers.empty()){
-                    for(auto &layer:command.text->layers){
+                if(command.text && !(variant?variant->layers:command.text->layers).empty()){
+                    for(auto &layer:variant?variant->layers:command.text->layers){
                         auto color=command.color;for(int i=0;i<3;++i)color[i]*=layer.second[i];
                         sources[0]=layer.first->frames.at(0);
+                        device_blend_=command.blend;
                         backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
                     }
                     return;
                 }
                 auto color=command.color;if(command.text)for(int i=0;i<3;++i)color[i]*=command.text->tint[i];
+                device_blend_=command.blend;
                 backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,quad,color,command.blend,canvas.filter);
                 };
                 if(command.tiles){
@@ -164,7 +206,12 @@ public:
             // publish only enqueues; this is the explicit composition render boundary.
             if(!SDL_FlushRenderer(renderer))throw std::runtime_error(SDL_GetError());
             if(!trace_prefix.empty()){
-                printf("TRACE %u canvas=%p target=%p type=%d image=%p\n",trace_index,(void*)&canvas,(void*)target,(int)command.kind,(void*)command.image.get());
+                const auto &t=command.transform;auto *img=command.text?(command.text->image?command.text->image.get():nullptr):command.image.get();
+                printf("TRACE %u canvas=%p target=%p type=%d image=%p size=%dx%d sprite=%d rect=%g,%g,%g,%g frame=%d translate=%g,%g center=%d:%g,%g before=%d:%g,%g rotate=%d:%g after=%d:%g,%g clip=%d blend=%d color=%g,%g,%g,%g text=%d\n",
+                    trace_index,(void*)&canvas,(void*)target,(int)command.kind,(void*)command.image.get(),img?img->width:0,img?img->height:0,(int)command.sprite,
+                    command.sprite_rect[0],command.sprite_rect[1],command.sprite_rect[2],command.sprite_rect[3],command.frame,t.translate[0],t.translate[1],
+                    (int)t.centered,t.center[0],t.center[1],(int)t.scaled_before,t.before[0],t.before[1],(int)t.rotated,t.angle,(int)t.scaled_after,t.after[0],t.after[1],
+                    (int)t.clipped,command.blend,command.color[0],command.color[1],command.color[2],command.color[3],(int)(bool)command.text);
                 backend.capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
             }
         });

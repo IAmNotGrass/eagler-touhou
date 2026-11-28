@@ -98,6 +98,8 @@ def main():
     ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake (recording or playback; notes/27)')
     ap.add_argument('--vspace-log', action='store_true', help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
     ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'), help='with --vspace-log: also record every collision lookup in frames FROM..TO')
+    ap.add_argument('--capture', metavar='FRAMES',
+                    help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
     args = ap.parse_args()
 
@@ -156,6 +158,8 @@ def main():
         env['TH175REC_VSPACE_LOG'] = '1'
     if args.vspace_queries:
         env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
+    if args.capture:
+        env['TH175REC_CAPTURE'] = args.capture
     started = time.time()
     with open(run_dir / 'launcher-stdout.log', 'wb') as log:
         proc = subprocess.Popen([str(game_dir / 'th175rec.exe')] + opts, cwd=game_dir, env=env,

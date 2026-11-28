@@ -52,7 +52,7 @@
 | `_liquid_set_activearea` | x, y, w, h | 截断为整数，x、y 加 margin；动态粒子出了这个区域就被删除 |
 | `_liquid_set_pause` | bool | 暂停时有动态粒子的批次不走步 |
 | `_liquid_get_dynamiccount` / `_liquid_get_staticcount` | — | 粒子计数 |
-| `_liquid_plot` | 两个对象 | 只绘制（宿主暂未实现画面） |
+| `_liquid_plot` | canvas, 图像 | 对每个未删除的动态粒子 `canvas.plot(图像).translate(−宽/2 + 绘制 x − margin, −高/2 + 绘制 y − margin).blend(2, 1.0)`，新的在前（0f422520）；截图对照见第 28 篇 |
 
 参数个数不对时报 "invalid arguments."（两个 clear 没有句号）。初始状态：世界 1920×1080、margin 128、活动区域 (0, 0, 1920, 1080)、需要重建。椭圆判定用 `((y − 中心y) × (h/2)/(w/2))² + (x − 中心x)² ≤ (w/2)²`，比例是原版的写法。
 
@@ -103,5 +103,4 @@ python3 -I tools/rectrace.py compare <原版 trace.bin> <宿主 trace.bin> --por
 
 ## 还没做
 
-- `_liquid_plot` 的绘制：对每个未删除的动态粒子，以绘制位置减 margin 为中心（再按传入图像尺寸的一半偏移）画一次传入的图像（0f422520）。不影响脚本，需要截图对照。
 - 用原版异步调度录下的历史录像（不带固定调度）与宿主在液体出现后会分开（Marisa 第 7,404 帧），这是原版本身的不确定性；对照应使用固定调度基准。

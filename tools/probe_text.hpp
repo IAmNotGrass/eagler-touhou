@@ -82,8 +82,11 @@ inline uint32_t character_key(const std::string &text){
     unsigned char c=text[0];size_t n=c<128?1:c<224?2:c<240?3:4;
     return decode(text.substr(0,n),false).at(0).value;
 }
-inline int ink_position(float logical,float offset,int bearing){
-    volatile float translated=logical+offset;return (int)std::floor(translated)+bearing;
+// composition 0f374440 draws each glyph run at floor(textbox x + run x + offset)
+// (0f39f6c0) plus its bearing; `base` is the fractional part of the textbox
+// position, so the composed texture can be drawn at the floored position.
+inline int ink_position(float logical,float offset,int bearing,float base=0.0f){
+    volatile float translated=base+logical;translated=translated+offset;return (int)std::floor(translated)+bearing;
 }
 struct Options {
     std::string face="ＭＳ ゴシック";
@@ -156,14 +159,17 @@ public:
         Glyph g;g.width=bitmap.width;g.height=bitmap.rows;g.left=slot->bitmap_left;g.top=slot->bitmap_top;
         g.advance=std::max((int)(slot->metrics.horiAdvance/64),g.width);
         g.cell_height=std::max((int)(slot->metrics.vertAdvance/64),g.height);
-        int baseline=(int)face->size->metrics.y_ppem*(face->ascender+face->descender)/face->units_per_EM;
+        // font_ft 07da2c40: y_ppem (size +0xe) * (face +0x48 descender + face +0x4a height)
+        // / units_per_EM, the product unsigned and the division signed. (Not ascender +
+        // descender: that put every glyph too high, 3 px at size 16 in Source Han Serif.)
+        int baseline=(int)((uint32_t)face->size->metrics.y_ppem*(uint32_t)((int)face->descender+(int)face->height))/(int)face->units_per_EM;
         g.offset_y=std::min((int)(slot->metrics.vertAdvance/64),baseline)-slot->bitmap_top;
         g.alpha.resize((size_t)g.width*g.height);
         for(int y=0;y<g.height;++y){const unsigned char *row=bitmap.buffer+(bitmap.pitch<0?(g.height-1-y)*(-bitmap.pitch):y*bitmap.pitch);
             for(int x=0;x<g.width;++x)g.alpha[(size_t)y*g.width+x]=coverage(bitmap.pixel_mode==FT_PIXEL_MODE_MONO?(row[x/8]&(128>>(x%8))?255:0):row[x]);}
         return g;
     }
-    Bitmap render(const std::string &text,const Options &o){
+    Bitmap render(const std::string &text,const Options &o,float base_x=0.0f,float base_y=0.0f){
         if(o.size<1 || o.size>256 || o.weight<100 || o.weight>900 || o.margin<0 || o.margin>128)throw std::runtime_error("invalid textbox raster options");
         auto formatted=colored_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
         // Colour of each decoded codepoint; an escaped \n/\r/\t spans two bytes.
@@ -177,7 +183,8 @@ public:
         struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;};std::vector<Placement> placed;
         // Ruby (0f375460, layout 0f375b10, drawing 0f374440): the ruby runs use their
         // own style, size 8 with the base face and weight 0 (constructor 0f373b30,
-        // never changed by a setter), drawn as normal weight here. Only the first base
+        // never changed by a setter): font_ft thins the outline by (0-400)/100 = -4
+        // (FT_Outline_Embolden, 26.6 units), as screenshots show. Only the first base
         // run carries the ruby; its line gets (int)ruby height + run height + 1.
         struct RubyLayout{size_t first_cp,last_cp,first_glyph=0,last_glyph=0;std::vector<Glyph> glyphs;std::array<float,3> tint;bool placed=false;};
         std::vector<RubyLayout> rubies;
@@ -186,7 +193,7 @@ public:
             for(auto &r:formatted.rubies){RubyLayout l;l.first_cp=l.last_cp=SIZE_MAX;
                 for(size_t ci=0;ci<cp_byte.size();++ci)if(cp_byte[ci]>=r.first && cp_byte[ci]<r.last){if(l.first_cp==SIZE_MAX)l.first_cp=ci;l.last_cp=ci;}
                 if(l.first_cp==SIZE_MAX)throw std::runtime_error("textbox ruby without base text");
-                Options ro=o;ro.size=8;ro.weight=400;
+                Options ro=o;ro.size=8;ro.weight=0;
                 for(auto rc:decode(r.text))l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));
                 if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
                 l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}
@@ -219,7 +226,7 @@ public:
                 auto offset=o.character_offsets.find(p.codepoint);
                 CharacterOffset delta=offset==o.character_offsets.end()?CharacterOffset():offset->second;
                 // Offsets are copied into a run at settext, without changing its layout.
-                p.x=ink_position(logical_x,delta.x,p.glyph.left);p.y=ink_position(logical_y,delta.y,p.glyph.offset_y);
+                p.x=ink_position(logical_x,delta.x,p.glyph.left,base_x);p.y=ink_position(logical_y,delta.y,p.glyph.offset_y,base_y);
                 if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}}
         }
         std::vector<Placement> ruby_placed;
@@ -233,9 +240,9 @@ public:
             if(r0<=step)offset=(n*step-span)*0.5f-(step*0.5f-r0*0.5f);
             else{offset=(total-span)*0.5f;step=r0;}
             float rx=a.lx-offset;
-            int ry=(int)std::floor((double)((a.ly-(float)r.glyphs[0].cell_height)-1.0f));
+            int ry=ink_position((a.ly-(float)r.glyphs[0].cell_height)-1.0f,0.0f,0,base_y);
             for(auto &g:r.glyphs){
-                Placement p{g,(int)std::floor((double)rx)+g.left,ry+g.offset_y,0,r.tint};
+                Placement p{g,ink_position(rx,0.0f,g.left,base_x),ry+g.offset_y,0,r.tint};
                 if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}
                 ruby_placed.push_back(std::move(p));rx=rx+step;}
         }

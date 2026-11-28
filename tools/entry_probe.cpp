@@ -189,6 +189,17 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
     if(SQ_SUCCEEDED(sq_getinstanceup(v,index,&pointer,&render_type_tag)) && pointer){auto &object=*(RenderMetadata*)pointer;
         if(object.kind=="sprite"){command.sprite=true;command.sprite_rect=object.sprite_rect;}
         else if(object.kind=="tile_chip" && object.tile_state){command.sprite=true;auto &r=object.tile_state->chips.at(object.tile_index).sprite.rect;for(size_t i=0;i<6;++i)command.sprite_rect[i]=r[i];}
+        // A GIF resource (AnimationSet_GIF, vtable 0f3aaa5c) forwards clipping,
+        // center, rotate, scale, translate and draw to its keyframe 0 drawable, a
+        // Sprite of that whole frame (0f37e430..0f37e750). Sprite geometry differs
+        // from Image: its rotation runs the other way (notes/17), so a rotated
+        // bullet_splash_mini.gif mirrored as an Image (reimu-2 frame 5,000).
+        else if(object.kind=="resource" && object.timeline && command.image){
+            int frame=object.timeline->entries.empty()?0:object.timeline->entries[0].frame;
+            if(frame<0 || frame>=(int)command.image->frames.size())frame=0;
+            command.frame=(size_t)frame;command.sprite=true;
+            command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+        }
     }
 }
 static std::shared_ptr<probe_canvas::TextResource> plot_text(HSQUIRRELVM v,SQInteger index);
@@ -1152,6 +1163,15 @@ static SQInteger text_settext(HSQUIRRELVM v){
         for(auto &layer:bitmap.layers)layers.push_back({std::shared_ptr<ProbeSDL::Image>(host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
         t->render->image=std::shared_ptr<ProbeSDL::Image>(image.release());t->render->origin_x=bitmap.origin_x;t->render->origin_y=bitmap.origin_y;t->render->tint=bitmap.tint;
         t->render->layers=std::move(layers);
+        // A fractional draw position moves glyphs one by one (probe_canvas TextResource).
+        t->render->variants.clear();
+        {std::string source(text,sq_getsize(v,2));probe_text::Options options=t->options;
+            probe_text::Fonts *fonts=&host(v).fonts;ProbeSDL *sdl=host(v).sdl.get();
+            t->render->render_variant=[fonts,sdl,source,options](float fx,float fy){
+                auto b=fonts->render(source,options,fx,fy);probe_canvas::TextResource::Variant out;
+                if(!b.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,b.rgba).release());
+                for(auto &layer:b.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,layer.rgba).release()),layer.tint});
+                out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
         size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
         printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
@@ -1249,7 +1269,32 @@ static SQInteger audio_loops(HSQUIRRELVM v){sq_pushinteger(v,host(v).audio.bgm_l
 // original; an argument of another type leaves the value 0.
 static float liquid_float(HSQUIRRELVM v,SQInteger i){SQFloat f=0;sq_getfloat(v,i,&f);return f;}
 static SQInteger liquid_int(HSQUIRRELVM v,SQInteger i){SQInteger n=0;sq_getinteger(v,i,&n);return n;}
-static SQInteger liquid_plot(HSQUIRRELVM v){if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments.");return 0;}  // drawing only
+// _liquid_plot(canvas, image) (0f4245b0 -> 0f422520): for each live dynamic
+// particle in the engine list (newest first) the canvas plots the image, then
+// translate(-w/2 + drawn x - margin, -h/2 + drawn y - margin) and blend(2, 1.0)
+// (canvas interface +0x10, +0x30, +0x20). The script draws liquid_particle.png
+// into a 640x360 render target and shades that (notes/27). Arguments that are
+// not a canvas and a drawable leave nothing drawn, as the original's E_FAIL.
+static SQInteger liquid_plot(HSQUIRRELVM v){
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments.");
+    SQUserPointer a=nullptr,b=nullptr;
+    if(SQ_FAILED(sq_getinstanceup(v,2,&a,&render_type_tag))||!a||!((RenderMetadata*)a)->canvas)return 0;
+    if(SQ_FAILED(sq_getinstanceup(v,3,&b,&render_type_tag))||!b)return 0;
+    auto canvas=((RenderMetadata*)a)->canvas;auto image=plot_image(v,3);
+    if(!image){sq_reseterror(v);return 0;}
+    auto &engine=host(v).liquid;
+    float half_w=(float)((double)(float)image->width*-0.5),half_h=(float)((double)(float)image->height*-0.5),margin=(float)engine.margin;
+    try{
+        for(const probe_liquid::Particle *p=engine.dynamic_head;p;p=p->next){
+            if(p->dead)continue;
+            auto &command=canvas->plot(image);
+            command.transform.translate={{(half_w+p->rx)-margin,(half_h+p->ry)-margin}};
+            command.blend=2;command.color[3]=1.0f;
+            host(v).composition.chain=canvas;
+        }
+    }catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    return 0;
+}
 static SQInteger liquid_generate_dynamic(HSQUIRRELVM v){
     SQInteger n=sq_gettop(v);if(n!=3 && n!=5)return sq_throwerror(v,"invalid arguments.");
     float x=liquid_float(v,2),y=liquid_float(v,3),vx=0,vy=0;if(n==5){vx=liquid_float(v,4);vy=liquid_float(v,5);}
@@ -1841,7 +1886,11 @@ int main(int argc,char **argv) {
 #ifdef __EMSCRIPTEN__
     bool oracle_script_only=false;
 #endif
-    std::string selftest_png,selftest_wav,canvas_capture;
+    std::string selftest_png,selftest_wav,canvas_capture,capture_dir;
+    // --capture-frames "a-b/step,c" --capture-dir DIR: frame-NNNNNN.png of each rendered frame in the set
+    // (the recorder's TH175REC_CAPTURE syntax; tools/capture_image.py compares them).
+    std::vector<std::array<unsigned,3>> capture_ranges;
+    auto capture_wanted=[&](unsigned f){for(auto &r:capture_ranges)if(f>=r[0]&&f<=r[1]&&(f-r[0])%r[2]==0)return true;return false;};
     unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
     for(int i=3;i<argc;++i) {
         std::string option=argv[i];
@@ -1858,6 +1907,20 @@ int main(int argc,char **argv) {
 #endif
         else if(option=="--trace-frame" && i+2<argc){trace_frame=(unsigned)std::stoul(argv[++i]);trace_prefix=argv[++i];}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
+        else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
+        else if(option=="--capture-frames" && i+1<argc){
+            std::string spec=argv[++i];size_t at=0;
+            while(at<spec.size()){
+                size_t end=spec.find(',',at);if(end==std::string::npos)end=spec.size();
+                std::string part=spec.substr(at,end-at);unsigned a=0,b=0,step=1;
+                size_t dash=part.find('-'),slash=part.find('/');
+                a=(unsigned)std::stoul(part.substr(0,std::min(dash,slash)));b=a;
+                if(dash!=std::string::npos)b=(unsigned)std::stoul(part.substr(dash+1,slash==std::string::npos?std::string::npos:slash-dash-1));
+                if(slash!=std::string::npos)step=(unsigned)std::stoul(part.substr(slash+1));
+                if(a&&b>=a&&step)capture_ranges.push_back({a,b,step});
+                at=end+1;
+            }
+        }
         else if(option=="--frames" && i+1<argc)frame_limit=(unsigned)std::stoul(argv[++i]);
         else if(option=="--shader-map" && i+1<argc) {
             std::ifstream shader_map(argv[++i]);if(!shader_map){fprintf(stderr,"cannot open shader cache map\n");close_vm(v);return 2;}
@@ -1990,6 +2053,9 @@ int main(int argc,char **argv) {
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
+                if(!capture_dir.empty() && capture_wanted(rendered_frames)){
+                    char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered_frames);h.sdl->capture(capture_dir+leaf);
+                }
                 h.sdl->present();
                 // A traced frame is one resume, as in the original (one avs_pre_interactive).
                 if(th175_trace::state().on && rendered_frames>=frame_limit)break;

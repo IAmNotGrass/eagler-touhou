@@ -112,6 +112,8 @@ def main():
     parser.add_argument('--replay',type=Path,help='replay input script/streams from tools/rectrace.py input')
     parser.add_argument('--no-liquid-streams',action='store_true',help='drop recorded liquid results: the host liquid solver answers')
     parser.add_argument('--liquid-diagnostic',nargs=2,metavar=('FILE','FROM'),help='write host liquid snapshots (recorder liquid-state.bin format) from frame FROM')
+    parser.add_argument('--capture-frames',metavar='FRAMES',help='save these rendered frames ("a-b/step,c") as PNG into --capture-dir')
+    parser.add_argument('--capture-dir',type=Path,help='folder for --capture-frames (frame-NNNNNN.png)')
     parser.add_argument('--vspace-memory',type=Path,help='recorder vspace-memory.bin: start new vspace entities with the bounds the original had (notes/24)')
     parser.add_argument('--saves-from',type=Path,help='start from these save.dat/system.dat in a fresh userdata dir (e.g. work/oracle/fixture)')
     args = parser.parse_args()
@@ -165,6 +167,10 @@ def main():
         if args.no_liquid_streams:command+=['--no-liquid-streams']
         if args.liquid_diagnostic:command+=['--liquid-diagnostic',str(Path(args.liquid_diagnostic[0]).resolve()),args.liquid_diagnostic[1]]
         if args.vspace_memory:command+=['--vspace-memory',str(args.vspace_memory.resolve())]
+        if args.capture_frames:
+            if not args.capture_dir:parser.error('--capture-frames needs --capture-dir')
+            args.capture_dir.mkdir(parents=True,exist_ok=True)
+            command+=['--capture-frames',args.capture_frames,'--capture-dir',str(args.capture_dir.resolve())]
         env=os.environ.copy()
         if args.mode=='sdl':
             env.setdefault('SDL_RENDER_DRIVER','opengl')

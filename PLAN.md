@@ -49,7 +49,7 @@ python3 -I tools/run_port_oracle.py <名称>
 1. B 新录像：human-3 和 Marisa 都已全部一致，主线要继续就需要覆盖更多内容的真人录像（其他角色、后面的关卡、free battle 等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已全部一致（第 22 篇第十轮）。对照基准用 `run_recorder.py --play <去掉液体流的录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 录，宿主加 `--vspace-memory <同一次运行的 vspace-memory.bin>`。
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
 3. 内存：宿主跑完 reimu-2 峰值常驻 1.5 GB，资源缓存只增不减（17,533 项），网页版需要 2 GB。应按原版的引用计数和延迟加载释放资源（第 22 篇第十轮第 55 项）。
-4. A 的其余各项：绘制（液体、plang 气泡与立绘、`canvas.line`、tilemap 动画图块），需要截图对照。
+4. A 的其余各项：绘制（开场标志、注音位置、plang 气泡与立绘、tilemap 动画图块），用第 28 篇的截图对照。
 5. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
 ### A. 主线：沿对照顺序补实现
@@ -57,7 +57,7 @@ python3 -I tools/run_port_oracle.py <名称>
 完成标准：每份录像全部没有差异，然后换下一份。human-3 已达到（第 22 篇第六轮）。
 
 1. ~~libm 逐位一致~~ 完成。原因不在 libm 本身：原版的数学函数把 float 转成 double 调用 CRT，再舍入成 float；宿主的 sqstdmath 用了 float 版本（sinf 等）。宿主改为同样按 double 调用后，glibc 的结果舍入成 float 与原版完全相同，`--ulps` 已默认 0。如果网页版（D 项）发现 musl 的 double 结果舍入后不同，再考虑静态重编译原版的数学函数。
-2. 绘制：plang 气泡和立绘（`canvas.plot(vm)` 目前只排队不画）、`canvas.line`、tilemap 动画图块按时间轴取帧。这些不影响脚本对照，但影响画面，需要截图对照。
+2. 绘制：用逐帧截图对照（第 28 篇：录制器 `--capture`、宿主 `--capture-frames`、`tools/capture_image.py`）。液体已画（reimu-2 第 5,000 帧水块逐像素同形）。画线、GIF 资源的 Sprite 几何、文字基线、注音粗细已按原版改好（第 28 篇第二轮）。文字按绘制位置的小数部分逐字取整后，`SCORE:` 等文字与原版逐像素一致。剩下：注音纵向差 1 像素、开场标志（保留内容的画布在宿主里是黑的）、plang 气泡和立绘（`canvas.plot(vm)` 只排队不画）、tilemap 动画图块按时间轴取帧。
 3. ~~液体~~ 完成。原版的不确定性来自工作线程的调度（积压决定步长），录制器 `--liquid-frame-sync` 固定后逐位可复现；宿主按同样的调度实现了求解器，粒子状态逐位一致（第 27 篇）。历史上异步调度录的录像（不带固定调度）在有水之后与宿主不同，对照时要用固定调度基准。
 
 ### B. 录像覆盖
@@ -93,5 +93,6 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/25-replay-mod.md`：玩家用的录像 mod：`.th175r` 格式、录制与回放、同步哈希、存档隔离、Windows 启动器。
 - `notes/26-liquid-solver-handoff.md`：Windows 上的会话交接液体对照时的记录（固定调度基准、浏览器对照命令）。
 - `notes/27-liquid.md`：液体引擎：工作线程调度、原生函数、粒子与网格、每一步的计算顺序、粒子快照对照。
+- `notes/28-frame-capture.md`：逐帧截图对照：录制器截原版后备缓冲、宿主截图、帧的对应、液体绘制的结果和剩下的画面差异。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。
 - `WINDOWS-CHECK.md`（临时）：在 Windows 原生环境构建录像 mod、回放 human-3 并与 Linux 上的原版录制逐帧对照的任务说明，数据在 `share/human-3/`。结果交回后删除。
