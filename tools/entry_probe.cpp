@@ -69,10 +69,11 @@ struct Host {
     probe_canvas::Engine composition;
     probe_audio::Mixer audio;bool frame_pumping=false;
     std::map<int,std::vector<int>> input_assignments;
-    int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
+    // input.avs action = pad << 5 | field (four _vpad tables of 32 fields); 0130db50.
+    int input_frames[128]={},input_states[128]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     int wait_release[4]={0,0,0,0};
     int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
-    int16_t hold_count[32]={},hold_timer[32]={};int hold_frames=0;   // input.avs hold state (pad 1)
+    int16_t hold_count[128]={},hold_timer[128]={};int hold_frames=0;   // input.avs hold state
     bool input_focused=false;
     probe_liquid::Engine liquid;
     std::vector<float> vspace_metrics,vspace_viewport;
@@ -1440,6 +1441,24 @@ static SQInteger audio_volume(HSQUIRRELVM v){
 static SQInteger audio_playing(HSQUIRRELVM v){if(sq_gettop(v)!=2)return sq_throwerror(v,"_audio_is_playing(sound)");auto s=audio_instance(v,2);sq_pushbool(v,s && host(v).audio.playing(s));return 1;}
 static SQInteger audio_position(HSQUIRRELVM v){sq_pushfloat(v,host(v).audio.bgm_position);return 1;}
 static SQInteger audio_loops(HSQUIRRELVM v){sq_pushinteger(v,host(v).audio.bgm_loops);return 1;}
+// composition 0f386ce0/0f386d00: hold/unhold the resource cache (its +0x1c/+0x20)
+// so a restart does not drop and reload what the stage uses. No argument check,
+// no return value. The host's cache keeps every resource anyway (BGM decodes
+// aside, probe_audio), so there is nothing to hold.
+static SQInteger hold_resourcecache(HSQUIRRELVM){return 0;}
+static SQInteger unhold_resourcecache(HSQUIRRELVM){return 0;}
+// audio_xa2 08d97a50: one bool argument (sq getbool), no return value; the usage
+// text in its error is the original's (it names _audio_is_playing).
+static SQInteger audio_enable_analyze(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _audio_is_playing(_audio_data);)");
+    SQBool b=SQFalse;sq_getbool(v,2,&b);host(v).audio.analyze=b!=SQFalse;return 0;
+}
+// audio_xa2 08d97880: one integer (sq getinteger), the band's value as a float,
+// 0 for an index of 56 or more (compared unsigned).
+static SQInteger audio_freqamount(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _audio_set_mastervolume(_volume);)");
+    SQInteger i=0;sq_getinteger(v,2,&i);sq_pushfloat(v,(SQFloat)(float)host(v).audio.freq_amount((unsigned)i));return 1;
+}
 // liquid.avs natives (wrappers 0f4245b0..0f425100); the engine is probe_liquid.hpp.
 // Floats are read with sq_getfloat and integers with sq_getinteger, as in the
 // original; an argument of another type leaves the value 0.
@@ -1540,20 +1559,45 @@ static SQInteger get_delayload(HSQUIRRELVM v){
 }
 static SQInteger frameset_combine(HSQUIRRELVM v){SQBool flag;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&flag)))return sq_throwerror(v,"enable_frameset_combine(bool)");host(v).frameset_combine=flag;return 0;}
 static SQInteger input_clear(HSQUIRRELVM v){
-    if(sq_gettop(v)!=1)return sq_throwerror(v,"_input_clear()");auto &h=host(v);h.input_assignments.clear();std::fill(h.input_frames,h.input_frames+32,0);std::fill(h.input_states,h.input_states+32,0);return 0;
+    if(sq_gettop(v)!=1)return sq_throwerror(v,"_input_clear()");auto &h=host(v);h.input_assignments.clear();std::fill(h.input_frames,h.input_frames+128,0);std::fill(h.input_states,h.input_states+128,0);return 0;
 }
+// input.avs 012f86c0 -> 012f3140: the action is taken as a byte and the key as
+// a 16-bit code (device << 8 | key); each action keeps up to 15 keys in order,
+// duplicates included (a 16th is refused and the native still returns nothing).
 static SQInteger input_assign(HSQUIRRELVM v){
-    SQInteger action,key;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&action)) || SQ_FAILED(sq_getinteger(v,3,&key)) || action<0 || action>=32 || key<0 || key>65535)return sq_throwerror(v,"_input_assign(action, physical_key): prototype supports pad 1");
-    auto &keys=host(v).input_assignments[action];
-    if(th175_trace::state().key_queries.enabled || std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments");
+    SQInteger action=0,key=0;sq_getinteger(v,2,&action);sq_getinteger(v,3,&key);
+    auto &keys=host(v).input_assignments[(int)(action&0xff)];
+    if(keys.size()<15)keys.push_back((int)(key&0xffff));
     return 0;
 }
 static SQInteger input_hold_max(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)) || n<1 || n>3600)return sq_throwerror(v,"invalid input hold max frame");host(v).hold_max=n;return 0;}
 static SQInteger input_hold_group(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"invalid input hold groupmask");host(v).hold_group=n;return 0;}
 static SQInteger input_hold_enable(HSQUIRRELVM v){SQInteger n;SQBool enabled;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&n)) || SQ_FAILED(sq_getbool(v,3,&enabled)))return sq_throwerror(v,"_input_enable_hold(action, bool)");if(n>=0 && n<32)host(v).input_hold[n]=enabled;return 0;}
 static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
-static SQInteger input_getstate(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"_input_getstate(action)");sq_pushinteger(v,n>=0 && n<32?host(v).input_states[n]:0);return 1;}
-static SQInteger input_devicename(HSQUIRRELVM v){sq_pushstring(v,"Keyboard",-1);return 1;}
+// input.avs 012f87e0 -> 012f3270: how many of the action's keys are down now
+// (each one asked of its device, as the per-frame update does), not a count of
+// frames; the action is taken as a byte.
+static bool key_query(Host &h,int key,bool focused);
+static SQInteger input_getstate(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger n=0;sq_getinteger(v,2,&n);auto &h=host(v);int down=0;
+    for(int key:h.input_assignments[(int)(n&0xff)])if(key_query(h,key,h.input_focused))++down;
+    sq_pushinteger(v,(SQInteger)(short)down);return 1;
+}
+// input.avs 012f8cb0 -> manager 012f1fe0 -> device +0x24: the keyboard is
+// "Keyboard" (012f3690), the four XInput devices "XInput Device #N" (012f3010,
+// the name the device was built with); the DirectInput devices after them are
+// hidden by the recorder. No argument means device -1; for it, as for any
+// device past the list, the native returns no value (null).
+static SQInteger input_devicename(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger device=-1;if(n==2)sq_getinteger(v,2,&device);
+    device=(short)device;
+    if(device==0){sq_pushstring(v,"Keyboard",-1);return 1;}
+    if(device>=1 && device<=4){char name[32];snprintf(name,sizeof name,"XInput Device #%d",(int)device);sq_pushstring(v,name,-1);return 1;}
+    return 0;
+}
 // input.avs: action N is field N of every _vpadK table, rewritten each frame in this order.
 static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus","lt_minus","rt_minus",
     "lx_plus","lx_minus","ly_plus","ly_minus","rx_plus","rx_minus","ry_plus","ry_minus",
@@ -1564,10 +1608,11 @@ static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus
 static void write_pads(HSQUIRRELVM v,const int *states){
     SQInteger top=sq_gettop(v);int *wait=host(v).wait_release;
     for(int pad=1;pad<=4;++pad){
-        bool released=true;for(int i=4;i<32;i++)if(pad==1 && states[i])released=false;
+        const int *st=states+(pad-1)*32;
+        bool released=true;for(int i=4;i<32;i++)if(st[i])released=false;
         int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
         sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
-        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,pad==1 && !(i>=4 && w!=0)?states[i]:0);sq_newslot(v,-3,SQFalse);}
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);}
         sq_settop(v,top);
     }
 }
@@ -1623,6 +1668,38 @@ static bool key_query(Host &h,int key,bool focused){
     else if(key==13)scan=SDL_SCANCODE_RETURN;else if(key==8)scan=SDL_SCANCODE_BACKSPACE;else if(key==27)scan=SDL_SCANCODE_ESCAPE;else if(key==32)scan=SDL_SCANCODE_SPACE;
     return focused && scan>0 && scan<length && keys[scan];
 }
+// GetAsyncKeyState as the original's input module sees it: exact replays answer
+// each call from the recorded samples in order, key-script replays from the held
+// keys whatever the focus (recorder hk_GAKS), the autoplay agent from its keys,
+// live runs from SDL (mouse buttons 1, 2, 4 included).
+static bool async_key(Host &h,int vk){
+    auto &replay=th175_trace::state();auto &queries=replay.key_queries;
+    if(queries.enabled)return (queries.read((unsigned)vk,replay.frame)&0x8000)!=0;
+    if(replay.replay)return vk>=0 && vk<256 && replay.held[vk];
+    if(h.agent_vm)return vk>=0 && vk<256 && h.agent_keys[vk];
+    if(vk==1 || vk==2 || vk==4){float x,y;SDL_MouseButtonFlags b=SDL_GetMouseState(&x,&y);return (b&(vk==1?SDL_BUTTON_LMASK:vk==2?SDL_BUTTON_RMASK:SDL_BUTTON_MMASK))!=0;}
+    return key_query(h,vk,true);
+}
+// input.avs 012f8a70 -> manager 012f2020: the code of a pressed key or button,
+// code | device << 8, or 0 when nothing is pressed. Device -1 (no argument) asks
+// the keyboard, then the four XInput devices (enabled for the call); the
+// keyboard (012f3630) reports the wheel flags (not seen by the host), then the
+// first of VK 0..0xb7 held, Alt keys (0x12, 0xa4, 0xa5) skipped and not asked,
+// with no focus check; a controller (012f2da0) the first of its buttons 0..31.
+static SQInteger input_get_char(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger arg=-1;if(n==2)sq_getinteger(v,2,&arg);
+    const short device=(short)arg;auto &h=host(v);
+    auto keyboard=[&]()->int{for(int vk=0;vk<0xb8;++vk){if(vk==0xa4 || vk==0xa5 || vk==0x12)continue;if(async_key(h,vk))return vk;}return 0xff;};
+    auto controller=[&](int)->int{if(th175_trace::state().pads_recorded)throw std::runtime_error("_input_get_char for a recorded controller is not implemented");return 0xff;};
+    int code=0xff,at=0;
+    try{
+        if(device==-1){for(at=0;at<5 && code==0xff;++at)code=at==0?keyboard():controller(at);--at;}
+        else if(device==0)code=keyboard();
+        else if(device>=1 && device<=4){code=controller(device);at=device;}
+    }catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    sq_pushinteger(v,code==0xff?0:(SQInteger)(short)(code|at<<8));return 1;
+}
 // input.avs 012f88b0: false while the window is not in front, otherwise the
 // keyboard device (enabled for the call, 012f2100) is asked about one key.
 static SQInteger input_asyncstate(HSQUIRRELVM v){
@@ -1671,7 +1748,7 @@ static void update_input(HSQUIRRELVM v){
     if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
     h.liquid.frame();
     h.sdl->poll();bool focused=SDL_GetKeyboardFocus()!=nullptr;
-    auto &replay=th175_trace::state();bool downs[32]={};
+    auto &replay=th175_trace::state();bool downs[128]={};
     // The agent plays instead of the keyboard, with the window counted as in front.
     if(!h.autoplay_path.empty() && !replay.replay){if(!h.agent_vm)agent_load(v);agent_frame(v,replay.frame);focused=true;}
     auto &queries=replay.key_queries;
@@ -1688,20 +1765,20 @@ static void update_input(HSQUIRRELVM v){
     if(h.input_log.file && !queries.enabled)
         h.input_log.sample(replay.frame,[&](int key){return key==0x100?!focused:key_query(h,key,focused);});
     // Every binding is queried, even after one is down (the original reads them all).
-    for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
+    // Pad by pad, action by action (012f1a40 over pad << 5 | field, 012f3270).
+    for(int i=0;i<128;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
     // The keys are still queried (the recorded query order depends on it), then dropped.
-    bool invalid=h.invalid_period[0]!=0;
-    if(invalid)for(int i=0;i<32;i++){downs[i]=false;h.input_frames[i]=0;}
+    for(int pad=0;pad<4;++pad)if(h.invalid_period[pad]!=0)for(int i=pad*32;i<pad*32+32;i++){downs[i]=false;h.input_frames[i]=0;}
     // input.avs 012f1a40: while the hold group is not active in the gameobject
     // system (e.g. _gameobject_limit_group freezes it), hold-enabled actions
     // pressed during that time are tracked; when the group is active again, those
     // held for less than the hold max frames restart their count at 1.
     bool was_holding=h.hold_frames!=0,holding=false;uint32_t group=(uint32_t)h.hold_group;
     if((h.objects.active_group()&group)!=group){++h.hold_frames;holding=true;}else h.hold_frames=0;
-    for(int i=0;i<32;i++){
+    for(int i=0;i<128;i++){
         int prev=h.input_frames[i];int n=downs[i]?(int)(uint16_t)(prev+1):0;h.input_frames[i]=n;
         int16_t &held=h.hold_count[i],&timer=h.hold_timer[i];
-        if(holding && h.input_hold[i]){
+        if(holding && i<32 && h.input_hold[i]){
             if(n){if(held>=0)++held;}else if(held<0)held=0;
             if(prev==0 && n){timer=(int16_t)h.hold_max;continue;}
             if(--timer>0)continue;
@@ -1711,7 +1788,7 @@ static void update_input(HSQUIRRELVM v){
             held=-1;
         }
     }
-    for(int i=0;i<32;i++)h.input_states[i]=h.input_frames[i];
+    for(int i=0;i<128;i++)h.input_states[i]=h.input_frames[i];
     for(int &n:h.invalid_period)if(n>0)--n;
     write_pads(v,h.input_states);
 }
@@ -2242,12 +2319,12 @@ int main(int argc,char **argv) {
         reg(v,"_dynamictexture_create_ripple",create_ripple);
         reg(v,"_tilemap_restorefile",tile_restore);reg(v,"_tilemap_destroy",tile_destroy);reg(v,"_tilemap_set_activearea",tile_activearea);
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
-        register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
-        reg(v,"_random_create_generator",random_create);reg(v,"_fileparser_opencsv",fileparser_opencsv);reg(v,"_input_clear",input_clear);reg(v,"_input_get_asyncstate",input_asyncstate);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_invalid_period",input_invalid_period);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
+        register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_hold_resourcecache",hold_resourcecache);reg(v,"_composition_unhold_resourcecache",unhold_resourcecache);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
+        reg(v,"_random_create_generator",random_create);reg(v,"_fileparser_opencsv",fileparser_opencsv);reg(v,"_input_clear",input_clear);reg(v,"_input_get_asyncstate",input_asyncstate);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_invalid_period",input_invalid_period);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);reg(v,"_input_get_char",input_get_char);
         sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
-        reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
+        reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_audio_enable_analyze",audio_enable_analyze);reg(v,"_audio_get_freqamount",audio_freqamount);reg(v,"_system_set_fullscreen",fullscreen);
         reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
         reg(v,"_system_sleep",system_sleep);
         if(!h.resolution[0])h.resolution={{th175_trace::state().on?1920:1280,th175_trace::state().on?1080:720}};

@@ -575,7 +575,8 @@ def input_script(path):
 # result streams) plus a header: game version, starting save, determinism pins.
 
 REPLAY_MAGIC = b'TH175RPL'
-REPLAY_FORMAT = 1
+REPLAY_FORMAT = 2          # written with a VBND chunk; format 1 (no VBND) is still read
+VBND_WORDS = 6             # frame, vspace constructor argument, bounds [0x19..0x1c]
 SYNC_INTERVAL = 60
 SAVE_ABSENT = 0xFFFFFFFF
 PIN_NAMES = ['loads', 'clock', 'fps', 'random', 'globals', 'cursor', 'nodinput', 'audio']
@@ -650,16 +651,125 @@ def unzigzag(z):
     return v - (1 << 32) if v >= 1 << 31 else v
 
 
+def lz4_decompress(src, size):
+    """An LZ4 block (no frame) of `size` bytes."""
+    out, i, n = bytearray(), 0, len(src)
+    while i < n:
+        t = src[i]; i += 1
+        lit = t >> 4
+        if lit == 15:
+            while True:
+                if i >= n:
+                    raise ReplayError('truncated LZ4 block')
+                c = src[i]; i += 1; lit += c
+                if c != 255:
+                    break
+        if lit > n - i or len(out) + lit > size:
+            raise ReplayError('bad LZ4 literals')
+        out += src[i:i + lit]; i += lit
+        if i == n:
+            break
+        if n - i < 2:
+            raise ReplayError('truncated LZ4 block')
+        off = src[i] | src[i + 1] << 8; i += 2
+        ml = t & 15
+        if ml == 15:
+            while True:
+                if i >= n:
+                    raise ReplayError('truncated LZ4 block')
+                c = src[i]; i += 1; ml += c
+                if c != 255:
+                    break
+        ml += 4
+        if not off or off > len(out) or len(out) + ml > size:
+            raise ReplayError('bad LZ4 match')
+        for _ in range(ml):
+            out.append(out[-off])
+    if len(out) != size:
+        raise ReplayError('LZ4 block has the wrong size')
+    return bytes(out)
+
+
+def lz4_compress(src):
+    """A valid LZ4 block for `src` (greedy, one probe per position)."""
+    n, out, table, anchor, i = len(src), bytearray(), {}, 0, 0
+
+    def length(v):
+        while v >= 255:
+            out.append(255); v -= 255
+        out.append(v)
+    if n >= 13:
+        limit, end = n - 12, n - 5
+        while i < limit:
+            word = src[i:i + 4]
+            ref = table.get(word)
+            table[word] = i
+            if ref is not None and i - ref <= 65535:
+                ln = 4
+                while i + ln < end and src[ref + ln] == src[i + ln]:
+                    ln += 1
+                lit, ml = i - anchor, ln - 4
+                out.append(min(lit, 15) << 4 | min(ml, 15))
+                if lit >= 15:
+                    length(lit - 15)
+                out += src[anchor:i]
+                out += struct.pack('<H', i - ref)
+                if ml >= 15:
+                    length(ml - 15)
+                i += ln; anchor = i
+            else:
+                i += 1
+    lit = n - anchor
+    out.append(min(lit, 15) << 4)
+    if lit >= 15:
+        length(lit - 15)
+    out += src[anchor:]
+    return bytes(out)
+
+
+def decode_vbnd(body):
+    """VBND chunk → [(frame, argument, left, right, top, bottom)] (tools/recorder/replay.h)."""
+    ver, n, raw_n, method = struct.unpack_from('<4I', body)
+    if ver != 1 or method != 1 or raw_n != n * VBND_WORDS * 4:
+        raise ReplayError('unsupported VBND chunk')
+    raw = lz4_decompress(body[16:], raw_n)
+    prev, out = [0] * VBND_WORDS, []
+    for i in range(n):
+        rec = []
+        for w in range(VBND_WORDS):
+            z = 0
+            for k in range(4):
+                z |= raw[(w * 4 + k) * n + i] << (8 * k)
+            prev[w] = (prev[w] + ((z >> 1) ^ -(z & 1))) & 0xFFFFFFFF
+            rec.append(prev[w])
+        out.append(tuple(rec))
+    return out
+
+
+def encode_vbnd(records):
+    n = len(records)
+    raw = bytearray(n * VBND_WORDS * 4)
+    prev = [0] * VBND_WORDS
+    for i, rec in enumerate(records):
+        for w in range(VBND_WORDS):
+            d = (rec[w] - prev[w]) & 0xFFFFFFFF
+            prev[w] = rec[w]
+            z = ((d << 1) ^ (0xFFFFFFFF if d >> 31 else 0)) & 0xFFFFFFFF
+            for k in range(4):
+                raw[(w * 4 + k) * n + i] = (z >> (8 * k)) & 0xFF
+    return struct.pack('<4I', 1, n, len(raw), 1) + lz4_compress(bytes(raw))
+
+
 def read_replay(path):
     """Decode and check a replay file. Raises ReplayError if it is not sound."""
     d = Path(path).read_bytes()
     if d[:8] != REPLAY_MAGIC:
         raise ReplayError('not a th175 replay file')
     fmt_ver = struct.unpack_from('<I', d, 8)[0]
-    if fmt_ver != REPLAY_FORMAT:
+    if fmt_ver not in (1, REPLAY_FORMAT):
         raise ReplayError(f'unsupported format version {fmt_ver}')
     out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'raw_keys': None, 'pads': [], 'streams': {},
-           'sync': [], 'game': [], 'saves': [], 'info': None}
+           'sync': [], 'game': [], 'saves': [], 'info': None, 'vbnd': None}
     p, ended = 12, False
     while p < len(d):
         if p + 8 > len(d):
@@ -754,6 +864,9 @@ def read_replay(path):
             if len(vals) != calls:
                 raise ReplayError(f'stream {name}: {len(vals)} values, header says {calls}')
             out['streams'][name] = vals
+        elif tag == 'VBND':
+            if out['vbnd'] is None:
+                out['vbnd'] = decode_vbnd(body)
         elif tag == 'SYNC':
             interval, n_sync = r.u('<II')
             out['sync_interval'] = interval
@@ -766,9 +879,10 @@ def read_replay(path):
     return out
 
 
-def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None):
-    """Bytes of a replay file; same layout as recorder.c write_replay."""
-    out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT))
+def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None, vbnd=None):
+    """Bytes of a replay file; same layout as recorder.c write_replay (format 2
+    with VBND when `vbnd` holds the entity bounds, else format 1)."""
+    out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT if vbnd is not None else 1))
 
     def chunk(tag, body):
         out.extend(tag.encode() + struct.pack('<I', len(body)) + bytes(body))
@@ -845,6 +959,8 @@ def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None):
                 b += struct.pack('<H', len(v)) + v
         chunk('STRM', b)
     chunk('SYNC', struct.pack('<II', SYNC_INTERVAL, len(sync)) + b''.join(struct.pack('<I', h) for h in sync))
+    if vbnd is not None:
+        chunk('VBND', encode_vbnd(vbnd))
     chunk('END ', struct.pack('<I', crc32(bytes(out))))
     return bytes(out)
 
@@ -1006,6 +1122,7 @@ def replay_info(path, game_dir=None, as_json=False):
         js['saves'] = [{k: v for k, v in sv.items() if k != 'data'} for sv in rp['saves']]
         js['streams'] = {k: len(v) for k, v in rp['streams'].items()}
         js['keys'], js['pads'], js['sync'] = len(rp['keys']), len(rp['pads']), len(rp['sync'])
+        js['vbnd'] = None if rp['vbnd'] is None else len(rp['vbnd'])
         js['game_check'] = dict(checks)
         print(json.dumps(js, indent=1))
         return rc
@@ -1036,7 +1153,11 @@ def replay_info(path, game_dir=None, as_json=False):
         kinds = collections.Counter(t for t, _ in vals)
         print(f'  stream     {name:30s} {len(vals):>7d}  {dict(kinds)}')
     print(f'  sync       {len(rp["sync"])} hashes every {rp.get("sync_interval", SYNC_INTERVAL)} frames')
-    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'END '}
+    if rp['vbnd'] is not None:
+        frames = [r[0] for r in rp['vbnd']]
+        print(f'  vspace     {len(rp["vbnd"])} new entities with their starting bounds'
+              + (f' (frames {frames[0]}-{frames[-1]})' if frames else ''))
+    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'VBND', 'END '}
     extra = [t for t, _ in rp['chunks'] if t not in known]
     if extra:
         print(f'  unknown chunks: {extra}')
@@ -1129,6 +1250,8 @@ def main():
     rs.add_argument('replay'); rs.add_argument('out')
     rd = sub.add_parser('replay-diff', help='compare the bodies (inputs, streams, sync hashes) of two replays')
     rd.add_argument('a'); rd.add_argument('b')
+    rv = sub.add_parser('replay-vspace', help="write a replay's VBND entity bounds as a vspace-memory.bin for the host's --vspace-memory")
+    rv.add_argument('replay'); rv.add_argument('out')
     args = ap.parse_args()
     if args.cmd == 'replay-info':
         sys.exit(replay_info(args.replay, args.game_dir, args.json))
@@ -1144,6 +1267,17 @@ def main():
         return
     if args.cmd == 'replay-diff':
         sys.exit(replay_diff(args.a, args.b))
+    if args.cmd == 'replay-vspace':
+        vb = read_replay(args.replay)['vbnd']
+        if vb is None:
+            sys.exit(f'{args.replay}: no VBND chunk (format 1 replay)')
+        # 'A' records of tools/recorder/vspace_diagnostic.h: kind, frame, entity, bounds, x, y, a, b, c.
+        data = bytearray(b'THVSP001')
+        for frame, arg, *bounds in vb:
+            data += struct.pack('<12I', ord('A'), frame, 0, *bounds, 0, 0, 0, arg, 0)
+        Path(args.out).write_bytes(data)
+        print(f'wrote {args.out}: {len(vb)} entities')
+        return
     if args.cmd == 'summary':
         summary(args.trace)
     elif args.cmd == 'dump':

@@ -34,6 +34,13 @@ static WCHAR record_path[600], save_dir[600];
 /* ---------------------------------------------------------------- output */
 
 static CRITICAL_SECTION lock, cap_lock;
+/* VBND (replay.h, vspace_diagnostic.h): the vspace constructor hook is in,
+ * the bounds recorded so far (VBND_WORDS words per entity, under cap_lock),
+ * and a playback's recorded bounds with the next one to restore. */
+static int vspace_hooked;
+static buf_t vbnd_rec;
+static unsigned vbnd_count;
+static unsigned *vbnd_play, vbnd_play_n, vbnd_play_at, vbnd_lost;
 static HANDLE trace_h = INVALID_HANDLE_VALUE, log_h = INVALID_HANDLE_VALUE;
 #define TBUF (4u << 20)
 static unsigned char *tbuf;
@@ -960,6 +967,10 @@ static int load_replay(const WCHAR *path) {
                 if (rep > calls - st->n) c.bad = 1;
                 for (unsigned j = 0; j < rep && !c.bad; ++j) vs_push(st, type, bits);
             }
+        } else if (tag == T_VBND) {
+            if (vbnd_play) continue;
+            vbnd_play = vbnd_get(&c, &vbnd_play_n);
+            if (!vbnd_play) logm("replay: VBND chunk unreadable, entity bounds will not be restored\n", 0, 0, 0, 0);
         } else if (tag == T_SYNC) {
             unsigned interval = r_u32(&c), n = r_u32(&c);
             if (interval != SYNC_INTERVAL || n > c.n / 4) continue;
@@ -974,7 +985,7 @@ static int load_replay(const WCHAR *path) {
     sort_items(keys, nkeys, sizeof(key_event), cmp_key);
     sort_items(pads, npads, sizeof(pad_event), cmp_pad);
     synthetic = playback = 1;
-    logm("replay: %u key events, %u pad changes, %u sync hashes\n", nkeys, npads, nsync_expect, 0);
+    logm("replay: %u key events, %u pad changes, %u sync hashes, %u entity bounds\n", nkeys, npads, nsync_expect, vbnd_play_n);
     for (unsigned k = 0; k < NSTREAMS; ++k) if (streams[k].n) logs("replay: %s %u recorded results\n", stream_natives[k].name, streams[k].n, 0);
     return 1;
 }
@@ -1153,7 +1164,7 @@ static int write_replay(int partial, int take_lock) {
         return 0;
     }
     buf_t b = { 0 };
-    b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, REPLAY_FORMAT);
+    b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, vspace_hooked ? REPLAY_FORMAT : 1u);
 
     unsigned at = b_chunk(&b, T_INFO);
     unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0);
@@ -1208,6 +1219,7 @@ static int write_replay(int partial, int take_lock) {
     for (unsigned k = 0; k < NSTREAMS; ++k) if (captured[k].n) put_stream(&b, &captured[k], k);
 
     at = b_chunk(&b, T_SYNC); b_u32(&b, SYNC_INTERVAL); b_u32(&b, nsync_rec); b_raw(&b, sync_rec, nsync_rec * 4); b_chunk_end(&b, at);
+    if (vspace_hooked && !vbnd_put(&b, (const unsigned *)vbnd_rec.p, vbnd_count)) logm("record: no memory for the VBND chunk\n", 0, 0, 0, 0);
 
     unsigned crc = crc32(b.p, b.n);
     at = b_chunk(&b, T_END); b_u32(&b, crc); b_chunk_end(&b, at);
@@ -1353,9 +1365,9 @@ static void hook_exports(int m) {
             export_hook *e = &exports[nexports];
             e->orig = orig; e->idx = nexports;
             e->is_frame = is_sq && str_eq(name, "avs_pre_interactive");
-            if (vspace_log && str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
-                if (*slot == 0x1660 && vspace_install(base)) vspace_interactive_idx = nexports;
-                else logm("vspace diagnostics: unsupported module layout\n", 0, 0, 0, 0);
+            if (str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
+                if (*slot == 0x1660 && vspace_install(base)) { if (vspace_log) vspace_interactive_idx = nexports; }
+                else logm("vspace: unsupported module layout (no entity bounds in replays, no diagnostics)\n", 0, 0, 0, 0);
             }
             unsigned char *t = arena_take(20);
             if (!t) return;

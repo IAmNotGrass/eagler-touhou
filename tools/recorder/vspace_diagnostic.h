@@ -1,4 +1,12 @@
-/* Optional read-only log of vspace.avs entity memory (notes/24).
+/* vspace.avs entity bounds for replays (VBND, replay.h) and an optional
+ * read-only log of vspace entity memory (notes/24, notes/25).
+ *
+ * The constructor hook is installed in every run. Recording keeps each new
+ * entity's frame, second constructor argument and the four bounds it was left
+ * with (after any restore, so a re-recorded playback keeps them); playback of
+ * a replay with VBND writes the recorded bounds back right after the
+ * constructor, as long as frame and argument match (the first mismatch stops
+ * it and is logged). Only the oracle diagnostics below write anything else.
  *
  * The entity constructor (vtable +0x14, 01324650) leaves the current bounds
  * [0x19..0x1c] uninitialized, and the first two collision lookups copy them into
@@ -46,6 +54,23 @@ static void vspace_put(unsigned kind, const unsigned *e, unsigned a, unsigned b,
 
 static void *__attribute__((thiscall)) vspace_ctor_hook(void *self, unsigned a, unsigned b, unsigned c) {
     unsigned *e = vspace_ctor_real(self, a, b, c);
+    if (e) {
+        if (vbnd_play && !vbnd_lost) {
+            const unsigned *r = vbnd_play_at < vbnd_play_n ? vbnd_play + vbnd_play_at * VBND_WORDS : NULL;
+            if (r && r[0] == frame && r[1] == b) { memcpy(e + 0x19, r + 2, 16); ++vbnd_play_at; }
+            else {
+                vbnd_lost = 1;
+                logm("vspace bounds: new entity %u (frame %u, argument %x) is not the replay's next one; bounds no longer restored\n", vbnd_play_at, frame, b, 0);
+            }
+        }
+        if (record_path[0]) {
+            unsigned w[VBND_WORDS] = { frame, b, e[0x19], e[0x1a], e[0x1b], e[0x1c] };
+            EnterCriticalSection(&cap_lock);
+            b_raw(&vbnd_rec, w, sizeof w);
+            ++vbnd_count;
+            LeaveCriticalSection(&cap_lock);
+        }
+    }
     vspace_put('A', e, a, b, c);
     return e;
 }
@@ -106,6 +131,8 @@ static int vspace_install(unsigned base) {
     vt[7] = (void *)vspace_lookup_hook;
     VirtualProtect(vt + 5, 3 * sizeof(*vt), old, &old);
     vspace_base = base;
+    vspace_hooked = 1;
+    if (!vspace_log) return 1;
     vspace_file = open_out(L"vspace-memory.bin");
     if (vspace_file != INVALID_HANDLE_VALUE) {
         DWORD w;
@@ -115,6 +142,8 @@ static int vspace_install(unsigned base) {
 }
 
 static void vspace_finish(void) {
+    if (vbnd_play) logs("vspace bounds: %srestored %u of %u recorded entities\n", vbnd_lost ? "stopped at a mismatch, " : "", vbnd_play_at, vbnd_play_n);
+    if (!vspace_hooked) logm("vspace bounds: hook not installed, replays carry no VBND\n", 0, 0, 0, 0);
     if (vspace_file == INVALID_HANDLE_VALUE) return;
     vspace_flush();
     CloseHandle(vspace_file);

@@ -143,6 +143,29 @@ class Mixer {
     }
 public:
     uint64_t frames=0;float bgm_position=0;int bgm_loops=0;
+    // _audio_enable_analyze / _audio_get_freqamount (audio_xa2 08d97a50/08d97880,
+    // analysis in the streaming callback 08d92e60): while enabled, each decoded
+    // BGM chunk of N frames gives 56 values, octave o (f0 = 55 * 2^o, o = 0..7)
+    // and band b (f = f0 + b * (f0 / 7), integer division), of
+    //   0.9 * (f ? 2 : 1) / N * sum_i x[i] * cos((f / (N / rate)) * (2 pi / N) * i)
+    // with x the first channel's 16-bit samples (the f / (N / rate) is the
+    // original's, not a DFT bin). Disabled, or without a 16-bit stereo BGM, the
+    // table is all zero. The host uses the 8,192 frames before the BGM's play
+    // position of its own 48 kHz decode; the web build keeps no PCM and reports
+    // zeros. Oracle replays pin the value, so none of this is in a trace.
+    bool analyze=false;
+    double freq_amount(unsigned index)const{
+        if(!analyze || index>=56)return 0.0;
+        const Voice *bgm=nullptr;for(auto &v:voices_)if(v.sound->type==4 && !v.sound->pcm.empty())bgm=&v;
+        if(!bgm)return 0.0;
+        const auto &pcm=bgm->sound->pcm;const size_t total=pcm.size()/2,N=8192;
+        if(bgm->position<N || bgm->position>total)return 0.0;
+        const unsigned octave=index/7,band=index%7,f0=55u<<octave,f=f0+band*(f0/7);
+        const double rate=48000.0,step=6.283185307/(double)N,k=(double)f/((double)N/rate);
+        double sum=0;size_t first=bgm->position-N;
+        for(size_t i=0;i<N;++i){double x=(double)(int)(pcm[(first+i)*2]*32767.0f);sum+=x*std::cos(k*(step*(double)i));}
+        return sum*(f?2.0:1.0)/(double)N*0.9;
+    }
     void stop(const std::shared_ptr<Sound> &s){
 #ifdef __EMSCRIPTEN__
         if(s->web_id)th175_web_audio_stop(s->web_id);
@@ -164,7 +187,14 @@ public:
         if(s->type==4 || s->polyphony_type==2 || s->polyphony_type==4)stop(s);
         if((s->polyphony_type==3 || s->polyphony_type==4) && frames-s->last_play<(uint64_t)s->interval*48)return;
         size_t count=0;for(auto &v:voices_)count+=v.sound==s;if(s->polyphony_type==1 && count>=(size_t)s->polyphony_max)return;
-        if(voices_.size()>=256)throw std::runtime_error("audio voice limit reached");
+        // The original has no voice limit a script can hit. Web Audio finishes
+        // voices in real time, so a run faster than real time (autoplay --speed)
+        // piles them up: at the cap the oldest sound effect is stopped instead.
+        if(voices_.size()>=256){
+            auto oldest=std::find_if(voices_.begin(),voices_.end(),[](const Voice &v){return v.sound->type!=4;});
+            if(oldest==voices_.end())throw std::runtime_error("audio voice limit reached");
+            auto victim=oldest->sound;stop(victim);
+        }
 #ifdef __EMSCRIPTEN__
         th175_web_audio_play(s->web_id,repeats,s->type==4,s->volume,std::min(s->loop_begin,s->frame_count),std::min(s->loop_end,s->frame_count));
 #endif
