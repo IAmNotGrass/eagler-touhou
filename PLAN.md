@@ -36,10 +36,11 @@ python3 -I tools/run_port_oracle.py <名称>
 | story-marisa-1（Windows 上录，帧号 0–41,471）对齐 | 关闭液体结果流、对固定调度基准：粒子状态与脚本 74,622,031 条全部逐位一致（第 22 篇第八轮） |
 | reimu-2（Linux 上录的灵梦故事模式，帧号 0–93,615）对齐 | 关闭液体结果流、带原版的 vspace 内存记录、对固定调度基准 `reimu-2-sync2`：粒子状态与脚本 135,319,540 条全部逐位一致（第 22 篇第十轮） |
 | autoplay 分支的八份录像（第 22 篇第十一轮） | 全部一致：芙兰 Easy 通关 50,267 帧 66,745,475 条、村纱 Easy 通关 69,204 帧 94,004,005 条（Windows 原版录、Proton 回放），宿主录像 menus-1、pause-marisa-1、practice-marisa-1/2、story-kanako-1、story-marisa-1；粒子状态逐位一致，网页版 trace 与 Linux 宿主逐字节相同 |
+| 音乐室、按键设置、暂停后重新开始（第 22 篇第十二轮） | 全部一致：按 `AUTOPLAY.md` 的接口需求补了 8 个原生函数的原版行为（含四个 pad 的按键分配、`_input_getstate` 为按着的键数），宿主录的 menus-2、musicroom-1、pause-marisa-2 与原版逐条一致，网页版逐字节相同 |
 | 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`，Marisa 和 human-3 的粒子状态逐帧逐位一致；绘制未做 |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制也已完成（第 28 篇第三轮），reimu-2 的对话帧与原版逐像素相同 |
 | vspace 碰撞 | 完成（第 24 篇）；全部录像的查询与原版一致（第十一轮改正了层数循环跑满时的格子单位）。新实体前两次查询的单向 barrier 取决于原版未初始化的堆内存，对照时用录制器的 vspace 内存记录（`--vspace-log` / `--vspace-memory`） |
-| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
+| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；格式 2 记下 vspace 新实体未初始化的边界（`VBND`）并在回放时写回，与另一台设备的实现兼容；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
 | libm 逐位一致 | 完成：Linux 宿主与网页版都与原版相同（按 double 调用再转 float） |
 | 网页版对照（D） | 完成：Chrome 中 Marisa 全程 41,472 帧、reimu-2 全程 93,617 帧的 trace 与 Linux 宿主逐字节相同（第 22 篇第八、十轮）。网页版编译带 `-mno-nontrapping-fptoint`（越界的浮点转整数与 x86 相同），内存上限 2 GB |
 
@@ -51,7 +52,7 @@ python3 -I tools/run_port_oracle.py <名称>
 2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
 3. ~~内存~~ 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB，过程中稳定在 450–560 MiB；网页版 wasm 堆峰值 382 MiB（原来超过 1 GB 失败）。剩下的主要是纹理，与原版开着的资源缓存一致。
 4. ~~A 的其余各项~~ 完成（第 28 篇第三轮）：开场标志、注音、plang 气泡与立绘已与原版逐像素一致，tilemap 的 Frameset 图块原版本来就只画第 0 帧。截图对照剩下的见第 28 篇"剩下的差异"：紫色烟雾等 `int frame` 着色器的大参数 sin（GPU 相关，不算宿主错误）；标题球体、火球等的细小纹路，疑为 `sphere.fx` 等超越函数在两条 GPU 路径上的精度差，未排除 ripple。
-5. 宿主录像（第 22 篇"在宿主上录、在原版上对照"）：autoplay 分支交回的六份已对照完（第十一轮）。`AUTOPLAY.md` 末尾的"接口需求"还没做：音乐室的 `_audio_enable_analyze`/`_audio_get_freqamount`、按键设置的 `_input_get_char`/`_input_get_devicename`、暂停后重新开始的 `_composition_hold_resourcecache`/`unhold`、网页版高速运行时的音频声道回收。`run_entry_probe.py --title --record` 记下宿主上玩的按键和起始存档，原版用 `run_recorder.py --input … --saves …` 回放得到基准再对照。人玩的和 autoplay 程序生成的按键脚本都走这条路。autoplay 的任务说明见 `AUTOPLAY.md`（宿主 `--autoplay agent.nut` 接口已加）；建议跑在宿主上（比实时快、能直接读脚本状态），目标是覆盖面（其他角色、free battle、挑战、音乐室、设置、各角色结局），放在单独的目录，不改 `probe_*.hpp` / `entry_probe.cpp`。
+5. 宿主录像（第 22 篇"在宿主上录、在原版上对照"）：autoplay 分支的六份（第十一轮）和音乐室、按键设置、暂停后重新开始三份（第十二轮）都已一致，`AUTOPLAY.md` 的接口需求已全部实现。还没有录的：魔理沙和其他角色的通关、其他结局、staff roll、通关解锁、挑战（需要解锁的存档）。
 6. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
 
 ### A. 主线：沿对照顺序补实现

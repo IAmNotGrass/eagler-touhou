@@ -146,9 +146,17 @@ node tools/autoplay/train_web_autoplay.mjs @common --seed-replay share/story-mar
 
 ## 接口需求
 
-- 音乐室需要 `_audio_enable_analyze` 和 `_audio_get_freqamount`。进入音乐室时实测首先缺失 `_audio_enable_analyze`。
-- 按键设置需要 `_input_get_char` 与 `_input_get_devicename`，录制和回放还需要按相同顺序提供捕获的键。进入界面时实测首先缺失 `_input_get_char`。
-- 暂停后重新开始需要 `_composition_hold_resourcecache` 和 `_composition_unhold_resourcecache`。试跑在第 5,467 帧调用前者时停止。
-- 浏览器高速试跑曾在第 14,409 帧触发 `audio voice limit reached`。如果长跑再次触发，需要检查 Web Audio 的声道回收。
+（由 agent 一方填写，本机实现后删掉对应条目。）
+
+2026-11-29 已实现并与原版对照（第 22 篇第十二轮），原来的四条已删掉：
+
+- 音乐室：`_audio_enable_analyze`、`_audio_get_freqamount`。对照运行里频谱固定为 −100.0（与录制器相同）；普通运行时 Linux 宿主按原版公式算，网页版返回 0。
+- 按键设置：`_input_get_char`、`_input_get_devicename`（键盘 "Keyboard"，手柄 "XInput Device #N"），`_input_assign` 支持 2–4 号 pad，`_input_getstate` 改为现在按着的键数（与原版相同）。
+- 暂停后重新开始：`_composition_hold_resourcecache`、`_composition_unhold_resourcecache`。
+- 网页版声音到 256 个上限时停掉最早的音效，不再报错。
+
+用 `menu_tour.nut`（默认和 `--profile musicroom`）、`story_route.nut --profile pause` 在宿主上录的三段（`recordings/menus-2`、`musicroom-1`、`pause-marisa-2`）与原版逐条一致，网页版 trace 与 Linux 宿主逐字节相同。agent 里"缺接口就跳过"的检查现在都会通过。
+
+录像格式 2（`VBND`）：本机的录制器现在也写、也读这个块，编码与你的实现相同，你录的村纱 `.rpy` 可以直接回放（第 25 篇"实体边界"）。格式 1 的录像照样能放。
 
 本次使用的起始存档尚未解锁「剛欲な挑戦」。当前原版资源的标题菜单也未发现可进入自由对战的入口。魔理沙通关、其他结局、staff roll 和通关解锁画面仍待录制。
