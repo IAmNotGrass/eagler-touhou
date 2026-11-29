@@ -58,7 +58,7 @@ class ProbeGL {
     GL_FN(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
 #undef GL_FN
     SDL_Renderer *renderer_;SDL_GLContext context_;
-    GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0;
+    GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0;
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     struct State {
         ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
@@ -204,9 +204,15 @@ public:
         activate();State state(*this);GenVertexArrays(1,&vao_);GenBuffers(1,&vbo_);GenBuffers(1,&ubo_);GenFramebuffers(1,&fbo_);GenSamplers(1,&sampler_);
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         SamplerParameteri(sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        // composition binds a sampler to slot 0 only (the canvas filter); a shader's
+        // textures 1-3 read through D3D11's default sampler state: linear, clamp
+        // (recorder per-draw capture, notes/28 round 6).
+        GenSamplers(1,&default_sampler_);
+        SamplerParameteri(default_sampler_,GL_TEXTURE_MIN_FILTER,GL_LINEAR);SamplerParameteri(default_sampler_,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        SamplerParameteri(default_sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(default_sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         printf("GL shader backend version=%s\n",GetString(GL_VERSION));
     }
-    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
+    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
     std::unique_ptr<Shader> compile(const std::string &fragment) {
         activate();
         const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
@@ -281,13 +287,13 @@ private:
         const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};
         Enable(GL_BLEND);BlendFuncSeparate(src[blend],dst[blend],GL_ONE,GL_ONE);
         BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
-        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,sampler_);}
+        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,i?default_sampler_:sampler_);}
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
         for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];
             if((size_t)unit>=inputs.size()){
                 if(unit<0 || unit>=4)throw std::runtime_error("shader texture slot outside the four saved units");
                 // An unbound source reads as transparent black.
-                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,texture(zero_));BindSampler(unit,sampler_);}
+                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,texture(zero_));BindSampler(unit,unit?default_sampler_:sampler_);}
             Uniform1i(shader.samplers[i],unit);}
         if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());

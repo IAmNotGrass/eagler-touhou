@@ -7,6 +7,8 @@
 - **原版**：录制器 `--capture FRAMES`（`run_recorder.py`、`run_recorder_windows.py`，环境变量 `TH175REC_CAPTURE`，实现在 `tools/recorder/frame_capture.h`）。graphics_dx11.avs 用 `D3D11CreateDeviceAndSwapChain` 建设备和交换链，录制器包装这个导入，把交换链的 Present（虚表第 8 项）换成自己的：录制器帧号在请求的集合里时，Present 之前把后备缓冲复制到 staging 纹理读出，写成运行目录里的 `frame-NNNNNN.cap`（头 "THCAP001"、帧号、宽、高、DXGI 格式、行字节，之后是逐行像素）。多重采样的后备缓冲先 resolve。只读，失败只记日志。
 - **宿主**：`run_entry_probe.py --capture-frames FRAMES --capture-dir DIR`，每个渲染帧在 present 之前读回画面，写 `frame-NNNNNN.png`。
 - 帧集合的写法两边相同：`a`、`a-b`、`a-b/step`，逗号分隔。
+- **原版逐条绘制**（第六轮）：录制器 `--capture-draws F`（环境变量 `TH175REC_CAPTURE_DRAWS`）。录制器另外把立即上下文的 DrawIndexed / Draw（虚表第 12、13 项）换掉；帧号到 F 之后的第一次 Present 打开开关，之后的一整趟绘制里，每条绘制之后把当时绑定的渲染目标（`OMGetRenderTargets`）读出写成 `draw-FFFFFF-NNNN.cap`（NNNN 是这一趟里的序号），这一趟自己的 Present 时把后备缓冲写成 `draw-FFFFFF-final.cap`。同时写 `draw-FFFFFF-NNNN.geo`（这条绘制用到的索引和顶点、顶点和像素着色器的 0 号常量缓冲、视口、0 号和 1 号采样器）和像素着色器 0、1 号纹理 `-t0.cap`、`-t1.cap`。recorder.log 每条一行：序号、目标大小和格式、索引数。要用 1 倍速（加速时引擎跳过绘制），`--frames` 要比 F 多几百帧（读回很慢，游戏线程会先跑到头）。原版把同一状态的四边形合批（一批最多 250 个），所以原版的一条绘制可能对应宿主 `--trace-frame` 的好几条命令。
+- **宿主逐条绘制**：`--trace-frame N PREFIX` 每条命令后读回目标，写 `PREFIX-i.png`，并打印 `TRACE i …`（变换、裁剪、混合、颜色和画布原点，浮点 9 位有效数字）、`TRACE_QUAD i`（算出的四个顶点 x y u v）和 `TRACE_SHADER i`（用的是命令自己的、默认的还是内置的着色器，源纹理和附加纹理的指针，着色器常量）。N 是渲染帧号，与 `--capture-frames` 的帧号相同。
 - `tools/capture_image.py png <cap> <png>` 转换，`compare A B [--diff out.png]` 比较（忽略 alpha），输出不同像素数、最大差和差值分布；diff 图把不同的像素标红。
 
 ```bash
@@ -139,10 +141,48 @@ plang.avs 的 PLangVM 本身是 composition 的 drawable：plot 时 prepare（0f
 
 这两类都归为 GPU 路径的差别，不改。试过两种宿主端的改法，都没有用（芙兰第 5,700、8,700 帧）：画布按 D3D 的方向画（`glClipControl(GL_UPPER_LEFT, …)`，不再翻转顶点 Y），两帧的差别一个像素都不变；四边形改成 TR–BL 对角线分成两个三角形，第 8,700 帧反而多了 9 个像素。所以差别不在光栅化方向或对角线，可能在两条驱动路径的插值精度上；要再往下查，需要录制器读出原版某一条绘制之后的画布来比。
 
+## 第六轮：逐条绘制对照（2026-11-30）
+
+录制器加了逐条绘制的截图（见"工具"），在芙兰的两帧上逐条对照原版和宿主。原版的一趟绘制先用 `capture_match` 在宿主的整帧截图里找对应的渲染帧：两处都是录制器帧号 +2（第 8,700 帧 → 宿主第 8,702 个渲染帧，第 5,700 帧 → 第 5,702 个），再在这一帧上跑宿主的 `--trace-frame`。第五轮用的 `--trace-frame 8701` 差了一帧，门的漂移（见下）在那一帧上多出一扇门错开一个像素。
+
+**门窗（第 8,702 帧）**：原版 49 条绘制，背景（第 8 条，6 个四边形）、柱子（第 9 条）逐像素相同，第一条不同的是第 10 条，12 扇门窗合成一批画。原版这一条的 48 个顶点（NDC 坐标和纹理坐标）与宿主 `TRACE_QUAD` 算出的逐位相同，颜色、点采样和 clamp 也相同，6,047 个不同的像素全部落在纹素边界上（像素中心对应的纹理坐标正好是整数）。原版在边界上取的是精确计算的那一格，宿主取低一格。宿主改用三角形列表（与原版的索引顺序相同）或屏幕空间插值（`noperspective`），一个像素都不变。输入完全相同，差别在两条驱动路径（Mesa 的 GL 与 Vulkan）对正好落在边界上的值的舍入，归为 GPU 差别，不改。门窗位置由 `stage_scarlet.nut` 的 `plot` 算：`(x + add_x + camera.total_move_x * (1 - scale)).tointeger()`，`add_x` 每帧加减 0.05，所以门每二十来帧移一个像素；对照时帧必须对准。
+
+**水（第 5,702 帧）**：原版 52 条绘制。粒子叠加到液体画布（第 2、3 条，367 个 48×48 粒子，blend 2）与宿主逐像素相同，背景、tilemap 也相同。第一条不同的是第 20 条，`liquid0.fx` 分段取色并折射背景：8,601 个像素不同。这一条的顶点、常量（阈值、颜色、`frame` = 285.1）、两张输入纹理（液体画布、背景画布）都与宿主相同；不同的是 1 号纹理的采样器：composition 只给 0 号槽设采样器（画布的过滤方式），1 号槽一直没有绑定，D3D11 用默认采样器状态（线性过滤、clamp），宿主却给所有槽用 0 号的点采样。在 CPU 上按着色器算一遍：1 号纹理线性采样时与原版 34,213 个水面像素全部相差不超过 1，点采样时与宿主全部相差不超过 1。宿主改为 1–3 号槽用线性、clamp 的默认采样器（`probe_gl.hpp` 的 `default_sampler_`）之后，这一条只剩 6 个像素差 1，整帧从 81,108 个不同像素降到 3,807 个（多数差 1–3）。这影响所有读第二张纹理的着色器。
+
+**GIF 动画的纹理**：第 18 条是旋转的 GIF 小精灵（64×64，7 帧）。原版的输入纹理是 64×448：多帧图竖着拼成一张，第 k 帧的纹理坐标 v = f32((k·高 + y) / 总高)，这一帧的 6 条动画绘制 132 个顶点都符合（宿主按这个算出的顶点与原版逐位相同）。宿主试过改成同样的竖条，这一条剩下的 20 个像素都在纹素边界的 1/500 以内（GPU 把纹理坐标量化到子纹素格子，相当于正好在边界上），归为 GPU 差别。但竖条让整体变差：reimu-2 第 8,101 帧一个 128×128 的精灵上边缘落在半像素上（y = 177.5），第一行正好采在帧的边界上，GL 取下一格就取到了上一帧的最后一行，原版取上一格不会；每帧一张纹理时 clamp 把这种情况挡住了。三组截图里竖条版有 20 张变差、3 张变好，所以宿主保留每帧一张纹理，等纹素边界的取舍对上之后再改。
+
+**标题的球体（芙兰第 1,502 帧）**：原版 37 条绘制，第 4 条起不同：`refraction.fx` 用波纹（R8 的 256×256 高度图）的梯度折射壁纸画布。壁纸画布与宿主相同；按原版的两张输入纹理在 CPU 上算这个着色器（系数 100、线性采样），3,000 个抽样像素全部与原版相同，宿主只有 902 个相同，差在波纹本身。原版两次运行的波纹逐字节相同，step 次数也与宿主相同（trace 里到这一帧 1,632 次，第 0 帧 130 次）；用宿主的算法离线模拟，在第 128–132 次 step 之后把随机种子重置为 1，第 1,634 次时与原版逐字节相同，不重置则没有一次相同。原因是 dynamictexture 自带的 CRT rand 也按线程保存：`screen.nut` 建好波纹后连续 step 128 次预热，在内核主线程上；之后每帧的 step 在游戏线程上，随机数从种子 1 重新开始。宿主原来整局共用一个随机状态，改为与脚本的 rand 在同一处重置（`entry_probe.cpp`，启动和第一次唤醒之后）。另外原版这一趟画的是第 1,502 帧的命令，波纹却已经是第 1,634 次 step 之后的：游戏线程 step 时直接更新纹理，渲染线程画的是几帧之前的命令，所以截图里波纹领先几帧；这个领先量取决于线程的快慢，宿主不模仿。
+
+**结果**：三组每 600 帧一张的截图用改正后的宿主重跑（采样器和波纹两处，宿主保留每帧一张的 GIF 纹理），没有一张变差：
+
+| 录像 | 张数 | 完全相同 | 少于 5,000 像素 | 不同像素合计 |
+| --- | ---: | ---: | ---: | ---: |
+| 芙兰 | 84 | 8 → 12 | 24 → 41 | 3,069,090 → 1,964,367 |
+| 村纱 | 115 | 19 → 20 | 46 → 80 | 4,509,648 → 3,016,314 |
+| reimu-2 | 156 | 16 → 19 | 45 → 99 | 8,098,911 → 4,957,110 |
+
+（"之前"是第四、五轮的结果，reimu-2 的那份还早于第十一轮的几处修正。）标题球体：reimu-2 第 2,100 帧 1,164,204 → 4,518 个像素（全部只差 1），第 1,500 帧完全相同，芙兰第 1,500 帧 561,483 → 2,862。波纹也用在关卡里，reimu-2 第 39,900、41,100、47,700 帧各少了 8 万多个像素。
+
+工具的用法（芙兰第 5,700 帧为例）：
+
+```bash
+python3 -I tools/run_recorder.py fl-draws5700 --play work/autoplay-in/flandre-easy-windows-live.rpy --no-record --no-trace \
+  --liquid-frame-sync --capture-draws 5700 --frames 6400
+# 先找对应的渲染帧：宿主连续截一段，与原版这一趟的最后画面比
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames 5712 --replay work/oracle/inputs/flandre-easy.txt --trace /dev/null \
+  --saves-from work/autoplay-in/flandre-saves --no-liquid-streams --vspace-memory work/oracle/runs/flandre-easy/vspace-memory.bin \
+  --capture-frames 5694-5711 --capture-dir work/port/fl5700win
+work/capture_match work/port/fl5700win -6 11 work/oracle/runs/fl-draws5700/draw-005700-final.cap   # → 5702
+# 宿主逐条（--vspace-memory 要带 --trace）
+python3 -I tools/run_entry_probe.py … --trace /tmp/t.bin --trace-frame 5702 work/port/tf5702/c
+```
+
 ## 剩下的差异
 
-reimu-2 的 156 张对照（`work/port/cap/overview2-match.txt`）：16 张完全相同，29 张少于 5,000 个像素，其余的差异来自下面几类。
+第六轮之后（`work/port/cap/{flandre,murasa,reimu2}-s3-match.txt`）：
 
-- **剧情背景里的紫色烟雾**（第 17,100、26,100 帧）：烟雾是单帧的 GIF（`stage_underground/map_back_001.gif` 等），画到一个画布上，再用 `ground_wave.fx` 扭曲。这个着色器的常量是 `int frame; float wa;`，脚本 `pushconst(644)` 传整数，原版（composition 0f38a2f0）和宿主都先转成 float 再按 4 字节写入，着色器把 644.0f 的位当 int 读，得到 1,142,947,840，`sin(dist*50 + frame/10.0)` 的参数约 1.1×10⁸。这么大的参数，sin 的结果完全取决于 GPU 的范围缩减：原版走 D3D11→DXVK→Vulkan（Intel ANV），宿主走 OpenGL（Intel iris），两边不同，原版在别的显卡上也会不同。`steam_fluctuation.fx`、`wavelet.fx`、`wavelet2.fx` 也是同样的写法（`int frame`）。不作为宿主的错误处理。
-- **标题画面的红色球体、火球内部的纹路、火焰背景的零散亮点**：形状和位置都对，内部的细小图案不同（第 2,100 帧球体范围内几乎每个像素都差一点，最大 95）。球体用 `sphere.fx`：atan2、pow、sin、cos 算出采样坐标，再采样一个 256×256 的画布（壁纸经 ripple 动态纹理和 `bloom_step2.fx` 折射）。ripple 的 step（dynamictexture 013a1b80）只用模块自己的 CRT rand（种子 1），不读时间，按理两边一致；更可能的原因是这些着色器里的超越函数在两条 GPU 路径（DXVK/Vulkan 与 OpenGL）上的精度不同，采样坐标差一点，纹理细节就不同。未确认：可以让录制器在同一帧读出 ripple 的缓冲或那个 256×256 画布，与宿主比较，排除 ripple。火焰背景的亮点也要先确认画的是什么。
+- **`int frame` 着色器**（剧情背景的紫色烟雾 `ground_wave.fx`，温泉街的蒸汽 `steam_fluctuation.fx`，`wavelet.fx`、`wavelet2.fx`）：常量 `int frame` 由脚本 `pushconst(644)` 传整数，原版（composition 0f38a2f0）和宿主都先转成 float 再按 4 字节写入，着色器把 644.0f 的位当 int 读，得到 1,142,947,840，sin 的参数约 1.1×10⁸，结果完全取决于 GPU 的范围缩减。原版在别的显卡上也会不同，不作为宿主的错误处理。
+- **点采样落在纹素边界上**（门窗、旋转精灵的边缘，第六轮）：输入逐位相同，GPU 差别。
+- **波纹领先**：原版截图里的波纹比画面领先几帧（第六轮），取决于线程快慢。
+- **还没有逐条对照的大差异帧**（每张 10 万像素以上）：芙兰第 32,700、30,300、15,300、23,700 帧，村纱第 35,700、33,900、21,300 帧，reimu-2 第 63,900、51,900、68,100、31,500 帧。火球、体力球内部的纹路原来归为超越函数的精度，标题球体查明不是；这些也要逐条看一次。
 - 水块内部的 ±1、右下角读盘图标的旋转相位、关卡标题画线圆上的少数像素。

@@ -1789,7 +1789,7 @@ static const struct { const char *dll, *name; unsigned f; void *hook; int need; 
 #define NWRAPPED (sizeof wrapped / sizeof wrapped[0])
 static int wrap_wanted(unsigned i) {
     return wrapped[i].need == 0 || (wrapped[i].need == 1 && save_dir[0]) || (wrapped[i].need == 2 && (pins & PIN_NODINPUT))
-        || (wrapped[i].need == 3 && capture_count);
+        || (wrapped[i].need == 3 && (capture_count || draw_capture_frame));
 }
 
 /* ---------------------------------------------------------------- mapper hooks */
@@ -1989,6 +1989,7 @@ static void init(void) {
         char spec[512];
         DWORD n = GetEnvironmentVariableA("TH175REC_CAPTURE", spec, sizeof spec);
         if (n && n < sizeof spec) capture_parse(spec);
+        draw_capture_frame = env_uint("TH175REC_CAPTURE_DRAWS", 10, 0);
     }
     if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);

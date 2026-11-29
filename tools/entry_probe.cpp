@@ -2183,7 +2183,7 @@ static void browser_frame(void *argument){
         if(session.frames<session.limit) {
             if(trace.on || trace.replay) th175_trace::begin_frame();
             if(trace.on) write_engine_globals(v);
-            if(session.startup && session.frames==1) msvc_holdrand=1;
+            if(session.startup && session.frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
             update_input(v);
         }
         browser_report(session.frames,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
@@ -2419,8 +2419,11 @@ int main(int argc,char **argv) {
                 if(rendered_frames<frame_limit){th175_trace::begin_frame();if(th175_trace::state().on)write_engine_globals(v);}
                 if(memstat && rendered_frames%memstat==0)memory_report_vm(v,rendered_frames);
                 // Startup and the first resume run on the kernel's main thread; ticks run on the
-                // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread).
-                if(startup && rendered_frames==1)msvc_holdrand=1;
+                // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread). The
+                // same holds for dynamictexture's own CRT: screen.nut's 128 warm-up ripple steps
+                // place their splashes on the main thread, the per-frame steps start again from
+                // seed 1 (notes/28 round 6). The last splash position stays module-wide.
+                if(startup && rendered_frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
                 update_input(v);if(h.sdl->quit())break;
                 if(show_window){Uint64 elapsed=SDL_GetTicksNS()-begin;if(elapsed<16666667)SDL_DelayNS(16666667-elapsed);}
                 if(rendered_frames<frame_limit)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);

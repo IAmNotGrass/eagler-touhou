@@ -95,7 +95,7 @@ public:
     std::shared_ptr<Canvas> chain;
     std::shared_ptr<ProbeGL::Shader> default_shader,font_shader;
     int screen_width=1280,screen_height=720;
-    std::string trace_prefix;unsigned trace_index=0;
+    std::string trace_prefix;unsigned trace_index=0;Quad trace_quad_{};bool trace_has_quad_=false;
     size_t pending() const{return pending_.size();}
     void publish(const std::shared_ptr<Canvas> &canvas) {
         if(pending_.size()>=4095)throw std::runtime_error("composition publish queue is full");
@@ -203,7 +203,12 @@ public:
                 // cut-in keeps its own alpha) and negative channels are 0. composition's line
                 // shader is mov_sat of the colour too; the font shader clamps likewise.
                 if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*clamp(input_color,0.0,1.0);}");}shader=builtin_;}
+                // composition keeps an animated GIF as one texture with the frames stacked
+                // top to bottom; the host keeps one texture per frame. Point-sampled ties on
+                // a frame edge then clamp here instead of reading the next frame, which on
+                // OpenGL (lower texel at a tie) is closer to the original (notes/28 round 6).
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
+                if(!trace_prefix.empty()){trace_quad_=quad;trace_has_quad_=true;}
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
                 std::vector<SDL_Texture*> sources={image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
@@ -249,11 +254,17 @@ public:
     void trace_command(Canvas &canvas,const Canvas::Command &command,SDL_Texture *target){
             if(!trace_prefix.empty() && !command.group){
                 const auto &t=command.transform;auto *img=command.text?(command.text->image?command.text->image.get():nullptr):command.image.get();
-                printf("TRACE %u canvas=%p target=%p type=%d image=%p size=%dx%d sprite=%d rect=%g,%g,%g,%g frame=%d translate=%g,%g center=%d:%g,%g before=%d:%g,%g rotate=%d:%g after=%d:%g,%g clip=%d blend=%d color=%g,%g,%g,%g text=%d\n",
+                printf("TRACE %u canvas=%p target=%p type=%d image=%p size=%dx%d sprite=%d rect=%g,%g,%g,%g frame=%d translate=%.9g,%.9g center=%d:%.9g,%.9g before=%d:%.9g,%.9g rotate=%d:%g after=%d:%g,%g clip=%d:%g,%g,%g,%g blend=%d color=%g,%g,%g,%g text=%d origin=%.9g,%.9g\n",
                     trace_index,(void*)&canvas,(void*)target,(int)command.kind,(void*)command.image.get(),img?img->width:0,img?img->height:0,(int)command.sprite,
                     command.sprite_rect[0],command.sprite_rect[1],command.sprite_rect[2],command.sprite_rect[3],command.frame,t.translate[0],t.translate[1],
                     (int)t.centered,t.center[0],t.center[1],(int)t.scaled_before,t.before[0],t.before[1],(int)t.rotated,t.angle,(int)t.scaled_after,t.after[0],t.after[1],
-                    (int)t.clipped,command.blend,command.color[0],command.color[1],command.color[2],command.color[3],(int)(bool)command.text);
+                    (int)t.clipped,t.clip[0],t.clip[1],t.clip[2],t.clip[3],command.blend,command.color[0],command.color[1],command.color[2],command.color[3],(int)(bool)command.text,(double)canvas.render_origin[0],(double)canvas.render_origin[1]);
+                if(trace_has_quad_){printf("TRACE_QUAD %u",trace_index);for(auto &point:trace_quad_)for(float v:point)printf(" %.9g",(double)v);printf("\n");trace_has_quad_=false;}
+                {auto *shader=command.shader?command.shader.get():command.text?font_shader.get():default_shader.get();
+                 auto *source=command.image && !command.image->frames.empty()?command.image->frames.at(std::min(command.frame,command.image->frames.size()-1)):nullptr;
+                 printf("TRACE_SHADER %u %s source=%p extra=%zu",trace_index,command.shader?"command":command.text?(shader?"font":"builtin-font"):(shader?"default":"builtin"),(void*)source,command.extra.size());
+                 for(auto &image:command.extra)printf(" extra_source=%p",(void*)(image && !image->frames.empty()?image->frames[0]:nullptr));
+                 if(shader)for(float v:shader->values)printf(" %.9g",(double)v);printf("\n");}
                 trace_backend_->capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
             }
     }
