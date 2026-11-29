@@ -93,13 +93,62 @@ trace 文件很大（每 10 万帧约 3 GB），检查完就删掉，不要提�
 
 ## 环境
 
-需要能跑 Linux 宿主（`run_entry_probe.py --mode sdl`）：
+运行 Linux 宿主（`run_entry_probe.py --mode sdl`）需要：
 - 32 位编译工具链；
 - `work/vendor` 下的 SDL3、giflib、Squirrel；
 - 用 `tools/extract.py` 从自己的游戏副本解出的 `work/extract`。
 
 准备方法见 `HANDOFF.md`。Windows 上可以用 WSL2（WSLg 提供 OpenGL）。宿主会在运行时编译，第一次较慢。
 
+### 直接在 Windows 上录制和对照
+
+也可以使用 Windows 上的 Chromium 和同一份 Wasm 宿主。构建与本地资源导入见 [浏览器宿主说明](notes/15-browser-title.md)。使用 `--assets none` 构建，把产物用本地 HTTP 服务打开，再由下面的命令导入自己安装的游戏文件。需要 Node.js、Playwright 和 Chromium。Playwright 如果装在别处，用 `--playwright` 指向包的 `index.mjs`，用 `--browser` 指向本机的 Chrome。
+
+```powershell
+# 在另一终端保持此服务运行
+py -I tools/build_web_probe.py --assets none --work work/web-autoplay
+py -m http.server 8176 --bind 127.0.0.1 --directory work/web-autoplay
+```
+
+```powershell
+$common = @('--game', 'D:/Steam/steamapps/common/th175', '--frames', '3900', '--trace')
+node tools/autoplay/run_web_autoplay.mjs @common --saves recordings/menus-1/saves --agent tools/autoplay/menu_tour.nut --out work/autoplay/menus-a
+node tools/autoplay/run_web_autoplay.mjs @common --saves work/autoplay/menus-a/saves --input work/autoplay/menus-a/input.txt --out work/autoplay/menus-b
+py -I tools/rectrace.py compare work/autoplay/menus-a/trace.bin work/autoplay/menus-b/trace.bin
+```
+
+`--out` 每次用新目录。用 `--agent` 录制时输出 `input.txt` 和起始存档副本。用 `--input` 回放时只用按键和起始存档。快速摸索路线时可以省略 `--trace`，验收时两遍都加上。在网页宿主中 `--speed 4` 最多每次提交推进四帧，游戏的对照时钟仍由宿主固定，默认按正常速度运行。
+
+- `menu_tour.nut` 默认遍历设置和说明书。`--profile musicroom` 选择音乐室，进入前会检查所需的音频接口。
+- `story_route.nut` 默认演示魔理沙的故事流程。`--profile kanako` 等角色名可换人，`--profile pause` 遍历暂停流程，`--profile challenge` 尝试启动挑战。角色与挑战都取决于起始存档。Linux 宿主可先在 agent 副本的首行加 `autoplay_profile <- "kanako";` 等配置，再用原有 `--autoplay` 加载。
+- 已验收的样本和帧数见 [recordings](recordings/)。目前的严格对照在同一个 Wasm 宿主内完成。Windows 原版对照可直接使用各样本的按键与存档，参照 [原版录制流程](notes/22-port-trace.md#在宿主上录在原版上对照)。
+
+### 自动练习
+
+`train_web_autoplay.mjs` 每轮都从同一份起始存档运行。它改动指定帧区间内的移动、攻击、擦弹和吸水组合（默认键位为方向键、X、Z、C），读取故事事件、教程计数和战斗状态给尝试评分，再从表现更好的按键继续探索。训练可以从内置 agent、上轮的 `input.txt` 或已有的键盘录像起步。已有录像提供普通按键，游戏状态和同步结果由每次新运行重新计算。每次训练生成的按键和评分留在本地输出目录。
+
+```powershell
+$common = @('--game', 'D:/Steam/steamapps/common/th175', '--saves', 'recordings/story-marisa-1/saves')
+node tools/autoplay/train_web_autoplay.mjs @common --seed-replay share/story-marisa-1/story-marisa-1.rpy --out work/autoplay/practice-marisa --frames 5100 --from 3920 --to 4233 --target tutorial:1 --trials 4 --seed 5
+```
+
+- `--from` 和 `--to` 限制允许改动的帧段（含起点）。`--seed-prefix N` 只保留种子在第 N 帧前的按键。从上一轮继续练习时，用 `--seed-input` 加载它输出的 `input.txt`，为新一轮指定输出目录和随机种子。
+- 长路线可以用 `--focus N` 把变动集中在当前最佳路线卡住的附近，用 `--edits N` 让一次尝试可以改动多个动作段。
+- 默认训练目标是当前角色的结局事件，例如 `ending/marisa`。`--target marisa_stage1` 可以先练进第一关，`--target tutorial:3` 可以先练教程计数。长路线宜按可实测的检查点推进。
+- `history.json` 记录各次试跑与分数。训练结束后重新用获选的 agent 录制，再仅用按键回放一次，脚本 trace 必须逐条一致。改良路线达到指定目标且通过对照才导出到 `sample/`。其余已通过对照的最佳路线保留在 `best-partial/`。两者均附有 `result.json`，其中 `reachedTarget` 是本轮指定目标的结果。
+- Windows 可以加 `--windows-recorder C:/录制器/th175rec.exe`。找到达标的改良路线后，它会从隔离的原版游戏副本生成 `original/sample.rpy`，再用原版回放核对同步检查，并保存原版与宿主的对照结果。也可对已有的 `sample/` 单独运行 `tools/autoplay/export_windows_sample.mjs`。安装目录和起始存档只用于读取。
+
+### 减少倒地
+
+`--defensive` 从 `--from` 指定的帧开始，按自机、敌人和附近弹体的位置与速度选动作。之前的输入保持一致，便于从同一个关卡比较路线。通关样本按倒地、续关、受击、失血和耗时排序。倒地以战斗中生命值降到零为准，续关计数也用于补计未采到零血的情况。`--max-knockdowns N` 可设硬上限，例如设为 0 时只有零倒地达标路线可进入 `sample/`。
+
+`--collect-risk` 可在基线路线的日志里记录实际受击和预测弹道。`calibrate_dodge_gpu.mjs --observations <run.log> --out <model.json>` 使用 Chromium WebGPU 批量拟合闪避阈值，再用留出的帧评估。`--defensive --dodge-model <model.json>` 可以用该模型参加试跑。最终选路仍以实际通关和倒地计数为准。
+
 ## 接口需求
 
-（由 agent 一方填写，本机实现后删掉对应条目。）
+- 音乐室需要 `_audio_enable_analyze` 和 `_audio_get_freqamount`。进入音乐室时实测首先缺失 `_audio_enable_analyze`。
+- 按键设置需要 `_input_get_char` 与 `_input_get_devicename`，录制和回放还需要按相同顺序提供捕获的键。进入界面时实测首先缺失 `_input_get_char`。
+- 暂停后重新开始需要 `_composition_hold_resourcecache` 和 `_composition_unhold_resourcecache`。试跑在第 5,467 帧调用前者时停止。
+- 浏览器高速试跑曾在第 14,409 帧触发 `audio voice limit reached`。如果长跑再次触发，需要检查 Web Audio 的声道回收。
+
+本次使用的起始存档尚未解锁「剛欲な挑戦」。当前原版资源的标题菜单也未发现可进入自由对战的入口。魔理沙通关、其他结局、staff roll 和通关解锁画面仍待录制。
