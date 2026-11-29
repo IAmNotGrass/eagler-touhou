@@ -59,7 +59,8 @@ def main():
    (root/'test.nut').write_text(script);(root/'def').write_bytes(d);(root/'map').write_bytes(m)
    mount=root/'mount.tsv';mount.write_text(''.join(f'{fnv(n):08x}\t{root/f}\n' for n,f in [('test.nut','test.nut'),('data/test.tiledef','def'),('data/test.tilemap','map'),('data/atlas.png','atlas.png')]))
    env=os.environ.copy();env.update(SDL_AUDIO_DRIVER='dummy');flags=['--sdl']
-   if gpu:env.update(SDL_RENDER_DRIVER='opengl');env.pop('SDL_VIDEO_DRIVER',None);flags+=['--canvas-capture',str(a.work/(name+'.bmp'))]
+   # The client rectangle only sizes the window; the 32x24 screen is the resolution (composition 0f372500).
+   if gpu:env.update(SDL_RENDER_DRIVER='opengl');env.pop('SDL_VIDEO_DRIVER',None);flags+=['--resolution','32x24','--canvas-capture',str(a.work/(name+'.bmp'))]
    else:env.update(SDL_VIDEO_DRIVER='dummy',SDL_RENDER_DRIVER='software')
    r=subprocess.run([str(a.binary.resolve()),str(mount),'test.nut',*flags],capture_output=True,text=True,env=env,timeout=30);(a.work/(name+'.log')).write_text(r.stdout+r.stderr)
    assert r.returncode==(1 if error else 0) and (not error or error in r.stdout+r.stderr),(name,r.returncode,r.stdout,r.stderr)

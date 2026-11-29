@@ -14,7 +14,9 @@
  * 'Q' before the call (x, y replaced by the quadtree node's level and code;
  * a, b, c = candidate cache size, the cache's space version and the space
  * version, low words) and 'R' after it (level, code; a, b, c = result,
- * contact count, mask | submask << 16). */
+ * contact count, mask | submask << 16). After 'R' come the entity's candidate
+ * cache ('K', [0x7e..0x7f]) and contacts ('C', [0x5e..0x5f]) in order, as
+ * records of up to nine entity pointers in words 3..11 (0 pads the last). */
 static unsigned vspace_log, vspace_base, vspace_interactive_idx = ~0u;
 static unsigned vspace_records, vspace_query_from, vspace_query_to;
 static HANDLE vspace_file = INVALID_HANDLE_VALUE;
@@ -60,12 +62,28 @@ static void vspace_put_node(unsigned kind, const unsigned *e, unsigned a, unsign
     ++vspace_records;
 }
 
+static void vspace_put_list(unsigned kind, const unsigned *e, const unsigned *begin, const unsigned *end) {
+    if (vspace_file == INVALID_HANDLE_VALUE || !e || !begin) return;
+    while (begin < end) {
+        if (vspace_len + 12 > sizeof vspace_buf / 4) vspace_flush();
+        unsigned *r = vspace_buf + vspace_len;
+        r[0] = kind; r[1] = frame; r[2] = (unsigned)e;
+        for (int k = 3; k < 12; ++k) r[k] = begin < end ? *begin++ : 0;
+        vspace_len += 12;
+        ++vspace_records;
+    }
+}
+
 static unsigned __attribute__((thiscall)) vspace_lookup_hook(void *self, unsigned *e, unsigned mask, unsigned submask) {
     if (e && !(e[0x7b] & 255)) vspace_put('L', e, mask, e[6], e[0x79]);
     int window = e && vspace_query_from && frame >= vspace_query_from && frame <= vspace_query_to;
     if (window) vspace_put_node('Q', e, (e[0x7f] - e[0x7e]) / 4, e[0x82], *(const unsigned *)((const char *)self + 0x3d8));
     unsigned result = vspace_lookup_real(self, e, mask, submask);
-    if (window) vspace_put_node('R', e, result, (e[0x5f] - e[0x5e]) / 4, (mask & 0xffff) | submask << 16);
+    if (window) {
+        vspace_put_node('R', e, result, (e[0x5f] - e[0x5e]) / 4, (mask & 0xffff) | submask << 16);
+        vspace_put_list('K', e, (const unsigned *)e[0x7e], (const unsigned *)e[0x7f]);
+        vspace_put_list('C', e, (const unsigned *)e[0x5e], (const unsigned *)e[0x5f]);
+    }
     return result;
 }
 

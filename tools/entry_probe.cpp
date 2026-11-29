@@ -57,6 +57,7 @@ struct Host {
     bool resource_cache=false;
     unsigned canvases=0, resources=0;
     std::string user_data;
+    std::array<int,2> resolution{{0,0}};   // --resolution; 0: the default for the run
     ProbeGameObjects objects;
     probe_vspace::Space space;
     // Used by the option parser and resource loading in every build.
@@ -1597,7 +1598,8 @@ static SQInteger input_invalid_period(HSQUIRRELVM v){
 static void write_engine_globals(HSQUIRRELVM v){
     SQInteger top=sq_gettop(v);sq_pushroottable(v);
     sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);
-    const char *keys[4]={"_CLIENT_WIDTH","_CLIENT_HEIGHT","_SCREEN_WIDTH","_SCREEN_HEIGHT"};const int values[4]={1280,720,1920,1080};
+    const auto &r=host(v).resolution;
+    const char *keys[4]={"_CLIENT_WIDTH","_CLIENT_HEIGHT","_SCREEN_WIDTH","_SCREEN_HEIGHT"};const int values[4]={1280,720,r[0]?r[0]:1920,r[1]?r[1]:1080};
     for(int i=0;i<4;i++){sq_pushstring(v,keys[i],-1);sq_pushinteger(v,values[i]);sq_rawset(v,-3);}
     sq_settop(v,top);
 }
@@ -1744,10 +1746,17 @@ static SQInteger system_metrics(HSQUIRRELVM v) {
     SQInteger index;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&index)))return sq_throwerror(v,"systemmetrics(index)");
     try {sq_pushinteger(v,host(v).sdl->screen_metric(index));return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
+// The client rectangle is only the window: composition draws against the
+// configured resolution (_SCREEN_*, IWin32GameApp +0x20/+0x24, read once at
+// initialization, 0f372500), the back buffer's size, and the swap chain scales
+// it into the window. In the oracle configuration the host window stays at that
+// resolution, like the original's back buffer, so captures compare 1:1; the
+// script sees the pinned _CLIENT_* either way.
 static SQInteger client_rect(HSQUIRRELVM v) {
     SQInteger width,height;
     if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&width)) || SQ_FAILED(sq_getinteger(v,3,&height)))return sq_throwerror(v,"set_clientrect(width,height)");
-    try {host(v).sdl->client_size(width,height);host(v).composition.screen_width=width;host(v).composition.screen_height=height;return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    try {if(width<=0 || height<=0)throw std::runtime_error("set_clientrect: size must be positive");
+        if(!th175_trace::state().on)host(v).sdl->client_size(width,height);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 #endif
 static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
@@ -2156,6 +2165,10 @@ int main(int argc,char **argv) {
         else if(option=="--canvas-flush")canvas_flush=true;
         else if(option=="--canvas-capture" && i+1<argc){canvas_capture=argv[++i];canvas_flush=true;}
         else if(option=="--show-window")show_window=true;
+        // The original's resolution (game config win32.gameapp.resolution_x/y): the
+        // back buffer and composition's screen. Default: 1920x1080 for oracle runs
+        // (the recorder's), 1280x720 otherwise.
+        else if(option=="--resolution" && i+1<argc){unsigned w=0,hh=0;if(sscanf(argv[++i],"%ux%u",&w,&hh)!=2||!w||!hh||w>8192||hh>8192){fprintf(stderr,"--resolution WxH\n");return 2;}h.resolution={{(int)w,(int)hh}};}
 #ifdef __EMSCRIPTEN__
         else if(option=="--oracle-script-only")oracle_script_only=true;
 #endif
@@ -2237,8 +2250,12 @@ int main(int argc,char **argv) {
         reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
         reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
         reg(v,"_system_sleep",system_sleep);
-        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,th175_trace::state().on?1920:1280);sq_newslot(v,-3,SQFalse);
-        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,th175_trace::state().on?1080:720);sq_newslot(v,-3,SQFalse);
+        if(!h.resolution[0])h.resolution={{th175_trace::state().on?1920:1280,th175_trace::state().on?1080:720}};
+        const int screen_w=h.resolution[0],screen_h=h.resolution[1];
+        h.composition.screen_width=screen_w;h.composition.screen_height=screen_h;
+        if(th175_trace::state().on)try{h.sdl->client_size(screen_w,screen_h);}catch(const std::exception &e){fprintf(stderr,"BACKEND_ERROR %s\n",e.what());close_vm(v);return 2;}
+        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,screen_w);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,screen_h);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_HEIGHT",-1);sq_pushinteger(v,720);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
     }

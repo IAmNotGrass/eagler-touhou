@@ -114,10 +114,14 @@ private:
             if((int64_t)world_/(int64_t)p2*2<100)break;
             ++levels;
         }
-        if(lv>=d+2)p2=1ull<<lv;
+        // p2 doubles at the top of each pass (01323350), so a loop that runs out
+        // without the size break leaves it at its last pass, 2^(d+1), not 2^(d+2):
+        // the unit is then world / 2^d (Murasa's 1600x384, depth 4: 116, not 58).
         int64_t half=(int64_t)(p2/2);if(half<=0)half=1;
         depth_=levels;unit_x_=(int32_t)(world_/half);unit_y_=(int32_t)(world_/half);
         if(unit_x_<=0)unit_x_=unit_y_=1;
+        if(debug_frame()>=0){fprintf(stderr,"VSDEBUG build_tree w=%d h=%d d=%d margin=%d -> world=%d depth=%d unit=%d total=%llu offsets",w,h,d,margin,world_,depth_,unit_x_,(unsigned long long)total_);
+            for(int i=0;i<=depth_+1&&i<24;++i)fprintf(stderr," %llu",(unsigned long long)offset_[i]);fprintf(stderr,"\n");}
     }
 
     static void property(HSQUIRRELVM v,const Ref &object,const char *key){
@@ -141,15 +145,23 @@ private:
         if(SQ_FAILED(sq_newslot(v,-3,SQFalse)))throw std::runtime_error("VSpace restore requires writable object fields");
     }
     Node *find(uint32_t id){auto i=nodes_.find(id);return i==nodes_.end()||!i->second->alive?nullptr:i->second.get();}
+    // TH175_VSPACE_DEBUG=<frame>: print every lookup of that frame with its
+    // candidates; TH175_VSPACE_WATCH=<id>,...: print those nodes' cell changes.
+    // Diagnostics only (stderr), no effect on behaviour.
+    static long debug_frame(){static long f=[]{const char *e=getenv("TH175_VSPACE_DEBUG");return e?atol(e):-1L;}();return f;}
+    static bool watched(uint32_t id){static std::vector<uint32_t> w=[]{std::vector<uint32_t> r;const char *e=getenv("TH175_VSPACE_WATCH");
+        for(const char *p=e;p&&*p;){char *end;unsigned long v=strtoul(p,&end,0);if(end==p)break;r.push_back((uint32_t)v);p=*end?end+1:end;}return r;}();
+        return std::find(w.begin(),w.end(),id)!=w.end();}
+    void watch_event(const char *what,const Node &n){if(watched(n.id))fprintf(stderr,"VSWATCH frame=%u %s id=%#x level=%d code=%llu rev=%llu\n",current_frame?current_frame():0,what,n.id,n.level,(unsigned long long)n.code,(unsigned long long)revision_);}
 
     // ---- quadtree membership (01323800 insert, 01323aa0 unlink, setters' relink)
     void unlink(Node &n){
         if(n.level==-1)return;
         if(n.listed){auto c=cells_.find(offset_[std::min(n.level,23)]+n.code);if(c!=cells_.end())c->second.erase(n.where);n.listed=false;}
-        n.level=-1;n.code=~0ull;++revision_;
+        watch_event("unlink",n);n.level=-1;n.code=~0ull;++revision_;
     }
     void link(Node &n,int level,uint64_t code){
-        auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;
+        auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;watch_event("link",n);
     }
     void to_root(Node &n){if(n.level!=0){unlink(n);link(n,0,0);}}
     // A changed shape-relevant field: unshaped entities leave the tree; shaped
@@ -498,6 +510,9 @@ public:
             std::vector<Node*> candidates;
             if(cached)candidates=n.cache;
             else if(in_view(n)){collect(n,candidates);n.cache=candidates;}
+            if(debug_frame()>=0&&current_frame&&(long)current_frame()==debug_frame()){
+                fprintf(stderr,"VSDEBUG lookup id=%#x parent=%#x level=%d code=%llu mask=%#x cached=%d rev=%llu cands=%zu:",n.id,n.parent?n.parent->id:0,n.level,(unsigned long long)n.code,mask,(int)cached,(unsigned long long)revision_,candidates.size());
+                for(Node *e:candidates)fprintf(stderr," %#x@%d/%llu",e->id,e->level,(unsigned long long)e->code);fprintf(stderr,"\n");}
             for(Node *e:candidates){
                 if(!(e->mask&mask)||e==&n)continue;
                 bool pass=e->barrier==15;
@@ -532,6 +547,9 @@ public:
             lookup(*s,mask,0xffffffffu);
             for(Node *c:s->contacts)if(std::find(n.contacts.begin(),n.contacts.end(),c)==n.contacts.end())n.contacts.push_back(c);
         }
+        if(debug_frame()>=0&&current_frame&&(long)current_frame()==debug_frame()){
+            fprintf(stderr,"VSDEBUG contacts id=%#x mask=%#x:",n.id,mask);
+            for(Node *c:n.contacts)fprintf(stderr," %#x@%d/%llu(m%#x b%u p%#x)",c->id,c->level,(unsigned long long)c->code,c->mask,c->barrier,c->parent?c->parent->id:0);fprintf(stderr,"\n");}
     }
     bool lookup_collisions(uint32_t id,uint32_t mask,uint32_t submask){Node *n=find(id);if(!n)return false;lookup(*n,mask,submask);return !n->contacts.empty();}
     // 01324f00: contacts removed this frame read as empty; filter keeps root

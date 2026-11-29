@@ -226,6 +226,46 @@ Chrome 用同一份帧内按键记录与起始存档，关闭液体结果流后�
 
 回归（第十轮）：human-3 12,591,449 条、Marisa 74,622,031 条、reimu-1 177,497,562 条仍全部一致（这三份没有 vspace 内存记录，新实体用第一次算出的边界）；宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过。
 
+## 第十一轮：autoplay 分支的录像（2026-11-29）
+
+另一台设备在 `autoplay` 分支交回两类录像（`AUTOPLAY.md`）：
+
+- **原版录像**（`share/easy-native-20261129/`）：自动游玩控制器在 Windows 原版上录的两份 Easy 故事模式通关，芙兰朵露 50,267 帧（录像格式 1），村纱 69,204 帧（格式 2，多一个 `VBND` 块，存原版新实体未初始化的碰撞边界）。
+- **宿主录像**（`recordings/`）：在网页版宿主上带 agent 录的按键脚本和起始存档，`menus-1`、`pause-marisa-1`、`practice-marisa-1`、`practice-marisa-2`、`story-kanako-1`（神奈子）、`story-marisa-1`。
+
+**基准**：
+
+- 原版录像用 `run_recorder.py --play … --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 在 Proton 下回放：芙兰 837/837、村纱 1,153/1,153 个同步检查通过。
+- 我们的录制器只读格式 1。村纱这份先去掉 `VBND`、格式号改回 1、重算校验（写 `VBND` 和按它回放的录制器改动不在仓库里）。去掉后同步检查仍全部通过：这条路线在 Proton 下不依赖那些边界。宿主照常用同一次运行的 `vspace-memory.bin`。
+- 宿主录像用 `run_recorder.py --input <input.txt> --saves <saves> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --frames N`。
+- 宿主一律用原版 trace 转出的输入（`rectrace.py input`，带 `getevent` 等结果流），加 `--no-liquid-streams --vspace-memory --liquid-diagnostic`。
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 57 | 村纱第 17,374 帧：对话气泡的文字是 `\S[14]\C[40,40,40]…`，宿主的 textbox 对 `\S` 报"未实现"，`plot` 失败 | 按建块函数 0f375460 实现富文本命令：`\S`、`\W` 改此后字形的字号和粗细，其他字母的命令吞掉，没有 `]` 时丢掉反斜杠；行高仍从 textbox 自己的字号起算（第 7 篇） |
+| 58 | 村纱第 53,401 帧：一个实体的接触列表里两个敌人的先后对调。原版第 4 关（`_vspace_set_worldmetrics(1600, 384, 4, 128)`）建树的层数循环跑满而结束，p2 停在最后一轮的值，格子单位是 116，宿主算成 58，每个节点都深了一层，候选的遍历顺序因此不同 | 改正单位（第 24 篇）。录制器 `--vspace-queries` 在 'R' 之后加记候选缓存（'K'）和接触（'C'）的实体指针，按创建顺序对应宿主的句柄：改正后该帧 22 个候选列表、7 个接触列表与原版逐项相同 |
+| 59 | 截图对照（第 28 篇）：芙兰的存档不调 `_system_set_clientrect`，宿主窗口停在 1280×720，画布按窗口尺寸算，1920×1080 的画面只画出左上角 | composition 的屏幕是游戏配置的分辨率（`_SCREEN_*`），客户区只是窗口。见第 28 篇第四轮 |
+| 60 | 截图对照：村纱的符卡立绘以 blend alpha 11.7 画，原版保留图片自己的渐隐，宿主整块不透明 | 原版内置像素着色器先 `mov_sat` 顶点颜色（第 28 篇第四轮） |
+
+`getevent` 的影子对照在芙兰有 87 处、村纱有 138 处不一致。这是 plang 读未初始化事件字节的已知情况，按录像结果走。
+
+**结果**（浮点容忍 0；液体为逐帧粒子快照）：
+
+| 录像 | 帧数 | 脚本记录 | 液体 | 网页版 trace |
+| --- | ---: | ---: | --- | --- |
+| 芙兰 Easy 通关 | 50,267 | 66,745,475 一致 | 50,266 帧逐位一致 | 与 Linux 宿主逐字节相同（1,312,836,523 字节） |
+| 村纱 Easy 通关 | 69,204 | 94,004,005 一致（vspace 21,503 个全部用上） | 逐位一致 | 相同（1,860,678,558；改正后的构建） |
+| menus-1 | 3,900 | 2,519,097 一致 | 一致 | 相同（49,419,212） |
+| practice-marisa-1 | 4,530 | 3,676,710 一致 | 一致 | 相同（72,527,880） |
+| pause-marisa-1 | 6,900 | 5,843,973 一致 | 一致 | 相同（112,340,965） |
+| story-kanako-1 | 7,100 | 7,425,612 一致 | 一致 | 相同（139,939,986） |
+| story-marisa-1 | 11,100 | 11,405,698 一致 | 一致 | 相同（217,172,565） |
+| practice-marisa-2 | 11,450 | 15,913,392 一致 | 一致 | 相同（297,596,428） |
+
+宿主录像和芙兰的网页版 trace 是在第 58 项之前的构建上跑的。改正之后，这七份在 Linux 宿主上重跑，脚本记录数不变、仍然一致。
+
+回归（第十一轮）：human-3 12,591,449 条、Marisa 74,622,031 条、reimu-1 177,497,563 条（多跑一帧）、reimu-2 135,319,540 条仍全部一致；宿主检查 52 项、canvas 31 项、文字（含新的富文本检查）34 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；网页版重新编译通过（wasm 3,070,224 字节）。
+
 ## 用法
 
 ```bash
@@ -266,6 +306,6 @@ python3 -I tools/rectrace.py compare work/oracle/runs/<名字>/trace.bin work/po
 
 ## 下一步
 
-1. 换下一份录像（PLAN 的 B 项）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。
+1. 换下一份录像（PLAN 的 B 项；第十一轮的八份已全部一致）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。
 2. ~~网页版对照~~ 完成：Chrome 里 Marisa 全程与 Linux 宿主逐字节相同。以后每份新录像也在浏览器里跑一遍。
 3. 绘制：用截图对照（第 28 篇）。液体、`canvas.line`、plang 气泡与立绘已完成；tilemap 的 Frameset 图块原版只画第 0 帧。

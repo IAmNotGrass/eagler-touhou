@@ -54,7 +54,7 @@ def main():
         run(prefix+'c.plot(d).center(0,0,"ignored").scale(2,3,"ignored").translate(1,2,"ignored");')
         # Exercise the actual SQ -> native binding -> queue -> GL -> window path.
         screenshot=root/'chain.bmp'
-        run('_system_set_clientrect(32,24);local a=_composition_create_canvas(16);local b=_composition_create_canvas(16);local d=_composition_create_dot();a.clear();a.plot(d).scale(5,4,"ignored");if(b.color(1,0,0)!=b)throw "wrong receiver";b.translate(2,3,"ignored").blend(0,1);a.publish();b.color(0,0,1);b.plot(d).scale(6,5).translate(20,9).color(0,1,0).blend(0,1);b.publish();d=null;a=null;b=null;collectgarbage();',flags=('--sdl','--canvas-capture',str(screenshot)),gpu=True,message='CANVAS rendered submissions=2')
+        run('_system_set_clientrect(32,24);local a=_composition_create_canvas(16);local b=_composition_create_canvas(16);local d=_composition_create_dot();a.clear();a.plot(d).scale(5,4,"ignored");if(b.color(1,0,0)!=b)throw "wrong receiver";b.translate(2,3,"ignored").blend(0,1);a.publish();b.color(0,0,1);b.plot(d).scale(6,5).translate(20,9).color(0,1,0).blend(0,1);b.publish();d=null;a=null;b=null;collectgarbage();',flags=('--sdl','--resolution','32x24','--canvas-capture',str(screenshot)),gpu=True,message='CANVAS rendered submissions=2')
         data=screenshot.read_bytes();assert data[:2]==b'BM'
         offset=struct.unpack_from('<I',data,10)[0];width,height=struct.unpack_from('<ii',data,18);bits=struct.unpack_from('<H',data,28)[0]
         assert (width,abs(height))==(32,24) and bits in (24,32),(width,height,bits)
@@ -67,7 +67,7 @@ def main():
                 assert (r,g,b)==expected,(x,y,(r,g,b),expected)
         # Sprite binding, sentinel dimensions, queue ownership, and actual pixels.
         sprite_capture=root/'sprite.bmp'
-        run('_system_set_clientrect(32,24);local c=_composition_create_canvas(8);local d=_composition_create_dot();local s=_composition_create_sprite(d,0,0,-1,-1,0,0);if(s.width!=1 || s.height!=1)throw "sprite dimensions";c.clear();c.plot(s).scale(5,4).translate(2,3).color(1,0,0).blend(0,1);c.publish();s=null;d=null;c=null;collectgarbage();',flags=('--sdl','--canvas-capture',str(sprite_capture)),gpu=True,message='CANVAS rendered submissions=1')
+        run('_system_set_clientrect(32,24);local c=_composition_create_canvas(8);local d=_composition_create_dot();local s=_composition_create_sprite(d,0,0,-1,-1,0,0);if(s.width!=1 || s.height!=1)throw "sprite dimensions";c.clear();c.plot(s).scale(5,4).translate(2,3).color(1,0,0).blend(0,1);c.publish();s=null;d=null;c=null;collectgarbage();',flags=('--sdl','--resolution','32x24','--canvas-capture',str(sprite_capture)),gpu=True,message='CANVAS rendered submissions=1')
         data=sprite_capture.read_bytes();offset=struct.unpack_from('<I',data,10)[0];width,height=struct.unpack_from('<ii',data,18);bits=struct.unpack_from('<H',data,28)[0];stride=((width*bits+31)//32)*4
         assert (width,abs(height))==(32,24) and bits in (24,32)
         for y in range(24):

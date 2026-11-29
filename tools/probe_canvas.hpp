@@ -169,7 +169,7 @@ public:
                 float sw=(float)screen_width,sh=(float)screen_height;
                 auto nx=[&](float x){float d=x-ox;d=d+d;return d/sw-1.0f;};
                 auto ny=[&](float y){float d=y-oy;d=d+d;return 1.0f-d/sh;};
-                if(!builtin_line_){finish_batch();builtin_line_=backend.gl().compile("#version 330\nin vec4 input_color;out vec4 result;void main(){result=input_color;}");}
+                if(!builtin_line_){finish_batch();builtin_line_=backend.gl().compile("#version 330\nin vec4 input_color;out vec4 result;void main(){result=clamp(input_color,0.0,1.0);}");}
                 int viewport_width=screen_width,viewport_height=screen_height;
                 if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
                 backend.gl().draw_line(*builtin_line_,target,viewport_width,viewport_height,nx(l[0]),ny(l[1]),nx(l[2]),ny(l[3]),{{l[4],l[5],l[6],l[7]}},device_blend_,draw_batch(target));
@@ -198,7 +198,11 @@ public:
                 // Native embedded font PS: sample R; min((R-.5)*3.5+.5,1)
                 // becomes alpha, multiplied by the saturated vertex color.
                 if(!shader && command.text){if(!builtin_font_){finish_batch();builtin_font_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){float a=min((texture(image,input_texcord).r-0.5)*3.5+0.5,1.0);result=vec4(1,1,1,a)*clamp(input_color,0.0,1.0);}");}shader=builtin_font_;}
-                if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*input_color;}");}shader=builtin_;}
+                // graphics_dx11's built-in pixel shader (ps_4_0: mov_sat r0, v1; sample; mul):
+                // the vertex colour is saturated first, so a blend alpha of 11.7 is 1 (a fading
+                // cut-in keeps its own alpha) and negative channels are 0. composition's line
+                // shader is mov_sat of the colour too; the font shader clamps likewise.
+                if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*clamp(input_color,0.0,1.0);}");}shader=builtin_;}
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}

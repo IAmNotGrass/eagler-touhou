@@ -17,16 +17,33 @@
 
 namespace probe_text {
 inline void ft_check(FT_Error error,const char *operation){if(error)throw std::runtime_error(std::string(operation)+": FreeType error "+std::to_string(error));}
-// Text with \C[r,g,b] commands removed. tints[i] is the colour in effect at byte i
-// of `text`; a command before the first visible character sets the initial colour.
-// \R[base|ruby] (',' also separates): the base stays in `text`, bytes
-// [first, last) of it carry the ruby text (run builder 0f375460).
+// Text with its \X[...] commands removed (run builder 0f375460). tints[i],
+// sizes[i] and weights[i] are the style in effect at byte i of `text` (-1 size
+// or weight: the textbox's own); a command before the first visible character
+// sets the initial colour.
+// - \C[r,g,b] colour, \S[n] font size, \W[n] weight (atoi of the first
+//   parameter); the style copy they change lasts to the end of the text.
+// - \R[base|ruby] (',' also separates): the base stays in `text`, bytes
+//   [first, last) of it carry the ruby text.
+// - Any other single-byte letter: the command is consumed with no effect.
+// - \n, \t, \r are escapes, not commands (converted before the '[' test); they
+//   stay in `text` for decode(). A '\' with no ']' after "\X[" is dropped and
+//   the rest is text.
 struct RubySpan {size_t first,last;std::string text;};
-struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::array<float,3> tint={{1,1,1}};std::vector<RubySpan> rubies;};
+struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::vector<int> sizes,weights;std::array<float,3> tint={{1,1,1}};std::vector<RubySpan> rubies;};
+inline int text_atoi(const std::string &s){
+    size_t i=0;while(i<s.size() && (s[i]==' '||s[i]=='\t'||s[i]=='\n'||s[i]=='\r'||s[i]=='\v'||s[i]=='\f'))++i;
+    bool negative=false;if(i<s.size() && (s[i]=='+'||s[i]=='-'))negative=s[i++]=='-';
+    long long value=0;while(i<s.size() && s[i]>='0' && s[i]<='9' && value<=INT_MAX)value=value*10+(s[i++]-'0');
+    if(value>INT_MAX)throw std::runtime_error("textbox command number outside int range");
+    return negative?-(int)value:(int)value;
+}
 inline ColoredText colored_text(const std::string &text){
     if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
-    ColoredText out;std::array<float,3> current={{1,1,1}};
+    ColoredText out;std::array<float,3> current={{1,1,1}};int size=-1,weight=-1;
+    auto put=[&](char c){out.text.push_back(c);out.tints.push_back(current);out.sizes.push_back(size);out.weights.push_back(weight);};
     for(size_t i=0;i<text.size();){
+        if(text[i]=='\\' && i+1<text.size() && (text[i+1]=='n'||text[i+1]=='t'||text[i+1]=='r')){put(text[i]);put(text[i+1]);i+=2;continue;}
         if(text.compare(i,3,"\\C[")==0){
             i+=3;std::array<float,3> tint;
             for(int component=0;component<3;++component){
@@ -44,9 +61,17 @@ inline ColoredText colored_text(const std::string &text){
             ++i;
             for(int k=0;k<2;++k)if(params[k].find('\\')!=std::string::npos)throw std::runtime_error("textbox commands inside ruby are not implemented");
             RubySpan span{out.text.size(),0,params[1]};
-            for(char c:params[0]){out.text.push_back(c);out.tints.push_back(current);}
+            for(char c:params[0])put(c);
             span.last=out.text.size();out.rubies.push_back(span);
-        }else{out.text.push_back(text[i++]);out.tints.push_back(current);}
+        }else if(text[i]=='\\' && i+2<text.size() && text[i+1]!=0 && !(text[i+1]&0x80) && text[i+2]=='['){
+            char command=text[i+1];size_t close=text.find(']',i+3);
+            if(close==std::string::npos){++i;continue;} // the '\' run is freed, "X[..." stays text
+            std::vector<std::string> params(1);
+            for(size_t k=i+3;k<close;++k){char c=text[k];if(c==','||c=='|')params.emplace_back();else params.back().push_back(c);}
+            if(command=='S')size=text_atoi(params[0]);
+            else if(command=='W')weight=text_atoi(params[0]);
+            i=close+1;
+        }else put(text[i++]);
     }
     // The resource tint is the first visible character's colour (or the last command).
     out.tint=current;
@@ -144,15 +169,16 @@ public:
         if(!family.empty())faces_[family+(style.empty()?"":" "+style)]=face;
     }
     bool has(const std::string &alias)const{return faces_.count(alias)!=0;}
-    Glyph glyph(uint32_t codepoint,unsigned utf8_bytes,const Options &o){
+    Glyph glyph(uint32_t codepoint,unsigned utf8_bytes,const Options &o){return glyph(codepoint,utf8_bytes,o,o.size,o.weight);}
+    Glyph glyph(uint32_t codepoint,unsigned utf8_bytes,const Options &o,int size,int weight){
         auto found=faces_.find(o.face);if(found==faces_.end())found=faces_.find("_default");if(found==faces_.end())throw std::runtime_error("font alias not registered: "+o.face);
         FT_Face face=found->second->handle;
-        ft_check(FT_Set_Pixel_Sizes(face,o.size,o.size),"FT_Set_Pixel_Sizes");
+        ft_check(FT_Set_Pixel_Sizes(face,size,size),"FT_Set_Pixel_Sizes");
         FT_Int32 flags=FT_LOAD_NO_BITMAP;
         if(utf8_bytes!=1)flags|=FT_LOAD_NO_HINTING|FT_LOAD_NO_AUTOHINT;
         ft_check(FT_Load_Char(face,codepoint,flags),"FT_Load_Char");
         FT_GlyphSlot slot=face->glyph;
-        if(o.weight!=400 && slot->format==FT_GLYPH_FORMAT_OUTLINE)ft_check(FT_Outline_Embolden(&slot->outline,(o.weight-400)/100),"FT_Outline_Embolden");
+        if(weight!=400 && slot->format==FT_GLYPH_FORMAT_OUTLINE)ft_check(FT_Outline_Embolden(&slot->outline,(weight-400)/100),"FT_Outline_Embolden");
         ft_check(FT_Render_Glyph(slot,FT_RENDER_MODE_NORMAL),"FT_Render_Glyph");
         const FT_Bitmap &bitmap=slot->bitmap;
         if(bitmap.pixel_mode!=FT_PIXEL_MODE_GRAY && bitmap.pixel_mode!=FT_PIXEL_MODE_MONO && bitmap.width*bitmap.rows!=0)throw std::runtime_error("unsupported FreeType bitmap pixel mode");
@@ -173,8 +199,14 @@ public:
         if(o.size<1 || o.size>256 || o.weight<100 || o.weight>900 || o.margin<0 || o.margin>128)throw std::runtime_error("invalid textbox raster options");
         auto formatted=colored_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
         // Colour of each decoded codepoint; an escaped \n/\r/\t spans two bytes.
-        std::vector<std::array<float,3>> glyph_tints;{const std::string &t=formatted.text;size_t byte=0;
+        // \S and \W: the size and weight each glyph is rasterized with; lines still
+        // start at the textbox's own size (layout 0f375b10 reads the style, not the run).
+        std::vector<std::array<float,3>> glyph_tints;std::vector<int> glyph_sizes,glyph_weights;{const std::string &t=formatted.text;size_t byte=0;
             for(auto cp:codepoints){glyph_tints.push_back(formatted.tints.empty()?out.tint:formatted.tints[std::min(byte,formatted.tints.size()-1)]);
+                int size=formatted.sizes.empty()?-1:formatted.sizes[std::min(byte,formatted.sizes.size()-1)],weight=formatted.weights.empty()?-1:formatted.weights[std::min(byte,formatted.weights.size()-1)];
+                if(size<0)size=o.size;if(weight<0)weight=o.weight;
+                if(size<1 || size>256 || weight<100 || weight>900)throw std::runtime_error("textbox \\S/\\W outside implemented range");
+                glyph_sizes.push_back(size);glyph_weights.push_back(weight);
                 bool escaped=byte+1<t.size() && t[byte]=='\\' && (t[byte+1]=='n'||t[byte+1]=='r'||t[byte+1]=='t');byte+=escaped?2:cp.bytes;}}
         if(codepoints.empty())return out; // Empty text needs neither a face nor a placeholder texture.
         if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
@@ -210,7 +242,7 @@ public:
             if(cp.value=='\n'){finish(true);continue;}
             if(cp.value=='\r'||cp.value=='\t')continue; // The run builder (0f375460) frees these runs.
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
-            Glyph g=glyph(cp.value,cp.bytes,o);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
+            Glyph g=glyph(cp.value,cp.bytes,o,glyph_sizes[ci],glyph_weights[ci]);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
             int run_height=g.cell_height;
             for(auto &r:rubies){if(r.first_cp==ci){run_height=r.glyphs[0].cell_height+g.cell_height+1;r.first_glyph=placed.size();r.placed=true;}if(r.last_cp==ci)r.last_glyph=placed.size();}
             line_height=std::max(line_height,run_height);
