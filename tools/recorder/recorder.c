@@ -1284,8 +1284,10 @@ static void hook_thread_pool(void) {
 static void finish(void);
 #define CHECKPOINT_FRAMES 3600u   /* rewrite the replay once a minute, so a crash keeps most of it */
 
+static void playback_controls(void);
 static void frame_tick(void) {
     if (!vm_thread) vm_thread = GetCurrentThreadId();
+    playback_controls();
     ++frame;
     if (tracing) {
         EnterCriticalSection(&lock);
@@ -1454,10 +1456,60 @@ static unsigned long long pack_st(const SYSTEMTIME *s) {
 }
 static void WINAPI hk_LOCALTIME(SYSTEMTIME *p) { ((void (WINAPI *)(SYSTEMTIME *))real[F_LOCALTIME])(p); t_time(F_LOCALTIME, __builtin_return_address(0), pack_st(p)); }
 static void WINAPI hk_SYSTIME(SYSTEMTIME *p) { ((void (WINAPI *)(SYSTEMTIME *))real[F_SYSTIME])(p); t_time(F_SYSTIME, __builtin_return_address(0), pack_st(p)); }
+/* Speed of scripted runs (replays and --input): game.exe paces its logic
+ * thread with timeGetTime (about 67 calls a frame, notes/21), so that thread
+ * alone reads a virtual clock running `speed` times as fast; script time is
+ * pinned separately (PIN_CLOCK), so the game plays out the same. Another
+ * game.exe thread watches the logic thread and terminates the process when
+ * the time it reads jumps, so it keeps the real clock. Changing the speed or
+ * resuming from a pause rebases the virtual clock, which never jumps. */
+static unsigned speed = 1, speed_base = 1, speed_set = 1;
+static DWORD tgt_real_base, tgt_virtual_base;
+static int tgt_based;
+static DWORD virtual_time(DWORD now) {
+    if (!tgt_based) { tgt_real_base = tgt_virtual_base = now; speed_set = speed; tgt_based = 1; }
+    if (speed != speed_set) {
+        tgt_virtual_base += (now - tgt_real_base) * speed_set;
+        tgt_real_base = now; speed_set = speed;
+    }
+    return tgt_virtual_base + (now - tgt_real_base) * speed_set;
+}
 static DWORD WINAPI hk_TGT(void) {
-    DWORD r = ((DWORD (WINAPI *)(void))real[F_TGT])();
+    DWORD now = ((DWORD (WINAPI *)(void))real[F_TGT])(), r = now;
+    if (synthetic && vm_thread && GetCurrentThreadId() == vm_thread) r = virtual_time(now);
     t_time(F_TGT, __builtin_return_address(0), r);
     return r;
+}
+
+/* Player controls while a replay plays (its own keys come from the replay, so
+ * the real keyboard is free), read only with the game window in front: P
+ * pauses and resumes, Tab held plays at 4 times the --speed (at most 16). A
+ * pause holds the logic thread at the start of a frame; the window and the
+ * last picture stay up. */
+static int paused, p_was_down;
+static unsigned test_pause_at, test_pause_ms;   /* TH175REC_TEST_PAUSE=frame,ms: a pause without a keyboard (tests) */
+static void playback_controls(void) {
+    if (!playback || !main_hwnd || !real[F_GAKS] || !real[F_GFW] || !real[F_TGT]) return;
+    short (WINAPI *key)(int) = (short (WINAPI *)(int))real[F_GAKS];
+    HWND (WINAPI *front)(void) = (HWND (WINAPI *)(void))real[F_GFW];
+    DWORD (WINAPI *clock)(void) = (DWORD (WINAPI *)(void))real[F_TGT];
+    DWORD held_at = 0, test_until = 0;
+    if (test_pause_at && frame == test_pause_at) test_until = clock() + test_pause_ms;
+    for (;;) {
+        int focus = front() == main_hwnd, p = focus && key('P') < 0;
+        if (test_until) p = (paused ? clock() >= test_until : 1) && !p_was_down;
+        if (p && !p_was_down) {
+            paused = !paused;
+            if (paused) held_at = virtual_time(clock());
+            else { tgt_real_base = clock(); tgt_virtual_base = held_at; speed_set = speed; }
+            logm(paused ? "playback paused at frame %u\n" : "playback resumed at frame %u\n", frame, 0, 0, 0);
+        }
+        p_was_down = test_until ? 0 : p;
+        if (!paused) break;
+        Sleep(15);
+    }
+    unsigned fast = speed_base * 4 > 16 ? 16 : speed_base * 4;
+    speed = front() == main_hwnd && key(0x09) < 0 ? fast : speed_base;
 }
 
 static short WINAPI hk_GAKS(int vk) {
@@ -1925,6 +1977,12 @@ static void init(void) {
     liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
     liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
+    speed = env_uint("TH175REC_SPEED", 10, 1);
+    if (speed < 1) speed = 1; else if (speed > 16) speed = 16;
+    speed_base = speed;
+    { char v[32]; DWORD n = GetEnvironmentVariableA("TH175REC_TEST_PAUSE", v, sizeof v);
+      if (n && n < sizeof v) { unsigned a = 0, b = 0, i = 0; while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (unsigned)(v[i++] - '0'); if (v[i] == ',') { ++i; while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (unsigned)(v[i++] - '0'); } test_pause_at = a; test_pause_ms = b; } }
+    if (speed != 1) logm("speed %u\n", speed, 0, 0, 0);
     vspace_query_from = env_uint("TH175REC_VSPACE_QUERY_FROM", 10, 0);
     vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
     {

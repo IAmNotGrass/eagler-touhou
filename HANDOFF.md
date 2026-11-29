@@ -460,5 +460,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第十三轮（同日）：PLAN 的 C 项。对照里"同一原生函数的一串调用只差顺序"的放宽（长录像里上万串）原因是 lang_squirrel3.1.avs 的新表从 32 个节点开始（0x5dddc40），Squirrel 源码是 4，表在宿主上 rehash 后 `foreach` 的顺序不同。构建时把本地 Squirrel 改为从 32 开始（`run_entry_probe.squirrel_as_original`），16 份录像全部一致且没有换序，`compare --port` 改为默认不放过换序（`--allow-reorder`）。另外截图对照里的水面点状差异和红魔馆门窗轮廓查明是点采样落在纹素边界、液体着色器分段放大了 1/255 的差（第 28 篇第五轮）；PLAN 改为没完成的在前、完成的放到后面。
 
+第十四轮（同日）：PLAN 的绘制、录像 mod 和清理。画布按 D3D 方向画（`glClipControl`）、换四边形对角线都试过，水面点和门窗轮廓的差别不变或更多，记入第 28 篇第五轮。录像 mod：game.exe 的逻辑线程按 `timeGetTime` 定步，回放和 `--input` 运行里只让它读快 N 倍的虚拟时钟（另一个线程会在时间跳变时终止进程，所以不动它），`--speed N` 和回放时按住 Tab 加速、P 暂停，trace 与 1 倍逐条相同；启动器缓存游戏文件的哈希（`th175rec-hashes.txt`，2.5 秒 → 2 毫秒）。删掉了 `WINDOWS-CHECK.md`。见第 25 篇。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 

@@ -105,6 +105,9 @@ IMPORT HANDLE WINAPI CreateFileW(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HA
 IMPORT BOOL WINAPI MoveFileExW(LPCWSTR, LPCWSTR, DWORD);
 IMPORT BOOL WINAPI DeleteFileW(LPCWSTR);
 IMPORT DWORD WINAPI GetFileAttributesW(LPCWSTR);
+typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
+#define GetFileExInfoStandard 0
+IMPORT BOOL WINAPI GetFileAttributesExW(LPCWSTR, int, void *);
 IMPORT BOOL WINAPI CreateDirectoryW(LPCWSTR, void *);
 IMPORT BOOL WINAPI SetCurrentDirectoryW(LPCWSTR);
 IMPORT DWORD WINAPI GetFullPathNameW(LPCWSTR, DWORD, WCHAR *, WCHAR **);

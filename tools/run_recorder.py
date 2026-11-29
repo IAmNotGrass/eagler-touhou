@@ -83,6 +83,8 @@ def main():
                     help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
     ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'),
                     help='with --vspace-log: also record every collision lookup in frames FROM..TO')
+    ap.add_argument('--speed', type=int, default=1, help='playback: run N times as fast (1-16); the game plays the same')
+    ap.add_argument('--test-pause', metavar='FRAME,MS', help='playback: pause at FRAME for MS milliseconds, as the P key does (tests)')
     ap.add_argument('--capture', metavar='FRAMES',
                     help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
     ap.add_argument('--no-container', action='store_true',
@@ -107,6 +109,8 @@ def main():
     run_dir.mkdir(parents=True)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith('TH175REC_')}
+    if args.test_pause:
+        env['TH175REC_TEST_PAUSE'] = args.test_pause
     if args.liquid_frame_sync:
         env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
     if args.liquid_diagnostic_from is not None:
@@ -126,6 +130,8 @@ def main():
     opts = ['--batch']
     if args.frames:
         opts += ['--frames', str(args.frames)]
+    if args.speed != 1:
+        opts += ['--speed', str(args.speed)]
     if args.play:
         opts += ['--play', winpath(args.play)]
     if not args.player:
