@@ -1,0 +1,4 @@
+# Export checksums refer to exact bytes, including original line endings.
+* -text
+# This generated policy is retained byte for byte as replay provenance.
+models/toutetu/furthest-recorded-policy.nut -whitespace

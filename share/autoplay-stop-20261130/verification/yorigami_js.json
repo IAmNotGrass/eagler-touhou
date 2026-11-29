@@ -1,0 +1,38 @@
+{
+  "recording": {
+    "role": "yorigami_js",
+    "ending": "yorigami_js",
+    "difficulty": "easy",
+    "frames": 95072,
+    "stages": 7,
+    "knockdowns": 1,
+    "continues": 1,
+    "playback": false,
+    "replay_bytes": 334546
+  },
+  "playback": {
+    "role": "yorigami_js",
+    "ending": "yorigami_js",
+    "difficulty": "easy",
+    "frames": 95072,
+    "stages": 7,
+    "knockdowns": 1,
+    "continues": 1,
+    "playback": true,
+    "replay_bytes": 334546
+  },
+  "audit": {
+    "verified": true,
+    "frames": 95072,
+    "checks": 1584,
+    "mismatches": 0,
+    "missingChecks": 0,
+    "status": "frames 95072\nplayback 95072 95072\nsync 1584 0 0\n",
+    "replaySha256": "520e379f9e781bdfd164cdb24e25ff139596c06ce2382b908cf80e663f1ac6ab",
+    "recordingSaveSha256": "ca03f0333a0481139134b7fc94a6fd77cc4c48c4ef8709a8d6f800172a60841e",
+    "playbackSaveSha256": "ca03f0333a0481139134b7fc94a6fd77cc4c48c4ef8709a8d6f800172a60841e",
+    "identicalCanonicalFinalSave": true,
+    "observedAt": "2026-11-29T18:03:13.151232+08:00",
+    "checkInterval": 60
+  }
+}
