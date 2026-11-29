@@ -77,6 +77,9 @@ def main():
     if not compiler.is_file() or not config.is_file():p.error('Install and activate Emscripten in --sdk first')
     env=os.environ.copy();env.update(EMSDK=str(sdk),EM_CONFIG=str(config),EMCC_CORES='4')
     vendor=project/'work/vendor/squirrel-3.1';gif=project/'work/vendor/giflib-6.1.3'
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+    from run_entry_probe import squirrel_as_original
+    squirrel_as_original(vendor)
     sources=[project/'tools/entry_probe.cpp',project/'tools/probe_squtil.cpp',*sorted((vendor/'squirrel').glob('*.cpp')),*[vendor/'sqstdlib'/(name+'.cpp') for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]]
     # -mno-nontrapping-fptoint: out-of-range and NaN float->int conversions give
     # INT_MIN like x86 cvttss2si (the original), not wasm's saturating result

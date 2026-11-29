@@ -75,7 +75,9 @@ class DestructorTraceTest(unittest.TestCase):
     def compare(self, a, b, effect=False):
         traces = {'original':self.trace(a, effect=effect), 'port':self.trace(b, offset=100, effect=effect)}
         with patch.object(rectrace, 'records', side_effect=traces.__getitem__), contextlib.redirect_stdout(io.StringIO()):
-            return rectrace.compare('original','port',port=True)
+            # These cases are about destructor id reservation in reordered removal
+            # runs, which only --allow-reorder accepts (off by default, notes/22 round 13).
+            return rectrace.compare('original','port',port=True,allow_reorder=True)
 
     def test_reordered_removals_preserve_later_reference(self):
         self.assertEqual(self.compare([(3, 7), (4, 8)], [(4, 8), (3, 7)]), 0)

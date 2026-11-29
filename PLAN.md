@@ -1,10 +1,55 @@
 # th175 移植计划（接手说明）
 
-最后更新：2026-11-29。完成一项后更新本文件的"进度"和对应条目；细节写进 `notes/` 下的分篇。
+最后更新：2026-11-29。没完成的在前，完成的放在后面的"已完成"。完成一项后把它从"待办"移到"已完成"；细节写进 `notes/` 下的分篇。
 
 ## 目标
 
 把東方剛欲異聞（th175）移植到网页（eagler-touhou）。做法是**行为反编译，并用原版逐条对照来验证**：原版不能存录像，所以我们自己做了录制器（第 21 篇），用它录下原版的脚本可见行为，再让移植版宿主回放同一份输入、输出同格式的 trace 逐条比较（第 22 篇）。第一处不一致就是下一个要还原的地方。字节匹配重编已判断不可行（插件全部 /GL LTCG、两个 MSVC 版本、部分 clang 目标文件），长期方向是静态重编译，也同样用这套对照验证。
+
+## 待办
+
+字母只是分组，不是严格的先后。
+
+### B. 录像覆盖（主线）
+
+主线要继续，就需要覆盖更多内容的录像，每份都要对到全部一致。还没有录的：
+
+- 魔理沙和其他角色的通关（用户正在训练 autoplay 打通未解锁的角色），Normal / Hard。
+- 其他结局、staff roll、通关后的解锁画面。
+- 挑战（「剛欲な挑戦」，要解锁了的存档）；free battle（当前标题菜单没有找到入口）。
+
+每份新录像的做法（第 22 篇第十一、十二轮）：
+
+1. 原版基准：Windows 或 Linux 上录的录像用 `run_recorder.py <名字> --play <录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`；宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。
+2. 宿主：`rectrace.py input` 把原版 trace 转成输入，`run_entry_probe.py --replay … --saves-from … --trace … --no-liquid-streams --vspace-memory <同一次原版运行的 vspace-memory.bin> --liquid-diagnostic …`，`rectrace.py compare --port` 和 `tools/compare_liquid_state.py` 对照。
+3. 网页版：`tools/run_web_oracle.mjs --script-only --no-liquid-streams --vspace-memory …`，trace 应与 Linux 宿主逐字节相同。
+4. 截图（第 28 篇）：原版 `--capture`，宿主 `--capture-frames`，`work/capture_match`。
+5. 改了宿主之后，把全部已有录像重跑一遍（第 22 篇"回归"）。
+
+### A. 绘制
+
+截图对照（第 28 篇）剩下的差异都还没处理，目前都判断为两条 GPU 路径（原版 D3D11 → DXVK → Vulkan，宿主 OpenGL）的差别，不是宿主的逻辑错误：
+
+- `int frame` 着色器（`ground_wave.fx`、`wavelet.fx`、`wavelet2.fx`、`steam_fluctuation.fx`）把 float 的位当 int 读，sin 的参数约 10⁸，结果取决于 GPU 的范围缩减。不处理。
+- 标题球体、火球、体力球内部的细小纹路（`sphere.fx` 等）：ripple 的 step 已与原版机器码逐位对照过（第 10 篇，608 次 step），而且只用种子固定的 rand，所以差别在着色器的超越函数精度。不处理。
+- 水的内部、边缘和水滴上零散的点（第 28 篇第五轮）：`liquid0.fx` 对叠加出来的画布按 0.80 / 0.83 / 0.9 分段取色，叠加值差一级就换颜色。粒子状态和水滴位置都与原版一致；差的一级来自粒子贴图的光栅化和采样。可能的原因是宿主画进画布时上下翻转（GL 的画布原点在左下），要验证需要读出原版的中间画布。
+- 红魔馆背景的门窗轮廓（芙兰第 8,700 帧）：门窗图以 0.35 / 0.5 / 0.75 倍点采样画进画布，像素中心正好落在纹素边界上，取哪一边取决于插值差的 1 ulp（第 28 篇第五轮）。
+- 上面两条如果要在这台机器上对上：试让宿主按 D3D 的方向画画布（`glClipControl`，WebGL2 没有），最后上屏时翻转；先让录制器读出原版某条绘制之后的画布来确认。
+
+### E. 录像 mod 的剩余部分
+
+- DirectInput 手柄和 Steam Input 不录（运行时隐藏 DirectInput 手柄）。
+- 不能按关卡切分，没有暂停、快进。
+- 启动器每次都完整哈希游戏文件（约 2.4 秒），可以按大小和修改时间缓存。
+- 格式 1 的录像（2026-11-29 之前录的）没有实体边界，回放依赖进程的堆内容。
+
+### 清理
+
+- `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
+
+### F. 以后：联机
+
+已确认所有脚本只读 `_vpad1`，原版没有任何双人模式，所以联机对战和合作都要先新做一个双人模式，这是游戏改造，不只是网络同步。延迟锁步可以建立在现有的确定性输入注入上；原版的液体在多次运行间不确定，移植版的液体按固定调度计算，是确定的。回滚需要完整的状态快照，在闭源二进制上很难，在完成反编译的移植版上容易得多。建议等主线完成后，在移植版上做。
 
 ## 工作循环
 
@@ -22,11 +67,11 @@ python3 -I tools/run_port_oracle.py <名称>
 ## 规则
 
 - 仓库里不能有原版资源或由原版资源导出的内容。`work/` 已被忽略，录像、反编译报告、解包文件都放在这里。
-- 不写 Steam 存档目录。录制和回放都从 `work/oracle/fixture` 的存档副本开始。
+- 不写 Steam 存档目录。录制和回放都从存档副本开始（`work/oracle/fixture`、录像内嵌的存档、宿主录像的 `saves/`）。
 - 只在用户要求时提交、推送；远程是 `origin`（github.com/IAmNotGrass/th175）。
 - 比较规则（哪些差异被视为相同）写在第 22 篇，改 `rectrace.py compare --port` 时同步更新。
 
-## 进度
+## 已完成
 
 | 项 | 状态 |
 | --- | --- |
@@ -37,55 +82,16 @@ python3 -I tools/run_port_oracle.py <名称>
 | reimu-2（Linux 上录的灵梦故事模式，帧号 0–93,615）对齐 | 关闭液体结果流、带原版的 vspace 内存记录、对固定调度基准 `reimu-2-sync2`：粒子状态与脚本 135,319,540 条全部逐位一致（第 22 篇第十轮） |
 | autoplay 分支的八份录像（第 22 篇第十一轮） | 全部一致：芙兰 Easy 通关 50,267 帧 66,745,475 条、村纱 Easy 通关 69,204 帧 94,004,005 条（Windows 原版录、Proton 回放），宿主录像 menus-1、pause-marisa-1、practice-marisa-1/2、story-kanako-1、story-marisa-1；粒子状态逐位一致，网页版 trace 与 Linux 宿主逐字节相同 |
 | 音乐室、按键设置、暂停后重新开始（第 22 篇第十二轮） | 全部一致：按 `AUTOPLAY.md` 的接口需求补了 8 个原生函数的原版行为（含四个 pad 的按键分配、`_input_getstate` 为按着的键数），宿主录的 menus-2、musicroom-1、pause-marisa-2 与原版逐条一致，网页版逐字节相同 |
-| 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`，Marisa 和 human-3 的粒子状态逐帧逐位一致；绘制未做 |
+| 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`。原版的不确定性来自工作线程的调度（积压决定步长），录制器 `--liquid-frame-sync` 固定后逐位可复现；宿主按同样的调度实现，粒子状态逐位一致 |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制也已完成（第 28 篇第三轮），reimu-2 的对话帧与原版逐像素相同 |
 | vspace 碰撞 | 完成（第 24 篇）；全部录像的查询与原版一致（第十一轮改正了层数循环跑满时的格子单位）。新实体前两次查询的单向 barrier 取决于原版未初始化的堆内存，对照时用录制器的 vspace 内存记录（`--vspace-log` / `--vspace-memory`） |
-| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器；格式 2 记下 vspace 新实体未初始化的边界（`VBND`）并在回放时写回，与另一台设备的实现兼容；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过 |
-| libm 逐位一致 | 完成：Linux 宿主与网页版都与原版相同（按 double 调用再转 float） |
-| 网页版对照（D） | 完成：Chrome 中 Marisa 全程 41,472 帧、reimu-2 全程 93,617 帧的 trace 与 Linux 宿主逐字节相同（第 22 篇第八、十轮）。网页版编译带 `-mno-nontrapping-fptoint`（越界的浮点转整数与 x86 相同），内存上限 2 GB |
-
-## 待办
-
-字母只是分组，不是严格的先后。当前节奏：
-
-1. B 新录像：human-3、Marisa、reimu-2 和 autoplay 分支的八份（芙兰、村纱通关，神奈子开头，菜单、暂停、教程）都已全部一致，主线要继续就需要覆盖更多内容的录像（其他角色、Normal/Hard、free battle、挑战、结局后的解锁等）。用录像 mod 在 Windows 或 Linux 上录，**录制时加 `--liquid-frame-sync`**（否则有水之后回放会与实际操作分开，第 22 篇第九轮），交回 `.th175r`；对照前用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准（第 27 篇）。灵梦故事模式 reimu-2 已全部一致（第 22 篇第十轮）。对照基准用 `run_recorder.py --play <去掉液体流的录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 录，宿主加 `--vspace-memory <同一次运行的 vspace-memory.bin>`。
-2. ~~D 网页版对照~~ 完成。每份新录像也用 `tools/run_web_oracle.mjs` 在 Chrome 里跑一遍（Linux 上 playwright-core 装在 `work/vendor/web-toolchain`）。
-3. ~~内存~~ 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB，过程中稳定在 450–560 MiB；网页版 wasm 堆峰值 382 MiB（原来超过 1 GB 失败）。剩下的主要是纹理，与原版开着的资源缓存一致。
-4. ~~A 的其余各项~~ 完成（第 28 篇第三轮）：开场标志、注音、plang 气泡与立绘已与原版逐像素一致，tilemap 的 Frameset 图块原版本来就只画第 0 帧。截图对照剩下的见第 28 篇"剩下的差异"：紫色烟雾等 `int frame` 着色器的大参数 sin（GPU 相关，不算宿主错误）；标题球体、火球等的细小纹路，疑为 `sphere.fx` 等超越函数在两条 GPU 路径上的精度差，未排除 ripple。
-5. 宿主录像（第 22 篇"在宿主上录、在原版上对照"）：autoplay 分支的六份（第十一轮）和音乐室、按键设置、暂停后重新开始三份（第十二轮）都已一致，`AUTOPLAY.md` 的接口需求已全部实现。还没有录的：魔理沙和其他角色的通关、其他结局、staff roll、通关解锁、挑战（需要解锁的存档）。
-6. `WINDOWS-CHECK.md` 的 human-3 部分没有交回结果；它要回答的问题已由 Marisa 回答（Windows 录、Linux 放），可以删掉。
-
-### A. 主线：沿对照顺序补实现
-
-完成标准：每份录像全部没有差异，然后换下一份。human-3 已达到（第 22 篇第六轮）。
-
-1. ~~libm 逐位一致~~ 完成。原因不在 libm 本身：原版的数学函数把 float 转成 double 调用 CRT，再舍入成 float；宿主的 sqstdmath 用了 float 版本（sinf 等）。宿主改为同样按 double 调用后，glibc 的结果舍入成 float 与原版完全相同，`--ulps` 已默认 0。如果网页版（D 项）发现 musl 的 double 结果舍入后不同，再考虑静态重编译原版的数学函数。
-2. 绘制：用逐帧截图对照（第 28 篇。第四轮（芙兰、村纱）改了两处：composition 的屏幕是配置的分辨率、客户区只是窗口（`--resolution`），内置图片/画线着色器先把顶点颜色钳到 [0,1]；新看到的落下水滴位置、红魔馆门窗轮廓未处理。录制器 `--capture`、宿主 `--capture-frames`、`tools/capture_image.py`）。液体已画（reimu-2 第 5,000 帧水块逐像素同形）。画线、GIF 资源的 Sprite 几何、文字基线、注音粗细已按原版改好（第 28 篇第二轮）。文字按绘制位置的小数部分逐字取整后，`SCORE:` 等文字与原版逐像素一致。第三轮（第 28 篇）：开场标志（RGB 的 PNG 补 alpha 255）、注音（用默认字体）、plang 气泡和立绘（按 PLangVM 的 prepare/draw 实现）都已逐像素一致；reimu-2 每 600 帧一张的 156 张对照里，剩下的一类是 `ground_wave.fx` 等把 float 的位当 `int frame` 读、sin 参数约 10⁸，结果取决于 GPU（原版走 DXVK/Vulkan，宿主走 OpenGL），不算宿主错误；另一类是标题球体、火球内部的细小纹路，疑为着色器超越函数在两条 GPU 路径上的精度差（ripple 的 step 只用种子固定的 rand，未在真实运行里比过）。
-3. ~~液体~~ 完成。原版的不确定性来自工作线程的调度（积压决定步长），录制器 `--liquid-frame-sync` 固定后逐位可复现；宿主按同样的调度实现了求解器，粒子状态逐位一致（第 27 篇）。历史上异步调度录的录像（不带固定调度）在有水之后与宿主不同，对照时要用固定调度基准。
-
-### B. 录像覆盖
-
-主线推进到哪里，就录哪里。需要的录像：每个可选角色的故事模式、每一关、free battle、挑战（charenge）、结局、设置与按键配置。命名用 `<内容>-<序号>`，例如 `story-marisa-1`。
-
-### C. 精度
-
-- 查清音频和 `setposition` 那几串调用为什么会换顺序（推测是遍历以对象为键的表，顺序随堆地址变化）。
-
-### D. 网页版
-
-把 `--trace`/`--replay` 接进网页构建，让对照也能在浏览器里跑。
-
-### E. 录像 mod（给玩家）
-
-完成，见第 25 篇。玩家把 `th175rec.exe`、`th175rec.dll` 放到游戏目录：直接运行是录制（关游戏后存到 `replays\`），把 `.th175r` 拖到 exe 上是回放。录像带游戏版本哈希、起始存档（内嵌副本）、确定性设置和每 60 帧的同步哈希，human-3 只有 8,781 字节；完整 trace 由我们在本地回放重跑得到（`rectrace.py replay-input` 也能转成输入脚本）。`python3 -I tools/build_recorder.py --dist` 打包玩家下载。
-
-剩下的：Windows 本机实测；DirectInput 手柄和 Steam Input 不录（运行时隐藏 DirectInput 手柄）；不能按关卡切分，也没有暂停、快进。
-
-只有原版模式下录的录像对反编译有用；mod 新增模式里录的只能验证 mod 自己。
-
-### F. 以后：联机
-
-已确认所有脚本只读 `_vpad1`，原版没有任何双人模式，所以联机对战和合作都要先新做一个双人模式，这是游戏改造，不只是网络同步。延迟锁步可以建立在现有的确定性输入注入上；原版的液体在多次运行间不确定，移植版的液体按固定调度计算，是确定的。回滚需要完整的状态快照，在闭源二进制上很难，在完成反编译的移植版上容易得多。建议等主线完成后，在移植版上做。
+| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器（`python3 -I tools/build_recorder.py --dist` 打包）；格式 2 记下 vspace 新实体未初始化的边界（`VBND`）并在回放时写回，与另一台设备的实现兼容；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过。只有原版模式下录的录像对反编译有用 |
+| libm 逐位一致 | 完成：原版的数学函数把 float 转成 double 调用 CRT 再舍入，宿主同样按 double 调用；Linux 宿主与网页版都与原版相同，`--ulps` 默认 0 |
+| 网页版对照（D） | 完成：`--trace`/`--replay` 已接进网页构建；Chrome 中 Marisa 全程、reimu-2 全程以及之后的每份录像，trace 都与 Linux 宿主逐字节相同（第 22 篇第八、十、十一、十二轮）。网页版编译带 `-mno-nontrapping-fptoint`（越界的浮点转整数与 x86 相同），内存上限 2 GB |
+| 内存 | 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB；网页版 wasm 堆峰值 382 MiB |
+| 绘制（A）已对上的部分 | 液体（水块形状）、画线、GIF 资源的 Sprite 几何、文字基线与逐字取整、注音（默认字体、粗细 0）、开场标志（RGB 的 PNG 补 alpha 255）、plang 气泡和立绘、tilemap 的 Frameset 图块（原版只画第 0 帧）、屏幕尺寸取配置的分辨率（`--resolution`）、内置着色器先把顶点颜色钳到 [0,1]（第 28 篇第二到四轮） |
+| Squirrel 表的初始大小 | 完成（第 22 篇第十三轮）：原版的新表从 32 个节点开始（Squirrel 源码是 4），`foreach` 的顺序因此不同；构建时改本地 Squirrel 后，全部录像都不再有换序的调用，对照默认不再放过换序 |
+| 宿主录像与 autoplay | 完成：`run_entry_probe.py --record` 记下宿主上玩的按键和起始存档，`--autoplay agent.nut` 接 autoplay（`AUTOPLAY.md`）；`AUTOPLAY.md` 的接口需求已全部实现 |
 
 ## 从哪里读起
 
@@ -93,10 +99,11 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/22-port-trace.md`：宿主 trace、比较规则、每一轮发现的差异、当前结果和回归命令。
 - `notes/23-plang-vm.md`：剧情脚本 VM 的格式与执行规则。
 - `notes/24-vspace.md`：碰撞空间（几何、形状测试、四叉树顺序、推回、方向探测），以及"影子对照"的做法：先用录像结果驱动、统计宿主结果的不一致，降到 0 再切换。
-- `notes/25-replay-mod.md`：玩家用的录像 mod：`.th175r` 格式、录制与回放、同步哈希、存档隔离、Windows 启动器。
+- `notes/25-replay-mod.md`：玩家用的录像 mod：`.th175r` 格式（含 `VBND`）、录制与回放、同步哈希、存档隔离、Windows 启动器。
 - `notes/26-liquid-solver-handoff.md`：Windows 上的会话交接液体对照时的记录（固定调度基准、浏览器对照命令）。
 - `notes/27-liquid.md`：液体引擎：工作线程调度、原生函数、粒子与网格、每一步的计算顺序、粒子快照对照。
 - `notes/28-frame-capture.md`：逐帧截图对照：录制器截原版后备缓冲、宿主截图、帧的对应、液体绘制的结果和剩下的画面差异。
 - `notes/29-memory.md`：宿主内存：`TH175_MEMSTAT` 测量、BGM 解码、vspace 节点释放、音频队列。
+- `AUTOPLAY.md`：给另一台设备的 autoplay 任务说明与接口需求。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。
-- `WINDOWS-CHECK.md`（临时）：在 Windows 原生环境构建录像 mod、回放 human-3 并与 Linux 上的原版录制逐帧对照的任务说明，数据在 `share/human-3/`。结果交回后删除。
+- `WINDOWS-CHECK.md`（临时）：在 Windows 原生环境构建录像 mod、回放 human-3 并与 Linux 上的原版录制逐帧对照的任务说明，数据在 `share/human-3/`。可以删掉（见"清理"）。

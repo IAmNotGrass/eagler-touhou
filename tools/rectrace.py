@@ -418,7 +418,7 @@ def close(x, y, ulps, misses):
     return x == y
 
 
-def compare(a, b, until=None, context=6, port=False, ulps=0):
+def compare(a, b, until=None, context=6, port=False, ulps=0, allow_reorder=False):
     sa, sb = script_stream(a, until, port), script_stream(b, until, port)
     history = collections.deque(maxlen=context)
     n = reordered = 0
@@ -426,11 +426,13 @@ def compare(a, b, until=None, context=6, port=False, ulps=0):
     reordered_by = collections.Counter()
     ra, rb = next(sa, None), next(sb, None)
     while ra is not None and rb is not None:
-        # Port mode: a run of calls to one native that differs only in order
-        # (e.g. iterating a table whose order follows heap addresses) is accepted.
+        # With --allow-reorder, a run of calls to one native that differs only in
+        # order is accepted (counted). Off by default since the host's tables start
+        # at 32 nodes like the original's (notes/22 round 13): every recording now
+        # matches without it, so a reordering is a real difference again.
         if ra != rb and close(ra, rb, ulps, misses):
             ra = rb
-        if port and ra != rb and ra['t'] == rb['t'] == 'ncall' and ra['native'] == rb['native']:
+        if port and allow_reorder and ra != rb and ra['t'] == rb['t'] == 'ncall' and ra['native'] == rb['native']:
             run_a, next_a = take_call_run(ra, sa)
             run_b, next_b = take_call_run(rb, sb)
             if run_a == run_b:
@@ -1234,6 +1236,7 @@ def main():
     c.add_argument('--port', action='store_true', help='B is a port/host trace: match natives by name, start at boot')
     c.add_argument('--context', type=int, default=6)
     c.add_argument('--ulps', type=int, default=0, help='accept floats this many ulps apart (counted); libm differences')
+    c.add_argument('--allow-reorder', action='store_true', help='port mode: accept a run of calls to one native that differs only in order (counted)')
     k = sub.add_parser('input', help='write a replay input script from a recorded trace')
     k.add_argument('trace'); k.add_argument('out')
     ri = sub.add_parser('replay-info', help='check and describe a replay file')
@@ -1293,7 +1296,7 @@ def main():
         Path(args.out).write_text(input_script(args.trace), encoding='utf-8')
         print(f'wrote {args.out}')
     else:
-        sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps))
+        sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps, args.allow_reorder))
 
 
 if __name__ == '__main__':

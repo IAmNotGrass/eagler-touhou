@@ -15,12 +15,33 @@ import tempfile
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import os
 import sys
 
 
+def squirrel_as_original(vendor):
+    """Make the local Squirrel 3.1 tree behave as the game's lang_squirrel3.1.avs
+    where the two differ (notes/22 round 13). The vendor tree is not in the
+    repository, so the change is applied here, before every build:
+    - a new table starts at 32 nodes, not MINPOWER2 (4): the original's SQTable
+      constructor (0x5dddc40 in a 05db0000 image) loads 0x20 before doubling to
+      the requested size. Rehash still clamps to 4 and shrinks while above 4, as
+      stock. Table layout, and so the order a foreach visits keys, depends on it
+      (each rehash reinserts and reorders the chains)."""
+    unit = vendor / 'squirrel' / 'sqtable.cpp'
+    text = unit.read_text()
+    mine = 'SQInteger pow2size=32;  /* th175: lang_squirrel3.1.avs SQTable starts at 32 nodes */'
+    patched = re.sub(r'SQInteger pow2size=MINPOWER2;', mine, text, count=1)
+    if patched != text:
+        unit.write_text(patched)
+    if mine not in patched:
+        raise ValueError(f'{unit}: SQTable constructor not as expected')
+
+
 def build(vendor, work, source, sdl_root=None, giflib=None):
+    squirrel_as_original(vendor)
     includes = vendor / 'include'
     units = sorted((vendor / 'squirrel').glob('*.cpp')) + [source.with_name('probe_squtil.cpp')]
     units += [vendor / 'sqstdlib' / f'{name}.cpp' for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]
