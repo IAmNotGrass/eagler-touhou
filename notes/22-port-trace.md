@@ -312,6 +312,21 @@ menus-1 第 0 帧的 `_audio_set_volume`：`200_sound.nut` 的 `setvolume` 用 `
 结果：全部 16 份录像（human-3、Marisa、reimu-1、reimu-2、芙兰、村纱、menus-1、menus-2、musicroom-1、pause-marisa-1/2、practice-marisa-1/2、story-kanako-1、story-marisa-1）都与原版一致，而且**没有一串调用需要换序**（改正前，例如 reimu-2 有 17,899 串、村纱 14,590 串、human-3 2,145 串）。所以 `rectrace.py compare --port` 不再默认放过换序，要 `--allow-reorder` 才打开（"对照规则"）。网页版重新编译，musicroom-1 的 trace 仍与 Linux 宿主逐字节相同。
 
 
+## 第十六轮：依神姐妹、神奈子、饕餮的录像（2026-11-30）
+
+另一台设备在 `autoplay` 分支的 `share/autoplay-stop-20261130/` 交来四份 Windows 原版录像（格式 2，带 `VBND`）：依神姐妹 Easy 通关 95,072 帧、神奈子 Easy 通关 92,143 帧、饕餮推进最远的一局（第 8 关失败）123,169 帧、饕餮第 8 关练习通关 22,948 帧。按第十一轮的做法：原版加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8` 回放得到基准（同步检查 1,584 / 1,535 / 2,052 / 382 次全部通过），宿主用原版 trace 转出的输入、录像内嵌的存档和那次运行的 vspace 记录回放。
+
+饕餮两份一开始就全部一致（184,098,488 条、40,478,200 条，粒子状态逐位一致，网页版逐字节相同）。另外两份各查出一处：
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 70 | 对象的回调出错时原版不中止：依神姐妹第 43,877 帧，紫苑的 `p_jyoon_a3fire.interactive` 调 `check.nut` 的 `raytest_terrain`，读 `world.mapdata.gridsize` 报错（这时的 mapdata 没有这个键，原版同样报错，trace 里是 `callret -1`）。gameobject.avs 调 construct / destruct / interactive / determination / plot / message / kill 都不看结果：`_gameobject_interactive` 照样返回 0、继续下一个对象，出错的对象留在树里，下一帧照常调用（`_gameobject_spawn` 也不看 construct 的结果，0f3c4970）。宿主原来把回调的错误当成原生函数的错误抛出，整个 VM 停下 | `probe_gameobject.hpp` 的 `call` 不再抛出（错误由 VM 的错误处理打印），工厂出错仍然抛出（没有对象）；gameobject 的接口检查改为原版的行为（构造失败的对象留下，析构失败的对象照样移除，interactive 出错不中断遍历） |
+| 71 | 四叉树格子的遍历快照：神奈子第 60,031 帧一次接触查询的接触顺序不同。逐条对照候选（录制器 `--vspace-queries` 加新的 setter 记录和 `--vspace-watch`，见第 24 篇"逐条对照候选"），最早的差别在第 60,030 帧：原版的候选里少了几个刚被方向测试移到根格的子形状。01323f40 遍历一个格子时，如果这个格子一次取出了超过 48 个实体，就把这串记下来（格子 +0x2c、+0x30），以后再遍历这个格子直接复制记下的这串，不读链表。从格子里摘出实体（01323aa0）和把实体放进格子（01323800）会清掉记录；setter 和视野外的实体移到根格时直接插进根格的链表，不清根格的记录，所以根格这时很大时，之后移到根格的实体在别的实体查询时看不到 | `probe_vspace.hpp` 按原版保留每个格子的遍历快照（`snapshots_`），清除的时机与原版相同 |
+
+结果：四份都与原版逐条一致，粒子状态逐位一致：依神姐妹 164,672,688 条、神奈子 158,223,075 条、饕餮最远的一局 184,098,488 条、饕餮第 8 关 40,478,200 条。宿主改动之后全部旧录像重跑，仍全部一致（human-3 12,591,449 条、Marisa 74,623,191 条、reimu-1 177,497,562 条、reimu-2 135,319,539 条、芙兰 66,745,474 条、村纱 94,004,004 条和九份宿主录像；后四份比上次少一条，是这次 `--frames` 少跑了最后一帧的帧号，比到的都相同）；gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项通过。网页版（改动后重新编译）的依神姐妹、神奈子 trace 与 Linux 宿主逐字节相同；饕餮两份在改动之前跑过网页版，也逐字节相同。
+
+截图（第 28 篇的做法，每 600 帧一张）：依神姐妹 158 张、神奈子 152 张、饕餮最远的一局 205 张、饕餮第 8 关 38 张，完全相同的分别 24、20、26、6 张。大差异集中在用 `steam_fluctuation.fx` 的两关（瀑布 `stage_waterhell`、温泉街 `stage_town`），属于第 28 篇的 `int frame` 着色器。
+
 ## 用法
 
 ```bash

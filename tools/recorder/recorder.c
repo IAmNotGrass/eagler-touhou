@@ -1984,6 +1984,17 @@ static void init(void) {
       if (n && n < sizeof v) { unsigned a = 0, b = 0, i = 0; while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (unsigned)(v[i++] - '0'); if (v[i] == ',') { ++i; while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (unsigned)(v[i++] - '0'); } test_pause_at = a; test_pause_ms = b; } }
     if (speed != 1) logm("speed %u\n", speed, 0, 0, 0);
     vspace_query_from = env_uint("TH175REC_VSPACE_QUERY_FROM", 10, 0);
+    {
+        char spec[128];
+        DWORD n = GetEnvironmentVariableA("TH175REC_VSPACE_WATCH", spec, sizeof spec);
+        for (const char *s = n && n < sizeof spec ? spec : ""; *s && vspace_watch_n < 4;) {
+            unsigned v = 0;
+            while (*s >= '0' && *s <= '9') v = v * 10 + (unsigned)(*s++ - '0');
+            vspace_watch_id[vspace_watch_n++] = v;
+            while (*s && *s != ',') ++s;
+            if (*s == ',') ++s;
+        }
+    }
     vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
     {
         char spec[512];

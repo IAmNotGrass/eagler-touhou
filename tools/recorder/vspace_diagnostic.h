@@ -24,7 +24,14 @@
  * version, low words) and 'R' after it (level, code; a, b, c = result,
  * contact count, mask | submask << 16). After 'R' come the entity's candidate
  * cache ('K', [0x7e..0x7f]) and contacts ('C', [0x5e..0x5f]) in order, as
- * records of up to nine entity pointers in words 3..11 (0 pads the last). */
+ * records of up to nine entity pointers in words 3..11 (0 pads the last).
+ * In the same window every position setter call (vtable +0x2c, 01325870, also
+ * used by direction tests and feedback) writes 'P' before it (x, y = the
+ * entity's node level and code; a, b, c = new x, new y, sub-shape count), then
+ * its sub-shapes as 'S' before and 'T' after: pairs (sub-shape, node level)
+ * in words 3..10. TH175REC_VSPACE_WATCH=n,n,... (creation numbers, the order of
+ * 'A' records from 0; up to 4) adds 'W' before every 'Q' and after every 'R'
+ * in the window: pairs (creation number, node level) in words 3..10. */
 static unsigned vspace_log, vspace_base, vspace_interactive_idx = ~0u;
 static unsigned vspace_records, vspace_query_from, vspace_query_to;
 static HANDLE vspace_file = INVALID_HANDLE_VALUE;
@@ -32,8 +39,12 @@ static unsigned vspace_buf[12 * 4096], vspace_len;
 /* Both take three stack arguments (ret 0xc); the constructor never reads its third. */
 typedef void *(__attribute__((thiscall)) *vspace_ctor_fn)(void *, unsigned, unsigned, unsigned);
 typedef unsigned (__attribute__((thiscall)) *vspace_lookup_fn)(void *, unsigned *, unsigned, unsigned);
+typedef unsigned (__attribute__((thiscall)) *vspace_setpos_fn)(void *, unsigned *, int, int);
 static vspace_ctor_fn vspace_ctor_real;
 static vspace_lookup_fn vspace_lookup_real;
+static vspace_setpos_fn vspace_setpos_real;
+static unsigned vspace_created, vspace_watch_n, vspace_watch_id[4];
+static const unsigned *vspace_watch_e[4];
 
 static void vspace_flush(void) {
     DWORD w;
@@ -71,6 +82,8 @@ static void *__attribute__((thiscall)) vspace_ctor_hook(void *self, unsigned a, 
             LeaveCriticalSection(&cap_lock);
         }
     }
+    for (unsigned k = 0; k < vspace_watch_n; ++k) if (vspace_watch_id[k] == vspace_created) vspace_watch_e[k] = e;
+    ++vspace_created;
     vspace_put('A', e, a, b, c);
     return e;
 }
@@ -99,16 +112,58 @@ static void vspace_put_list(unsigned kind, const unsigned *e, const unsigned *be
     }
 }
 
+static void vspace_put_watch(void) {
+    if (vspace_file == INVALID_HANDLE_VALUE || !vspace_watch_n) return;
+    if (vspace_len + 12 > sizeof vspace_buf / 4) vspace_flush();
+    unsigned *r = vspace_buf + vspace_len;
+    r[0] = 'W'; r[1] = frame; r[2] = 0;
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned *e = k < vspace_watch_n ? vspace_watch_e[k] : NULL;
+        const unsigned *q = e ? (const unsigned *)e[0x66] : NULL;
+        r[3 + 2 * k] = k < vspace_watch_n ? vspace_watch_id[k] : 0xffffffff; r[4 + 2 * k] = q ? q[1] : 0xeeeeeeee;
+    }
+    r[11] = 0;
+    vspace_len += 12;
+    ++vspace_records;
+}
+
 static unsigned __attribute__((thiscall)) vspace_lookup_hook(void *self, unsigned *e, unsigned mask, unsigned submask) {
     if (e && !(e[0x7b] & 255)) vspace_put('L', e, mask, e[6], e[0x79]);
     int window = e && vspace_query_from && frame >= vspace_query_from && frame <= vspace_query_to;
-    if (window) vspace_put_node('Q', e, (e[0x7f] - e[0x7e]) / 4, e[0x82], *(const unsigned *)((const char *)self + 0x3d8));
+    if (window) { vspace_put_watch(); vspace_put_node('Q', e, (e[0x7f] - e[0x7e]) / 4, e[0x82], *(const unsigned *)((const char *)self + 0x3d8)); }
     unsigned result = vspace_lookup_real(self, e, mask, submask);
     if (window) {
         vspace_put_node('R', e, result, (e[0x5f] - e[0x5e]) / 4, (mask & 0xffff) | submask << 16);
         vspace_put_list('K', e, (const unsigned *)e[0x7e], (const unsigned *)e[0x7f]);
         vspace_put_list('C', e, (const unsigned *)e[0x5e], (const unsigned *)e[0x5f]);
+        vspace_put_watch();
     }
+    return result;
+}
+
+static void vspace_put_subs(unsigned kind, const unsigned *e) {
+    if (vspace_file == INVALID_HANDLE_VALUE || !e) return;
+    unsigned n = e[0x68] < 16 ? e[0x68] : 16;
+    for (unsigned i = 0; i < n; i += 4) {
+        if (vspace_len + 12 > sizeof vspace_buf / 4) vspace_flush();
+        unsigned *r = vspace_buf + vspace_len;
+        r[0] = kind; r[1] = frame; r[2] = (unsigned)e;
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned *sub = i + k < n ? (const unsigned *)e[0x69 + i + k] : NULL;
+            const unsigned *q = sub ? (const unsigned *)sub[0x66] : NULL;
+            r[3 + 2 * k] = (unsigned)sub; r[4 + 2 * k] = q ? q[1] : 0xeeeeeeee;
+        }
+        r[11] = 0;
+        vspace_len += 12;
+        ++vspace_records;
+    }
+}
+
+static unsigned __attribute__((thiscall)) vspace_setpos_hook(void *self, unsigned *e, int x, int y) {
+    int window = e && vspace_query_from && frame >= vspace_query_from && frame <= vspace_query_to;
+    if (window) { vspace_put_node('P', e, (unsigned)x, (unsigned)y, e[0x68]); vspace_put_subs('S', e); }
+    unsigned result = vspace_setpos_real(self, e, x, y);
+    if (window) vspace_put_subs('T', e);
     return result;
 }
 
@@ -132,6 +187,11 @@ static int vspace_install(unsigned base) {
     VirtualProtect(vt + 5, 3 * sizeof(*vt), old, &old);
     vspace_base = base;
     vspace_hooked = 1;
+    if (vspace_query_from && (unsigned)vt[11] == base + 0x5870 && VirtualProtect(vt + 11, sizeof(*vt), PAGE_READWRITE, &old)) {
+        vspace_setpos_real = (vspace_setpos_fn)vt[11];
+        vt[11] = (void *)vspace_setpos_hook;
+        VirtualProtect(vt + 11, sizeof(*vt), old, &old);
+    }
     if (!vspace_log) return 1;
     vspace_file = open_out(L"vspace-memory.bin");
     if (vspace_file != INVALID_HANDLE_VALUE) {

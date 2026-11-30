@@ -81,6 +81,7 @@ def main():
                     help='write liquid-state.bin snapshots from this frame (notes/27)')
     ap.add_argument('--vspace-log', action='store_true',
                     help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
+    ap.add_argument('--vspace-watch', metavar='N,N', help='with --vspace-queries: log the quadtree level of these entities (creation numbers from 0, up to 4) around every query')
     ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'),
                     help='with --vspace-log: also record every collision lookup in frames FROM..TO')
     ap.add_argument('--speed', type=int, default=1, help='playback: run N times as fast (1-16); the game plays the same')
@@ -120,6 +121,8 @@ def main():
         env['TH175REC_VSPACE_LOG'] = '1'
     if args.vspace_queries:
         env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
+    if args.vspace_watch:
+        env['TH175REC_VSPACE_WATCH'] = args.vspace_watch
     if args.capture:
         env['TH175REC_CAPTURE'] = args.capture
     if args.capture_draws:

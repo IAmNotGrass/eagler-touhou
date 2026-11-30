@@ -6,7 +6,7 @@
 
 原版包装 `_gameobject_spawn` 0f3c4970、工厂适配 0f3c39b0、注册 0f3c4810。调用顺序为：按类名找到工厂 → callback.call(注册的环境, 类名, spawn 环境) → 保存返回的实例 table → 缓存 construct/destruct/interactive/determination/plot/message/kill → 追加根对象链 → 为实例赋 native_handle → 调用 construct。缺工厂或工厂返回 null 得到 null。没有实现假的空对象来绕开教程。
 
-`tools/probe_gameobject.hpp` 管理实例、工厂及缓存回调的 Squirrel 强引用，使用不重复的 32 位 opaque userpointer 句柄。移除后释放引用，旧句柄不能指向新对象；脚本线程共用同一对象管理器。无效类型、对象树循环及回调异常明确报错。构造失败会移除新实例，避免把未完成的对象留在更新树中；这是原型的严格失败清理，不声称重现原版忽略回调失败的所有细节。
+`tools/probe_gameobject.hpp` 管理实例、工厂及缓存回调的 Squirrel 强引用，使用不重复的 32 位 opaque userpointer 句柄。移除后释放引用，旧句柄不能指向新对象；脚本线程共用同一对象管理器。无效类型、对象树循环及回调异常明确报错。回调出错时与原版相同：gameobject.avs 调对象的 construct / destruct / interactive / determination / plot / message / kill 都不看结果，错误由 VM 的错误处理打印，对象留在树里，遍历继续（第 22 篇第十六轮；原来这里按严格失败处理，构造失败会移除新实例）。
 
 对象逻辑不依赖 SDL，filesystem 和 SDL 宿主共用。close_vm 先释放所有对象/工厂引用，再关闭 VM，不在 VM 失效后运行 sq_release。Linux 与 Wasm 构建均追踪新增头文件和工具源码。
 
