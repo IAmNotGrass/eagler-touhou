@@ -78,6 +78,10 @@ public:
         } else {
             if(bytes.size()<8 || std::memcmp(bytes.data(),"\x89PNG\r\n\x1a\n",8)!=0)throw std::runtime_error("unsupported image/resource format");
             SDL_Texture *texture=png(bytes);image->frames.push_back(texture);image->delays.push_back(0);
+            // Image files are the only textures with a mip chain in the original (d3dx11
+            // loads them with every level; GIF strips, render targets and textures made from
+            // pixels have one). ProbeGL builds the chain when a shader samples one on units 1-3.
+            SDL_SetBooleanProperty(SDL_GetTextureProperties(texture),"th175.mip_chain",true);
             float width,height;if(!SDL_GetTextureSize(texture,&width,&height))throw std::runtime_error(error("SDL_GetTextureSize"));
             image->width=(int)width;image->height=(int)height;
         }

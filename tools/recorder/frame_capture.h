@@ -12,7 +12,8 @@
  * falls behind), so each requested frame is captured at the first Present at
  * or after it; the file name is the frame actually presented.
  *
- * TH175REC_CAPTURE_DRAWS=F captures one whole pass draw by draw: at the first
+ * TH175REC_CAPTURE_DRAWS=F[,F2...] (up to 16 frames, ascending) captures
+ * one whole pass draw by draw for each of them: at the first
  * Present at or after frame F the next pass is armed, and after each Draw or
  * DrawIndexed of the immediate context (vtable 13 and 12) the render target
  * bound at that moment (OMGetRenderTargets, 89) is written to
@@ -27,9 +28,16 @@
  *   sections {u32 tag, u32 bytes, data}: 'IDX ' the indices drawn, 'VTX ' u32
  *   first vertex then the vertices from the smallest to the largest one used,
  *   'VSC0' and 'PSC0' constant buffer 0 of the vertex and pixel shader,
- *   'SMP1' sampler 1 (D3D11_SAMPLER_DESC as 13 u32) when one is bound.
+ *   'PSID' u32 the pixel shader (ps-NNN.dxbc / .asm, below; ~0 unknown),
+ *   'SMP0' / 'SMP1' sampler 0 / 1 (D3D11_SAMPLER_DESC as 13 u32) when bound.
+ * recorder.log notes input textures with more than one mip level or slice;
+ * the .cap holds mip 0 and -tK-mMM.cap each further level.
  * The pixel shader's textures 0 and 1 go to draw-FFFFFF-NNNN-t0.cap / -t1.cap.
- * Everything here only reads; a failed capture is logged and skipped. */
+ * Everything here only reads; a failed capture is logged and skipped.
+ *
+ * A faster playback (--speed) makes the engine skip drawing, so the recorder
+ * plays at 1x from CAPTURE_LEAD frames before each requested frame until it is
+ * captured (capture_near), and at the requested speed in between. */
 typedef struct { DWORD a; WORD b, c; BYTE d[8]; } capture_guid;
 typedef struct {
     UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags;
@@ -111,9 +119,14 @@ static void capture_draw_leaf(WCHAR *leaf, unsigned f, unsigned index) {
     leaf[k++] = '.'; leaf[k++] = 'c'; leaf[k++] = 'a'; leaf[k++] = 'p'; leaf[k] = 0;
 }
 
+static int capture_texture_mip(void *tex, const WCHAR *leaf, unsigned f, capture_tex_desc *out_desc, UINT mip);
 /* Copy a 2D texture (resolving a multisampled one) to staging and write it.
  * `leaf` NULL: frame-FFFFFF.cap. Returns 1 if written. */
 static int capture_texture(void *tex, const WCHAR *leaf, unsigned f, capture_tex_desc *out_desc) {
+    return capture_texture_mip(tex, leaf, f, out_desc, 0);
+}
+/* Mip level `mip` of a single-sample texture (the .cap header gives that level's size). */
+static int capture_texture_mip(void *tex, const WCHAR *leaf, unsigned f, capture_tex_desc *out_desc, UINT mip) {
     void *dev = NULL, *ctx = NULL, *resolved = NULL, *staging = NULL;
     capture_tex_desc desc;
     int written = 0;
@@ -132,11 +145,18 @@ static int capture_texture(void *tex, const WCHAR *leaf, unsigned f, capture_tex
         COM(ctx, 57, void (WINAPI *)(void *, void *, UINT, void *, UINT, UINT))(ctx, resolved, 0, tex, 0, desc.Format);
         source = resolved;
     }
+    if (mip) {
+        if (desc.SampleCount > 1 || mip >= desc.MipLevels) goto done;
+        desc.Width = desc.Width >> mip ? desc.Width >> mip : 1;
+        desc.Height = desc.Height >> mip ? desc.Height >> mip : 1;
+    }
     capture_tex_desc stage = desc;
     stage.MipLevels = 1; stage.ArraySize = 1; stage.SampleCount = 1; stage.SampleQuality = 0;
     stage.Usage = 3; /* D3D11_USAGE_STAGING */ stage.BindFlags = 0; stage.CPUAccessFlags = 0x20000; /* READ */ stage.MiscFlags = 0;
     if (COM(dev, 5, long (WINAPI *)(void *, const capture_tex_desc *, const void *, void **))(dev, &stage, NULL, &staging) < 0) goto done;
-    COM(ctx, 47, void (WINAPI *)(void *, void *, void *))(ctx, staging, source);
+    /* Mip 0 of the first array slice: CopyResource needs the same mip and array
+     * count on both sides and silently copies nothing otherwise. */
+    COM(ctx, 46, void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const void *))(ctx, staging, 0, 0, 0, 0, source, mip, NULL);
     capture_mapped m;
     if (COM(ctx, 14, long (WINAPI *)(void *, void *, UINT, UINT, UINT, capture_mapped *))(ctx, staging, 0, 1 /* READ */, 0, &m) < 0) goto done;
     if (leaf) capture_write_named(leaf, f, &desc, &m); else capture_write(f, &desc, &m);
@@ -156,6 +176,61 @@ static void capture_back_buffer(void *chain, unsigned f) {
         logm("capture: frame %u failed\n", f, 0, 0, 0);
     } else if (capture_written == 1) logm("capture: back buffer %ux%u format %u samples %u\n", desc.Width, desc.Height, desc.Format, desc.SampleCount);
     COM_RELEASE(tex);
+}
+
+/* ---- pixel shaders (with TH175REC_CAPTURE_DRAWS): ID3D11Device::CreatePixelShader
+ * (vtable 15) is wrapped; every shader the game creates is written as ps-NNN.dxbc
+ * and, through the D3DDisassemble of the d3dcompiler the process uses, ps-NNN.asm.
+ * Each draw's .geo then names its pixel shader ('PSID'). */
+enum { PS_MAX = 512 };
+static void *ps_objects[PS_MAX];
+static unsigned ps_count;
+typedef long (WINAPI *create_ps_fn)(void *, const void *, SIZE_T, void *, void **);
+static create_ps_fn create_ps_real;
+static void ps_leaf(WCHAR *leaf, unsigned n, const char *ext) {
+    int k = 0;
+    leaf[k++] = 'p'; leaf[k++] = 's'; leaf[k++] = '-';
+    for (int i = k + 2, v = (int)n; i >= k; --i, v /= 10) leaf[i] = (WCHAR)('0' + v % 10);
+    k += 3; leaf[k++] = '.';
+    while (*ext) leaf[k++] = (WCHAR)*ext++;
+    leaf[k] = 0;
+}
+static void ps_dump(unsigned n, const void *code, SIZE_T size) {
+    WCHAR leaf[24];
+    DWORD w;
+    ps_leaf(leaf, n, "dxbc");
+    HANDLE h = open_out(leaf);
+    if (h != INVALID_HANDLE_VALUE) { WriteFile(h, code, (DWORD)size, &w, NULL); CloseHandle(h); }
+    HMODULE c = GetModuleHandleA("d3dcompiler_47.dll");
+    if (!c) c = GetModuleHandleA("d3dcompiler_43.dll");
+    if (!c) c = LoadLibraryA("d3dcompiler_47.dll");   /* graphics_dx11 compiles through d3dx11_43 */
+    typedef long (WINAPI *disasm_fn)(const void *, SIZE_T, UINT, const char *, void **);
+    disasm_fn disasm = c ? (disasm_fn)(void *)GetProcAddress(c, "D3DDisassemble") : NULL;
+    void *blob = NULL;
+    long hr = disasm ? disasm(code, size, 0, NULL, &blob) : -1;
+    if (n == 0) logm("pixel shaders: d3dcompiler %x, D3DDisassemble %x, result %x\n", (unsigned)(size_t)c, (unsigned)(size_t)disasm, (unsigned)hr, 0);
+    if (hr >= 0 && blob) {
+        const void *text = COM(blob, 3, const void *(WINAPI *)(void *))(blob);
+        SIZE_T bytes = COM(blob, 4, SIZE_T (WINAPI *)(void *))(blob);
+        ps_leaf(leaf, n, "asm");
+        h = open_out(leaf);
+        if (h != INVALID_HANDLE_VALUE) { WriteFile(h, text, (DWORD)bytes, &w, NULL); CloseHandle(h); }
+        COM_RELEASE(blob);
+    }
+}
+static long WINAPI create_ps_hook(void *dev, const void *code, SIZE_T size, void *linkage, void **out) {
+    long r = create_ps_real(dev, code, size, linkage, out);
+    if (r >= 0 && out && *out && ps_count < PS_MAX) {
+        ps_objects[ps_count] = *out;
+        ps_dump(ps_count, code, size);
+        logm("pixel shader %u: %u bytes\n", ps_count, (unsigned)size, 0, 0);
+        ++ps_count;
+    }
+    return r;
+}
+static unsigned ps_index(void *shader) {
+    for (unsigned i = ps_count; i-- > 0;) if (ps_objects[i] == shader) return i;
+    return ~0u;
 }
 
 /* ---- one pass, draw by draw (TH175REC_CAPTURE_DRAWS) */
@@ -238,6 +313,14 @@ static void capture_geometry(void *ctx, unsigned f, unsigned index, int indexed,
             geo_section(h, "VTX ", (const unsigned char *)cv.m.pData + voff + vmin * stride, (vmax - vmin + 1) * stride, &vmin);
         if (cvs.m.pData) geo_section(h, "VSC0", cvs.m.pData, cvs.size, NULL);
         if (cps.m.pData) geo_section(h, "PSC0", cps.m.pData, cps.size, NULL);
+        {
+            void *ps = NULL;
+            COM(ctx, 74, void (WINAPI *)(void *, void **, void **, UINT *))(ctx, &ps, NULL, NULL);
+            UINT id = ps ? ps_index(ps) : ~0u;
+            COM_RELEASE(ps);
+            geo_section(h, "PSID", &id, 4, NULL);
+        }
+        if (sdesc[0] || sdesc[1]) geo_section(h, "SMP0", sdesc, sizeof sdesc, NULL);
         if (sdesc1[0] || sdesc1[1]) geo_section(h, "SMP1", sdesc1, sizeof sdesc1, NULL);
         CloseHandle(h);
     }
@@ -254,7 +337,19 @@ static void capture_geometry(void *ctx, unsigned f, unsigned index, int indexed,
             while (tleaf[n] && tleaf[n] != '.') ++n;
             tleaf[n++] = '-'; tleaf[n++] = 't'; tleaf[n++] = (WCHAR)('0' + k);
             tleaf[n++] = '.'; tleaf[n++] = 'c'; tleaf[n++] = 'a'; tleaf[n++] = 'p'; tleaf[n] = 0;
-            capture_texture(res, tleaf, f, NULL);
+            capture_tex_desc td;
+            capture_texture(res, tleaf, f, &td);
+            if (td.MipLevels != 1 || td.ArraySize != 1)
+                logm("draw %u: texture %u has %u mip levels", index, (unsigned)k, td.MipLevels, 0), logm(", %u array slices\n", td.ArraySize, 0, 0, 0);
+            /* Every further mip level as -tK-mMM.cap. */
+            for (UINT m = 1; m < td.MipLevels && m < 16; ++m) {
+                WCHAR mleaf[56];
+                int n = 0;
+                while (tleaf[n] && tleaf[n] != '.') { mleaf[n] = tleaf[n]; ++n; }
+                mleaf[n++] = '-'; mleaf[n++] = 'm'; mleaf[n++] = (WCHAR)('0' + m / 10); mleaf[n++] = (WCHAR)('0' + m % 10);
+                mleaf[n++] = '.'; mleaf[n++] = 'c'; mleaf[n++] = 'a'; mleaf[n++] = 'p'; mleaf[n] = 0;
+                capture_texture_mip(res, mleaf, f, NULL, m);
+            }
         }
         COM_RELEASE(res); COM_RELEASE(views[k]);
     }
@@ -262,6 +357,28 @@ static void capture_geometry(void *ctx, unsigned f, unsigned index, int indexed,
     COM_RELEASE(dev);
 }
 static unsigned draw_capture_frame, draw_pass_frame, draw_index, draw_state;   /* state: 0 waiting, 1 armed, 2 done */
+enum { DRAW_FRAMES = 16, CAPTURE_LEAD = 120 };
+static unsigned draw_frames[DRAW_FRAMES], draw_frame_count, draw_frame_next;
+static void draw_frames_parse(const char *s) {
+    while (*s && draw_frame_count < DRAW_FRAMES) {
+        unsigned v = 0;
+        while (*s >= '0' && *s <= '9') v = v * 10 + (unsigned)(*s++ - '0');
+        if (v && (!draw_frame_count || v > draw_frames[draw_frame_count - 1])) draw_frames[draw_frame_count++] = v;
+        while (*s && *s != ',') ++s;
+        if (*s == ',') ++s;
+    }
+    draw_capture_frame = draw_frame_count ? draw_frames[0] : 0;
+}
+/* 1 while frame f must play at 1x: a requested capture is at most CAPTURE_LEAD
+ * frames ahead or still waiting for its Present, or a pass is being captured. */
+static int capture_near(unsigned f) {
+    if (draw_capture_frame && draw_state != 2 && f + CAPTURE_LEAD >= draw_capture_frame) return 1;
+    if (capture_count) {
+        unsigned p = capture_pending == ~0u ? capture_next_after(0) : capture_pending;
+        if (p && f + CAPTURE_LEAD >= p) return 1;
+    }
+    return 0;
+}
 typedef void (WINAPI *draw_fn)(void *, UINT, UINT);
 typedef void (WINAPI *draw_indexed_fn)(void *, UINT, UINT, int);
 static draw_fn draw_real;
@@ -299,6 +416,8 @@ static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
         COM_RELEASE(tex);
         logm("draws: frame %u pass captured, %u draws\n", draw_pass_frame, draw_index, 0, 0);
         draw_state = 2;
+        while (draw_frame_next + 1 < draw_frame_count && draw_frames[draw_frame_next + 1] <= draw_pass_frame) ++draw_frame_next;
+        if (draw_frame_next + 1 < draw_frame_count) { draw_capture_frame = draw_frames[++draw_frame_next]; draw_state = 0; }
     } else if (draw_state == 0 && draw_capture_frame && frame >= draw_capture_frame) {
         draw_state = 1; draw_index = 0; draw_pass_frame = frame;
     }
@@ -325,6 +444,16 @@ static long WINAPI hk_D3D11CreateDeviceAndSwapChain(void *adapter, int driver, H
         }
         logm("capture: swap chain hooked, %u frame ranges\n", capture_count, 0, 0, 0);
     }
+    if (r >= 0 && draw_capture_frame && device && *device) {
+        void **vt = *(void ***)*device;
+        if (vt[15] != (void *)create_ps_hook) {
+            DWORD old;
+            create_ps_real = (create_ps_fn)vt[15];
+            VirtualProtect(&vt[15], 4, PAGE_READWRITE, &old);
+            vt[15] = (void *)create_ps_hook;
+            VirtualProtect(&vt[15], 4, old, &old);
+        }
+    }
     if (r >= 0 && draw_capture_frame && context && *context) {
         void **vt = *(void ***)*context;
         if (vt[13] != (void *)draw_hook) {
@@ -334,7 +463,7 @@ static long WINAPI hk_D3D11CreateDeviceAndSwapChain(void *adapter, int driver, H
             vt[12] = (void *)draw_indexed_hook; vt[13] = (void *)draw_hook;
             VirtualProtect(&vt[12], 8, old, &old);
         }
-        logm("capture: draws of the pass after frame %u\n", draw_capture_frame, 0, 0, 0);
+        logm("capture: draws of the passes after %u frames from %u\n", draw_frame_count, draw_capture_frame, 0, 0);
     }
     return r;
 }

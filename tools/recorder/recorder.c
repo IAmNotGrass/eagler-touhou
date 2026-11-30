@@ -1285,9 +1285,12 @@ static void finish(void);
 #define CHECKPOINT_FRAMES 3600u   /* rewrite the replay once a minute, so a crash keeps most of it */
 
 static void playback_controls(void);
+static int capture_near(unsigned f);
+static unsigned speed, speed_want;
 static void frame_tick(void) {
     if (!vm_thread) vm_thread = GetCurrentThreadId();
     playback_controls();
+    speed = speed_want > 1 && capture_near(frame + 1) ? 1 : speed_want;
     ++frame;
     if (tracing) {
         EnterCriticalSection(&lock);
@@ -1463,7 +1466,7 @@ static void WINAPI hk_SYSTIME(SYSTEMTIME *p) { ((void (WINAPI *)(SYSTEMTIME *))r
  * game.exe thread watches the logic thread and terminates the process when
  * the time it reads jumps, so it keeps the real clock. Changing the speed or
  * resuming from a pause rebases the virtual clock, which never jumps. */
-static unsigned speed = 1, speed_base = 1, speed_set = 1;
+static unsigned speed = 1, speed_base = 1, speed_set = 1, speed_want = 1;
 static DWORD tgt_real_base, tgt_virtual_base;
 static int tgt_based;
 static DWORD virtual_time(DWORD now) {
@@ -1509,7 +1512,7 @@ static void playback_controls(void) {
         Sleep(15);
     }
     unsigned fast = speed_base * 4 > 16 ? 16 : speed_base * 4;
-    speed = front() == main_hwnd && key(0x09) < 0 ? fast : speed_base;
+    speed_want = front() == main_hwnd && key(0x09) < 0 ? fast : speed_base;
 }
 
 static short WINAPI hk_GAKS(int vk) {
@@ -1979,7 +1982,7 @@ static void init(void) {
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
     speed = env_uint("TH175REC_SPEED", 10, 1);
     if (speed < 1) speed = 1; else if (speed > 16) speed = 16;
-    speed_base = speed;
+    speed_base = speed_want = speed;
     { char v[32]; DWORD n = GetEnvironmentVariableA("TH175REC_TEST_PAUSE", v, sizeof v);
       if (n && n < sizeof v) { unsigned a = 0, b = 0, i = 0; while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (unsigned)(v[i++] - '0'); if (v[i] == ',') { ++i; while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (unsigned)(v[i++] - '0'); } test_pause_at = a; test_pause_ms = b; } }
     if (speed != 1) logm("speed %u\n", speed, 0, 0, 0);
@@ -2000,7 +2003,8 @@ static void init(void) {
         char spec[512];
         DWORD n = GetEnvironmentVariableA("TH175REC_CAPTURE", spec, sizeof spec);
         if (n && n < sizeof spec) capture_parse(spec);
-        draw_capture_frame = env_uint("TH175REC_CAPTURE_DRAWS", 10, 0);
+        n = GetEnvironmentVariableA("TH175REC_CAPTURE_DRAWS", spec, sizeof spec);
+        if (n && n < sizeof spec) draw_frames_parse(spec);
     }
     if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);

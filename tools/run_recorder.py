@@ -86,7 +86,9 @@ def main():
                     help='with --vspace-log: also record every collision lookup in frames FROM..TO')
     ap.add_argument('--speed', type=int, default=1, help='playback: run N times as fast (1-16); the game plays the same')
     ap.add_argument('--test-pause', metavar='FRAME,MS', help='playback: pause at FRAME for MS milliseconds, as the P key does (tests)')
-    ap.add_argument('--capture-draws', metavar='FRAME', type=int, help='write the render target after every draw of the pass presented after FRAME (draw-FFFFFF-NNNN.cap)')
+    ap.add_argument('--capture-draws', metavar='FRAMES',
+                    help='write the render target after every draw of the pass presented after each FRAME ("a,b,c" ascending, up to 16; draw-FFFFFF-NNNN.cap); '
+                         'with --speed the run drops to 1x near every requested capture')
     ap.add_argument('--capture', metavar='FRAMES',
                     help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
     ap.add_argument('--no-container', action='store_true',
@@ -126,7 +128,7 @@ def main():
     if args.capture:
         env['TH175REC_CAPTURE'] = args.capture
     if args.capture_draws:
-        env['TH175REC_CAPTURE_DRAWS'] = str(args.capture_draws)
+        env['TH175REC_CAPTURE_DRAWS'] = args.capture_draws
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),

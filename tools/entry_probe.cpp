@@ -1189,10 +1189,14 @@ static SQInteger shader_clear(HSQUIRRELVM v) {
     ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;
     if(sq_gettop(v)!=1)return sq_throwerror(v,"pixelshader.clearconst()");p->shader->clear();return 0;
 }
+// composition 0f38a2f0 writes one 4-byte word per call: a float as its float bits,
+// an integer as its integer bits (no conversion), so `int frame` reads the integer.
 static SQInteger shader_push(HSQUIRRELVM v) {
-    ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;SQFloat value;
-    if(sq_gettop(v)!=2 || (sq_gettype(v,2)!=OT_INTEGER && sq_gettype(v,2)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,2,&value)))return sq_throwerror(v,"pixelshader.pushconst expects a number");
-    try{p->shader->push(value);if(!host(v).frame_pumping)printf("SHADER constants=%u\n",(unsigned)p->shader->values.size());return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;SQFloat value;SQInteger integer;
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: pixelshader.pushconst(_val);)");
+    const bool is_integer=sq_gettype(v,2)==OT_INTEGER;
+    if(is_integer?SQ_FAILED(sq_getinteger(v,2,&integer)):sq_gettype(v,2)!=OT_FLOAT || SQ_FAILED(sq_getfloat(v,2,&value)))return sq_throwerror(v,"pushconst detect invalid parameter type");
+    try{if(is_integer)p->shader->push_bits((uint32_t)integer);else p->shader->push(value);if(!host(v).frame_pumping)printf("SHADER constants=%u\n",(unsigned)p->shader->values.size());return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 #ifdef __EMSCRIPTEN__
 EM_JS(int,th175_web_compile_shader,(const char *hash,const char *path,const char *entry,const char *profile),{
@@ -1219,7 +1223,7 @@ static SQInteger create_pixelshader(HSQUIRRELVM v) {
     std::ifstream input(found->second.c_str(),std::ios::binary);if(!input)return sq_throwerror(v,"cannot read translated pixel shader");
     std::string source((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
     std::unique_ptr<ShaderInstance> instance(new ShaderInstance);
-    try{instance->shader=host(v).sdl->gl().compile(source);}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    try{instance->shader=host(v).sdl->gl().compile(source);instance->shader->name=logical;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
     sq_newclass(v,SQFalse);sq_settypetag(v,-1,&shader_tag);
     struct Method{const char *name;SQFUNCTION function;};
     for(Method m:{Method{"clearconst",shader_clear},Method{"clear_const",shader_clear},Method{"pushconst",shader_push},Method{"push_const",shader_push}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_setnativeclosurename(v,-1,m.name);sq_newslot(v,-3,SQFalse);}
@@ -2231,7 +2235,7 @@ int main(int argc,char **argv) {
     // (the recorder's TH175REC_CAPTURE syntax; tools/capture_image.py compares them).
     std::vector<std::array<unsigned,3>> capture_ranges;
     auto capture_wanted=[&](unsigned f){for(auto &r:capture_ranges)if(f>=r[0]&&f<=r[1]&&(f-r[0])%r[2]==0)return true;return false;};
-    unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
+    unsigned frame_limit=0,capture_frame=0;std::string trace_prefix;std::vector<unsigned> trace_frames;
     for(int i=3;i<argc;++i) {
         std::string option=argv[i];
         if(option=="--bare")bare=true;
@@ -2249,7 +2253,10 @@ int main(int argc,char **argv) {
 #ifdef __EMSCRIPTEN__
         else if(option=="--oracle-script-only")oracle_script_only=true;
 #endif
-        else if(option=="--trace-frame" && i+2<argc){trace_frame=(unsigned)std::stoul(argv[++i]);trace_prefix=argv[++i];}
+        // --trace-frame N PREFIX writes PREFIX-i.png; N1,N2,... PREFIX writes PREFIX-N-i.png for each frame.
+        else if(option=="--trace-frame" && i+2<argc){std::string list=argv[++i];trace_prefix=argv[++i];
+            for(size_t at=0;at<=list.size();){size_t comma=list.find(',',at);if(comma==std::string::npos)comma=list.size();
+                if(comma>at)trace_frames.push_back((unsigned)std::stoul(list.substr(at,comma-at)));at=comma+1;}}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
         else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
 #ifdef TH175_SDL
@@ -2403,7 +2410,10 @@ int main(int argc,char **argv) {
             if(startup && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             while(SQ_SUCCEEDED(result) && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED && rendered_frames<frame_limit){
                 Uint64 begin=SDL_GetTicksNS();
-                h.composition.trace_prefix=rendered_frames+1==trace_frame?trace_prefix:"";h.composition.trace_index=0;
+                h.composition.trace_prefix.clear();h.composition.trace_index=0;
+                for(unsigned f:trace_frames)if(rendered_frames+1==f)
+                    {h.composition.trace_prefix=trace_frames.size()==1?trace_prefix:trace_prefix+"-"+std::to_string(f);
+                     printf("TRACE_FRAME %u prefix=%s\n",f,h.composition.trace_prefix.c_str());}
                 // TH175_NODRAW: drain the canvas queues without drawing (memory diagnosis, like the browser's script-only mode).
                 static bool no_draw=getenv("TH175_NODRAW")!=nullptr;
                 if(no_draw)h.composition.flush([](auto &,const auto &){});else h.composition.flush(*h.sdl);

@@ -9,6 +9,9 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -56,9 +59,10 @@ class ProbeGL {
     GL_FN(void,ClearBufferfv,(GLenum,GLint,const GLfloat*))
     GL_FN(void,PixelStorei,(GLenum,GLint))
     GL_FN(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
+    GL_FN(void,TexImage2D,(GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*))
 #undef GL_FN
     SDL_Renderer *renderer_;SDL_GLContext context_;
-    GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0;
+    GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0,default_mip_sampler_=0;
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     struct State {
         ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
@@ -112,6 +116,71 @@ class ProbeGL {
             const unsigned char none[4]={0,0,0,0};if(!zero_ || !SDL_UpdateTexture(zero_,nullptr,none,4))throw std::runtime_error("cannot create the unbound-slot texture");}
         activate();
         return *this;
+    }
+    // An image file (ProbeSDL marks them "th175.mip_chain") gets its mip chain the first
+    // time a shader reads it on units 1-3: the original's default sampler there is
+    // trilinear with no LOD limit, and its image textures carry every level.
+    // The original's levels (recorder --capture-draws, -tK-mMM.cap) are a bilinear
+    // resample of the previous level in float32: texel c reads as c * (1/255.0f), each
+    // axis samples at i*r + (r-1)/2 (r = old/new size), a(1-t)+bt across the row pair
+    // then down the column pair, and the result is rounded half to even from v*255.
+    // That is every texel of the halving levels; a 45 -> 22 step differs in about 1 in
+    // 1,000 channels (notes/28 round 7).
+    static std::vector<unsigned char> mip_level(const std::vector<unsigned char> &in,int w,int h,int nw,int nh){
+        struct Tap{int i0,i1;float t;};
+        auto taps=[](int n,int m){std::vector<Tap> out((size_t)m);const float r=(float)n/(float)m;const float half=(r-1.0f)*0.5f;
+            for(int i=0;i<m;++i){const float p=(float)i*r;const float s=p+half;const float base=std::floor(s);const int i0=(int)base;const float t=s-base;
+                out[(size_t)i]={std::max(i0,0),std::min(i0+1,n-1),t};}
+            return out;};
+        auto lerp=[](float a,float b,float t){const float u=1.0f-t;const float x=a*u;const float y=b*t;return x+y;};
+        static float unit[256];static bool ready=false;if(!ready){const float inv=1.0f/255.0f;for(int c=0;c<256;++c)unit[c]=(float)c*inv;ready=true;}
+        std::vector<Tap> tx=taps(w,nw),ty=taps(h,nh);std::vector<unsigned char> out((size_t)nw*nh*4);
+        for(int y=0;y<nh;++y)for(int x=0;x<nw;++x)for(int c=0;c<4;++c){
+            const Tap &u=tx[(size_t)x],&v=ty[(size_t)y];
+            auto at=[&](int xx,int yy){return unit[in[((size_t)yy*w+xx)*4+c]];};
+            const float top=lerp(at(u.i0,v.i0),at(u.i1,v.i0),u.t),bottom=lerp(at(u.i0,v.i1),at(u.i1,v.i1),u.t);
+            const float value=lerp(top,bottom,v.t)*255.0f;
+            out[((size_t)y*nw+x)*4+c]=(unsigned char)std::nearbyint(value);
+        }
+        return out;
+    }
+    bool ensure_mips(SDL_Texture *source,GLuint id){
+        SDL_PropertiesID props=SDL_GetTextureProperties(source);
+        if(!SDL_GetBooleanProperty(props,"th175.mip_chain",false))return false;
+        if(SDL_GetBooleanProperty(props,"th175.mipmapped",false))return true;
+        float fw=0,fh=0;if(!SDL_GetTextureSize(source,&fw,&fh))throw std::runtime_error(SDL_GetError());
+        int w=(int)fw,h=(int)fh;std::vector<unsigned char> level((size_t)w*h*4);
+        // Level 0 back from the GPU (GLES has no glGetTexImage), through a private framebuffer.
+        // Every pack/unpack setting is reset for these transfers and restored after (SDL's
+        // own readbacks leave e.g. GL_PACK_ROW_LENGTH set).
+        const GLenum store[]={GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS,
+                              GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS,GL_UNPACK_IMAGE_HEIGHT,GL_UNPACK_SKIP_IMAGES};
+        GLint saved[10];for(int i=0;i<10;++i){GetIntegerv(store[i],&saved[i]);PixelStorei(store[i],store[i]==GL_PACK_ALIGNMENT || store[i]==GL_UNPACK_ALIGNMENT?1:0);}
+        GLint fb,active,bound,packbuffer,unpackbuffer;GetIntegerv(GL_FRAMEBUFFER_BINDING,&fb);GetIntegerv(GL_ACTIVE_TEXTURE,&active);
+        GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpackbuffer);
+        BindBuffer(GL_PIXEL_PACK_BUFFER,0);BindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+        GLuint read=0;GenFramebuffers(1,&read);BindFramebuffer(GL_FRAMEBUFFER,read);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,id,0);
+        ReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+        BindFramebuffer(GL_FRAMEBUFFER,(GLuint)fb);DeleteFramebuffers(1,&read);
+        ActiveTexture(GL_TEXTURE3);GetIntegerv(GL_TEXTURE_BINDING_2D,&bound);BindTexture(GL_TEXTURE_2D,id);
+        // TH175_MIPDUMP=DIR also writes every level as DIR/mip-<texture>-<level>.rgba (u32 width, height, RGBA).
+        const char *dump=getenv("TH175_MIPDUMP");
+        for(int n=0;;++n){
+            if(dump){std::string path=std::string(dump)+"/mip-"+std::to_string(id)+"-"+std::to_string(n)+".rgba";
+                if(FILE *out=fopen(path.c_str(),"wb")){uint32_t head[2]={(uint32_t)w,(uint32_t)h};fwrite(head,4,2,out);fwrite(level.data(),1,level.size(),out);fclose(out);}}
+            if(w==1 && h==1)break;
+            const int nw=std::max(w/2,1),nh=std::max(h/2,1);level=mip_level(level,w,h,nw,nh);w=nw;h=nh;
+#ifdef __EMSCRIPTEN__
+            TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+#else
+            TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+#endif
+        }
+        for(int i=0;i<10;++i)PixelStorei(store[i],saved[i]);
+        BindBuffer(GL_PIXEL_PACK_BUFFER,(GLuint)packbuffer);BindBuffer(GL_PIXEL_UNPACK_BUFFER,(GLuint)unpackbuffer);
+        BindTexture(GL_TEXTURE_2D,(GLuint)bound);ActiveTexture((GLenum)active);
+        SDL_SetBooleanProperty(props,"th175.mipmapped",true);
+        return true;
     }
     static GLuint texture(SDL_Texture *texture) {
 #ifdef __EMSCRIPTEN__
@@ -173,10 +242,14 @@ public:
     };
     struct Shader {
         ProbeGL *owner;GLuint program=0;GLint block_bytes=0;std::vector<GLint> samplers;std::vector<int> sampler_units;std::vector<float> values;
+        std::string name;   // the .fx path, for --trace-frame
         explicit Shader(ProbeGL *gl):owner(gl){}~Shader(){if(program)owner->DeleteProgram(program);}
         Shader(const Shader&)=delete;
         void clear(){values.clear();}
         void push(float value){if(values.size()>=4096)throw std::runtime_error("shader constant limit exceeded");values.push_back(value);}
+        // values holds the 4-byte words of the constant buffer: an integer constant is
+        // stored as its bits (copies keep them; nothing does arithmetic on values).
+        void push_bits(uint32_t bits){float value;std::memcpy(&value,&bits,4);push(value);}
     };
     explicit ProbeGL(SDL_Renderer *renderer):renderer_(renderer),context_(SDL_GL_GetCurrentContext()) {
 #ifdef __EMSCRIPTEN__
@@ -191,7 +264,7 @@ public:
         LOAD(GetActiveUniform) LOAD(GetUniformLocation) LOAD(Uniform1i)
         LOAD(GetActiveUniformsiv) LOAD(GetActiveUniformBlockiv) LOAD(UniformBlockBinding) LOAD(BindBufferBase) LOAD(BindBufferRange) LOAD(GetInteger64i_v)
         LOAD(GenVertexArrays) LOAD(BindVertexArray) LOAD(DeleteVertexArrays) LOAD(GenBuffers) LOAD(BindBuffer) LOAD(BufferData) LOAD(DeleteBuffers) LOAD(EnableVertexAttribArray) LOAD(VertexAttribPointer)
-        LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
+        LOAD(TexImage2D) LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
         LOAD(GenSamplers) LOAD(SamplerParameteri) LOAD(BindSampler) LOAD(DeleteSamplers) LOAD(ActiveTexture) LOAD(BindTexture) LOAD(GetIntegeri_v)
         LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
 #undef LOAD
@@ -210,9 +283,15 @@ public:
         GenSamplers(1,&default_sampler_);
         SamplerParameteri(default_sampler_,GL_TEXTURE_MIN_FILTER,GL_LINEAR);SamplerParameteri(default_sampler_,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         SamplerParameteri(default_sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(default_sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        // The default sampler is trilinear with no LOD limit, and image textures carry a
+        // full mip chain in the original (graphics_dx11 loads them through d3dx11), so an
+        // image read on units 1-3 samples its mips (notes/28 round 7).
+        GenSamplers(1,&default_mip_sampler_);
+        SamplerParameteri(default_mip_sampler_,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);SamplerParameteri(default_mip_sampler_,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        SamplerParameteri(default_mip_sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(default_mip_sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         printf("GL shader backend version=%s\n",GetString(GL_VERSION));
     }
-    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
+    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(default_mip_sampler_)DeleteSamplers(1,&default_mip_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
     std::unique_ptr<Shader> compile(const std::string &fragment) {
         activate();
         const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
@@ -275,10 +354,11 @@ private:
         if(!batch){single.reset(new DrawBatch(*this,target));batch=single.get();}
         if(&batch->gl_!=this)throw std::runtime_error("canvas batch belongs to a different renderer");
         batch->select_target(target);
-        std::vector<GLuint> inputs;
+        std::vector<GLuint> inputs;bool mipmapped[4]={};
         for(auto *source:sources){
             GLuint input=texture(source);
             if(input==batch->output_)throw std::runtime_error("canvas source/target feedback is invalid");
+            if(!inputs.empty())mipmapped[inputs.size()]=ensure_mips(source,input);
             inputs.push_back(input);
         }
         Viewport(0,0,width,height);for(GLenum cap:batch->state_.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -287,7 +367,7 @@ private:
         const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};
         Enable(GL_BLEND);BlendFuncSeparate(src[blend],dst[blend],GL_ONE,GL_ONE);
         BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
-        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,i?default_sampler_:sampler_);}
+        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,!i?sampler_:mipmapped[i]?default_mip_sampler_:default_sampler_);}
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
         for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];
             if((size_t)unit>=inputs.size()){
@@ -299,7 +379,19 @@ private:
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
             BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}
         std::vector<float> vertices(points.size()*8);
+        // Point sampling exactly on a texel boundary (a sprite at a half pixel, a 0.5x
+        // scale): the original takes the texel the exact coordinate names, while the
+        // interpolated coordinate here lands a hair below it and takes the previous one,
+        // shifting whole sprites by a texel. A 1/1024-texel nudge up resolves ties as in
+        // the original; a sample that close to a boundary otherwise is rare (notes/28
+        // round 7). Only for the plain texture shader: a game shader may do arithmetic on
+        // the coordinate (the fireballs map a 1x1 image's 0..1 to a sphere), where the
+        // nudge is no longer small. TH175_NO_TIE_BIAS turns it off for comparison.
+        float bias_u=0,bias_v=0;
+        static const bool tie_bias=getenv("TH175_NO_TIE_BIAS")==nullptr;
+        if(tie_bias && filter==1 && mode==GL_TRIANGLE_FAN && !sources.empty() && shader.name.empty()){float w=0,h=0;SDL_GetTextureSize(sources[0],&w,&h);if(w>0 && h>0){bias_u=1.0f/(1024.0f*w);bias_v=1.0f/(1024.0f*h);}}
         for(size_t i=0;i<points.size();++i){for(size_t j=0;j<4;++j)vertices[i*8+j]=points[i][j];
+            vertices[i*8+2]+=bias_u;vertices[i*8+3]+=bias_v;
             // SDL target textures store their top row at low GL Y, as static uploads do.
             if(target)vertices[i*8+1]=-vertices[i*8+1];
             for(size_t j=0;j<4;++j)vertices[i*8+4+j]=color[j];}

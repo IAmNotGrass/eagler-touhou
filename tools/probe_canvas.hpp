@@ -204,9 +204,9 @@ public:
                 // shader is mov_sat of the colour too; the font shader clamps likewise.
                 if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*clamp(input_color,0.0,1.0);}");}shader=builtin_;}
                 // composition keeps an animated GIF as one texture with the frames stacked
-                // top to bottom; the host keeps one texture per frame. Point-sampled ties on
-                // a frame edge then clamp here instead of reading the next frame, which on
-                // OpenGL (lower texel at a tie) is closer to the original (notes/28 round 6).
+                // top to bottom; the host keeps one texture per frame. A host strip did not
+                // help even with texel ties resolved (notes/28 round 7): larger GIFs may not be
+                // laid out as one column in the original.
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
                 if(!trace_prefix.empty()){trace_quad_=quad;trace_has_quad_=true;}
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
@@ -262,9 +262,13 @@ public:
                 if(trace_has_quad_){printf("TRACE_QUAD %u",trace_index);for(auto &point:trace_quad_)for(float v:point)printf(" %.9g",(double)v);printf("\n");trace_has_quad_=false;}
                 {auto *shader=command.shader?command.shader.get():command.text?font_shader.get():default_shader.get();
                  auto *source=command.image && !command.image->frames.empty()?command.image->frames.at(std::min(command.frame,command.image->frames.size()-1)):nullptr;
-                 printf("TRACE_SHADER %u %s source=%p extra=%zu",trace_index,command.shader?"command":command.text?(shader?"font":"builtin-font"):(shader?"default":"builtin"),(void*)source,command.extra.size());
+                 printf("TRACE_SHADER %u %s%s%s source=%p extra=%zu",trace_index,command.shader?"command":command.text?(shader?"font":"builtin-font"):(shader?"default":"builtin"),
+                     shader && !shader->name.empty()?" name=":"",shader?shader->name.c_str():"",(void*)source,command.extra.size());
                  for(auto &image:command.extra)printf(" extra_source=%p",(void*)(image && !image->frames.empty()?image->frames[0]:nullptr));
-                 if(shader)for(float v:shader->values)printf(" %.9g",(double)v);printf("\n");}
+                 // A word whose float reading is denormal or NaN is printed as the integer it holds.
+                 if(shader)for(float v:shader->values){uint32_t bits;std::memcpy(&bits,&v,4);const uint32_t e=bits>>23&0xff;
+                     if((e==0 && bits<<1) || e==0xff)printf(" int:%d",(int)bits);else printf(" %.9g",(double)v);}
+                 printf("\n");}
                 trace_backend_->capture(trace_prefix+"-"+std::to_string(trace_index++)+".png");
             }
     }

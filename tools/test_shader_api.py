@@ -38,9 +38,9 @@ def main():
         assert log.count('SHADER constants=1')==2 and 'SHADER constants=2' in log
         run('_composition_create_pixelshader("x");',1,'create_pixelshader(path, entry, profile)')
         run(make.replace('"main"','"absent"')+';',1,'not in the prepared cache')
-        run('local p='+make+';p.pushconst("bad");',1,'expects a number')
+        run('local p='+make+';p.pushconst("bad");',1,'pushconst detect invalid parameter type')
         run('local p='+make+';p.clearconst(1);',1,'pixelshader.clearconst()')
-        run('local p='+make+';p.push_const(1,2);',1,'expects a number')
+        run('local p='+make+';p.push_const(1,2);',1,'USAGE: pixelshader.pushconst(_val);')
         run(make+';',1,'desktop OpenGL renderer',dummy=True)
         run('local p='+make+';for(local stage=0;stage<3;stage++)_composition_set_shader(stage,p);p.pushconst(0.5);p=null;collectgarbage();_composition_set_shader(0,null);',message='default bound stage=2')
         run('_composition_set_shader(0);',1,'_composition_set_shader(stage, shader)')

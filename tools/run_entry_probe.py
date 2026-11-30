@@ -122,7 +122,7 @@ def main():
     parser.add_argument('--title',action='store_true',help='run the original title in a visible SDL window until closed')
     parser.add_argument('--capture-frame',type=int,default=0,help='capture this frame while continuing the loop')
     parser.add_argument('--frames',type=int,default=0,help='resume the real Squirrel main coroutine for N frames')
-    parser.add_argument('--trace-frame',nargs=2,metavar=('FRAME','PREFIX'),help='capture each rendering command at the selected frame')
+    parser.add_argument('--trace-frame',nargs=2,metavar=('FRAME','PREFIX'),help='capture each rendering command at the selected frame (FRAME may be a comma list: PREFIX-FRAME-i.png)')
     parser.add_argument('--canvas-capture',type=Path,help='flush once and capture the window as PNG or BMP')
     parser.add_argument('--canvas-flush',action='store_true',help='render published canvases once after a successful entry; no game frame pump')
     parser.add_argument('--backend-test',nargs=2,metavar=('SCREENSHOT','WAV'),help='render/read back pixels and play a supplied test WAV')
