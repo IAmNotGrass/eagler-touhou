@@ -9,7 +9,9 @@
 | 文件 | 作用 |
 | --- | --- |
 | `tools/recorder/launcher.c` | `th175rec.exe`：解析命令行、计算游戏版本哈希、检查录像、准备回放用的存档副本、启动并注入、结束后报告 |
-| `tools/recorder/recorder.c` | `th175rec.dll`：固定规则、trace、录制时捕获输入和结果流、回放时送回、同步哈希、存档重定向、DirectInput 手柄过滤 |
+| `tools/recorder/recorder.c` | `th175rec.dll`：固定规则、trace、录制时捕获输入和结果流、回放时送回、同步哈希、存档重定向 |
+| `tools/recorder/dinput_replay.h` | DirectInput 手柄的录制（`DINP`）和回放用的假设备；`dinput_diagnostic.h` 是 `--dinput-log` 的调用记录 |
+| `tools/vpad.c` | Linux 上的虚拟手柄（uinput），测试 DirectInput 录制用 |
 | `tools/recorder/replay.h` | 录像格式常量、读写辅助、CRC-32、SHA-256，启动器和 DLL 共用 |
 | `tools/build_recorder.py` | 构建；`--dist` 打包玩家下载 `work/recorder/dist/th175-replay-mod.zip`（两个二进制和 README.txt） |
 | `tools/run_recorder.py` | Linux 下经 Proton 和 Steam Linux Runtime 容器运行，传给启动器的命令行与 Windows 玩家相同 |
@@ -56,6 +58,7 @@ python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
 | `STRM` | 每个原生函数一块：str 名字、u32 调用次数、u32 段数，每段 var 重复次数、u8 类型、值。类型 `i` zigzag var，`f` u32 浮点位，`b` u8，`s` str，`n` null，`k` 保留游戏自己的结果（不是普通值） |
 | `SYNC` | u32 间隔（60）、u32 个数、每间隔一个 u32 同步哈希 |
 | `VBND` | 格式 2。u32 版本 1、u32 个数 n、u32 原始字节数 n×24、u32 方法 1（LZ4 块），后面是原始记录的 LZ4 块。原始记录是 n 条 6 个 u32：帧号、vspace 实体构造函数的第二个参数、构造函数没有初始化的边界 [0x19..0x1c]；每个字存成 zigzag(值 − 上一条记录的同一个字)，按字节平面排列（先是每条记录的第 0 个字节，依次到第 23 个）。见下面"实体边界" |
+| `DINP` | DirectInput 游戏控制器（2026-12-01）。u32 版本 1、u32 设备数，每台 u32 长度 + `DIDEVICEINSTANCEA`（580 字节）；u32 条数，每条 u8 设备、u8 方法（`IDirectInputDevice8` 虚表序号）、var 调用序号与同一设备同一方法上一条之差、u32 HRESULT、var 长度、返回的字节。只记与同一方法上一次不同的结果。见下面"DirectInput 手柄" |
 | `END ` | u32 CRC-32 |
 
 标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）。
@@ -66,7 +69,7 @@ python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
 
 ## 固定规则
 
-录像按录制时的固定规则回放（`INFO` 里的位），启动器的 `--pins` 只影响新录制。默认全开（`0xFF`）。
+录像按录制时的固定规则回放（`INFO` 里的位），启动器的 `--pins` 只影响新录制。默认 `0xBF`：除 nodinput 外全开，DirectInput 手柄照常可用并录进 `DINP`（2026-12-01 之前默认 `0xFF`）。输入脚本（`--input`）没有 DirectInput 数据，没给 `--pins` 时另加 nodinput。
 
 | 位 | 名字 | 内容（详见第 21 篇） |
 | --- | --- | --- |
@@ -103,6 +106,24 @@ python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
 `human-3` 里实际调用过的环境类原生函数只有 `_system_get_systemmetrics`（2 次）、`_system_is_fullscreen`（每帧 1 次）、`_system_get_fileattributesraw`（1 次）。`_system_find_file`/`_find_next`/`_get_filename` 只列包内的 `data/` 目录，由游戏版本决定，不录。
 
 - **同步哈希**：每个原生函数返回时，把原生函数编号、返回码和返回值（对象只取类型，`_vspace_regist` 返回的堆指针句柄不取值）按 32 位字做 FNV-1a，每 60 帧存一个。回放时逐个比较，第一处不同的区间写进日志和 `status.txt`，启动器弹窗告诉玩家从哪一帧开始不同步。`rectrace.py` 能从 trace 算出同样的哈希，所以由 trace 转换的录像也带同步检查。
+
+## DirectInput 手柄（`DINP`，2026-12-01）
+
+原来录制和回放都把 DirectInput 游戏控制器藏起来（nodinput），用 DirectInput 的手柄（不是 XInput 的普通 USB 手柄、部分 PS 手柄）在录像 mod 里不能用。现在照常可用并录下来。
+
+**input.avs 怎么用 DirectInput**（录制器 `--dinput-log` 记下每个调用，配合 Linux 上 `tools/vpad.c` 建的虚拟手柄）：建 `IDirectInput8A`，启动时枚举一次已连接的游戏控制器（`EnumDevices(4, ATTACHEDONLY)`）；回调里对每台 `CreateDevice`、`SetDataFormat`（`DIJOYSTATE`，80 字节）、`SetCooperativeLevel`（非独占、后台）、给 X、Y 轴设 −1000..1000 的范围、`Acquire`、`GetDeviceInfo`、`Acquire`、`Poll`、`GetDeviceState`；之后每帧在逻辑线程上 `Acquire`、`Poll`、`GetDeviceState` 各一次。设备编号接在键盘（0）和 XInput 四个槽位（1–4）之后；按钮只有在按键设置里分配给动作之后才影响游戏。
+
+**录制**：录制器把枚举到的每台控制器的 `DIDEVICEINSTANCEA` 存下；它的设备对象上每个方法的调用按（设备、方法）编号，结果（HRESULT 和返回的字节：状态、设备信息、能力……）只在与该方法上一次不同时存一条。1,500 帧里按了 5 次键，`DINP` 只有 18 条。
+
+**回放**：`EnumDevices` 只列录下的控制器（不碰真实的），`CreateDevice` 给出假设备，第 n 次调用某方法时返回该方法序号不超过 n 的最后一条结果。没有 `DINP` 的录像（旧录像、或 nodinput）不列任何控制器。input.avs 没用到的方法（效果、动作映射等）返回 `E_NOTIMPL`。
+
+**测试工具**：`tools/vpad.c` 在 Linux 上通过 `/dev/uinput` 建虚拟手柄，按脚本（毫秒、按键/轴、值）操作。普通模式的按键是手柄键（BTN_SOUTH…），Wine 会同时把它当 XInput 手柄；`joystick` 模式用摇杆键（BTN_TRIGGER…），只出现在 DirectInput 里。录制器 `--dinput-log`：不录不放时记下每个 DirectInput 调用；录制和回放时记下每次送给 input.avs 的状态变化（帧号、轴、POV、按钮）。
+
+**验证**（`joystick` 模式，标题画面 1,500 帧，第 533、713、893、1,073、1,253 帧附近按两个键、推摇杆、按十字键、按第 8 个键）：
+
+- 回放送出的状态与录制时 11 处变化逐字节、逐帧相同，没有一次调用找不到录下的结果；去掉 `DINP` 的同一份录像回放时不出现控制器。
+- 脚本 trace：回放与录制 896,098 条一致（有没有 `DINP` 都一致，因为没分配按钮，见"边界与下一步"）。
+- 旧录像（带 nodinput）和输入脚本运行不受影响：饕餮第 8 关回放 40,478,893 条、menus-1 输入脚本 2,519,788 条与原来的基准一致。
 
 ## 实体边界（`VBND`）
 
@@ -162,7 +183,8 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 
 ## 边界与下一步
 
-- **只录键盘和 XInput。** input.avs 还会枚举 DirectInput 游戏控制器，其状态经 COM 读取，没有录。录制和回放都默认让枚举返回空（`nodinput`），所以录像 mod 运行时这类手柄不能用。Steam Input 同理：`--steam` 录的录像会标记出来。以后可以录 `IDirectInputDevice8::GetDeviceState`，或者在回放时伪造设备。
+- **Steam Input 不录。** 键盘、XInput 和 DirectInput 手柄都录（DirectInput 见下）；`--steam` 录的录像会标记出来。
+- **DirectInput 只在机制上验证过。** 回放送给 input.avs 的状态与录制时逐字节、逐帧相同，但 input.avs 只在按键设置把某个 DirectInput 按钮分配给动作之后才把它交给脚本，测试的录像里没有做过分配，所以脚本 trace 在有没有 `DINP` 时都相同。端口宿主不模拟 DirectInput。
 - **整段录制。** 录像从启动游戏开始，到关闭游戏结束。按关卡切分需要在关卡开头重建完整游戏状态，原版做不到，暂不做。
 - **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；目前只在这一台机器上验证过。
 - **回放控制。** 有暂停和快进（上面），没有跳转：回放只能从头往后看。

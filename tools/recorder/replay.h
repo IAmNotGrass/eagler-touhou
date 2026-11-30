@@ -55,6 +55,7 @@
 #define T_STRM TAG('S', 'T', 'R', 'M')
 #define T_SYNC TAG('S', 'Y', 'N', 'C')
 #define T_VBND TAG('V', 'B', 'N', 'D')
+#define T_DINP TAG('D', 'I', 'N', 'P')
 #define T_END TAG('E', 'N', 'D', ' ')
 
 /* Determinism settings (notes/21-oracle-recorder.md). A replay plays back with
@@ -67,7 +68,7 @@
 #define PIN_CURSOR   0x020u  /* cursor reads return 0 while recording too */
 #define PIN_NODINPUT 0x040u  /* DirectInput game controllers are hidden from input.avs */
 #define PIN_AUDIO    0x080u  /* synthetic runs without recorded audio results get constants */
-#define PIN_DEFAULT  0x0FFu
+#define PIN_DEFAULT  0x0BFu  /* everything but nodinput: controllers are recorded (DINP) */
 
 #define RF_CONVERTED 0x01u   /* made from a full trace by rectrace.py */
 #define RF_STEAM     0x02u   /* steam_api.avs was live: Steam Input is not recorded */

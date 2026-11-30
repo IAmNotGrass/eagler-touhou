@@ -1,6 +1,6 @@
 # th175 移植计划（接手说明）
 
-最后更新：2026-11-30。没完成的在前，完成的放在后面的"已完成"。完成一项后把它从"待办"移到"已完成"；细节写进 `notes/` 下的分篇。
+最后更新：2026-12-01。没完成的在前，完成的放在后面的"已完成"。完成一项后把它从"待办"移到"已完成"；细节写进 `notes/` 下的分篇。
 
 ## 目标
 
@@ -37,7 +37,7 @@
 
 ### E. 录像 mod 的剩余部分
 
-- DirectInput 手柄和 Steam Input 不录（运行时隐藏 DirectInput 手柄）。要录 DirectInput：包装 `DirectInput8Create` 建出的设备，记下设备列表（名字、GUID，决定 input.avs 的设备编号）和每次 `GetDeviceState` 的结果，回放时用假设备送回。
+- Steam Input 不录。DirectInput 手柄已经录（`DINP`，第 25 篇），但只在机制上验证过（回放送出的状态与录制时逐帧相同）：input.avs 只在按键设置把 DirectInput 按钮分配给动作后才交给脚本，要在脚本层验证，需要一份在按键设置里分配了 DirectInput 按钮的录像（Linux 上可以用 `tools/vpad.c` 的 `joystick` 模式造）。
 - 不能按关卡切分，也不能跳转（原版没法在关卡开头重建完整状态）。
 - 格式 1 的录像（2026-11-29 之前录的）没有实体边界，回放依赖进程的堆内容。
 
@@ -80,7 +80,7 @@ python3 -I tools/run_port_oracle.py <名称>
 | 液体求解器 | 完成（第 27 篇）：`tools/probe_liquid.hpp`。原版的不确定性来自工作线程的调度（积压决定步长），录制器 `--liquid-frame-sync` 固定后逐位可复现；宿主按同样的调度实现，粒子状态逐位一致 |
 | plang 剧情脚本 VM | 完成（第 23 篇）；气泡和立绘的绘制也已完成（第 28 篇第三轮），reimu-2 的对话帧与原版逐像素相同 |
 | vspace 碰撞 | 完成（第 24 篇）；全部录像的查询与原版一致（第十一轮改正了层数循环跑满时的格子单位）。新实体前两次查询的单向 barrier 取决于原版未初始化的堆内存，对照时用录制器的 vspace 内存记录（`--vspace-log` / `--vspace-memory`） |
-| 录像 mod（E） | 完成（第 25 篇）：`.th175r` 录像、录制与回放、Windows 启动器（`python3 -I tools/build_recorder.py --dist` 打包）；格式 2 记下 vspace 新实体未初始化的边界（`VBND`）并在回放时写回，与另一台设备的实现兼容；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过。只有原版模式下录的录像对反编译有用 |
+| 录像 mod（E） | 完成（第 25 篇）：DirectInput 手柄录进 `DINP`，回放时用假设备送回（2026-12-01，默认固定规则改为 `0xBF`）；`.th175r` 录像、录制与回放、Windows 启动器（`python3 -I tools/build_recorder.py --dist` 打包）；格式 2 记下 vspace 新实体未初始化的边界（`VBND`）并在回放时写回，与另一台设备的实现兼容；human-3 回放与原录像逐条一致。Windows 本机已验证：Windows 上录的 Marisa 在 Linux 上回放 691/691 个同步检查通过。只有原版模式下录的录像对反编译有用 |
 | libm 逐位一致 | 完成：原版的数学函数把 float 转成 double 调用 CRT 再舍入，宿主同样按 double 调用；Linux 宿主与网页版都与原版相同，`--ulps` 默认 0 |
 | 网页版对照（D） | 完成：`--trace`/`--replay` 已接进网页构建；Chrome 中 Marisa 全程、reimu-2 全程以及之后的每份录像，trace 都与 Linux 宿主逐字节相同（第 22 篇第八、十、十一、十二轮）。网页版编译带 `-mno-nontrapping-fptoint`（越界的浮点转整数与 x86 相同），内存上限 2 GB |
 | 内存 | 完成（第 29 篇）：BGM 只保留最近两首的解码结果、销毁的 vspace 节点按原版在下一帧释放、SDL 音频队列封顶。reimu-2 峰值常驻 1,529 → 775 MiB；网页版 wasm 堆峰值 382 MiB |

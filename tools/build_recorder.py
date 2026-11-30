@@ -45,9 +45,9 @@ While watching: P pauses and resumes, holding Tab plays at 4x speed.
 
 Notes
 - Replays only play on the same game version (game.exe, data.cga, data.cgb).
-- Keyboard and XInput controllers are recorded. DirectInput controllers are
-  hidden from the game while the mod runs, and Steam Input is not used
-  (Steam does not need to be running).
+- Keyboard, XInput and DirectInput controllers are recorded. Steam Input is
+  not used (Steam does not need to be running). During playback your own
+  controllers do nothing; the recorded ones play.
 - A replay covers a whole session from the title screen.
 - If a replay goes out of sync, the program says at which frame.
 
@@ -56,7 +56,7 @@ th175 录像 mod（非官方）
 - 录制：用 th175rec.exe 启动游戏并正常游玩，关闭游戏后录像保存在游戏目录的 replays 文件夹。
 - 回放：把 .th175r 文件拖到 th175rec.exe 上。回放使用录像自带的存档副本，不会改动你的存档。
 - 回放时按 P 暂停/继续，按住 Tab 以 4 倍速播放；"th175rec.exe --speed 4 文件.th175r" 整段加速（最多 16 倍）。加速和暂停不改变录像的内容。
-- 只能在同一游戏版本上回放。录制键盘和 XInput 手柄；DirectInput 手柄和 Steam Input 不录制。
+- 只能在同一游戏版本上回放。录制键盘、XInput 和 DirectInput 手柄；Steam Input 不录制。回放时你自己的手柄不起作用，播放的是录下的操作。
 """
 
 

@@ -73,7 +73,7 @@ def main():
     ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (player mode, logs still in the run folder)')
     ap.add_argument('--player', action='store_true',
                     help='launch exactly as a player would (only --batch and --play/--frames): replays go to game/replays')
-    ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
+    ap.add_argument('--pins', help='determinism pins for a recording, hex (default bf: everything but nodinput; input scripts add nodinput unless --pins is given)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-frame-sync', action='store_true',
                     help='wait for the liquid worker after each wake, so liquid is reproducible (notes/27); use a replay without liquid streams')
@@ -89,6 +89,7 @@ def main():
     ap.add_argument('--capture-draws', metavar='FRAMES',
                     help='write the render target after every draw of the pass presented after each FRAME ("a,b,c" ascending, up to 16; draw-FFFFFF-NNNN.cap); '
                          'with --speed the run drops to 1x near every requested capture')
+    ap.add_argument('--dinput-log', action='store_true', help='log every DirectInput call input.avs makes to recorder.log (use with --pins bf so controllers are visible)')
     ap.add_argument('--capture', metavar='FRAMES',
                     help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
     ap.add_argument('--no-container', action='store_true',
@@ -125,6 +126,8 @@ def main():
         env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
     if args.vspace_watch:
         env['TH175REC_VSPACE_WATCH'] = args.vspace_watch
+    if args.dinput_log:
+        env['TH175REC_DINPUT_LOG'] = '1'
     if args.capture:
         env['TH175REC_CAPTURE'] = args.capture
     if args.capture_draws:

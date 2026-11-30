@@ -904,6 +904,9 @@ static void load_input_script(const WCHAR *path) {
     for (unsigned k = 0; k < NSTREAMS; ++k) if (streams[k].n) logs("input: %s %u recorded results\n", stream_natives[k].name, streams[k].n, 0);
 }
 
+static int dinput_log;
+#include "dinput_replay.h"
+
 /* Decode a replay file's body (the launcher has already checked the game
  * version and prepared the saves). The file's pins replace the defaults. */
 static int load_replay(const WCHAR *path) {
@@ -967,6 +970,10 @@ static int load_replay(const WCHAR *path) {
                 if (rep > calls - st->n) c.bad = 1;
                 for (unsigned j = 0; j < rep && !c.bad; ++j) vs_push(st, type, bits);
             }
+        } else if (tag == T_DINP) {
+            if (!dinp_get(&c)) { logm("replay: DINP chunk unreadable, recorded controllers will not play\n", 0, 0, 0, 0); di_ndev = di_nentries = 0; }
+            else logm("replay: %u DirectInput controllers, %u recorded results\n", di_ndev, di_nentries, 0, 0);
+            continue;
         } else if (tag == T_VBND) {
             if (vbnd_play) continue;
             vbnd_play = vbnd_get(&c, &vbnd_play_n);
@@ -1216,6 +1223,7 @@ static int write_replay(int partial, int take_lock) {
     }
     b_chunk_end(&b, at);
 
+    if (di_recording) dinp_put(&b);
     for (unsigned k = 0; k < NSTREAMS; ++k) if (captured[k].n) put_stream(&b, &captured[k], k);
 
     at = b_chunk(&b, T_SYNC); b_u32(&b, SYNC_INTERVAL); b_u32(&b, nsync_rec); b_raw(&b, sync_rec, nsync_rec * 4); b_chunk_end(&b, at);
@@ -1645,8 +1653,20 @@ static long WINAPI hk_EnumDevices(void *self, DWORD type, void *cb, void *ref, D
     user_cb = (enum_cb)cb;
     return real_enum(self, type, (void *)filter_cb, ref, flags);
 }
+#include "dinput_diagnostic.h"
 static long WINAPI hk_DI8Create(HINSTANCE inst, DWORD ver, const void *riid, void **out, void *outer) {
     long r = ((long (WINAPI *)(HINSTANCE, DWORD, const void *, void **, void *))real[F_DI8CREATE])(inst, ver, riid, out, outer);
+    /* Without the nodinput pin: a replay plays its recorded controllers (none if it
+     * has no DINP chunk), a recording records them, anything else sees the real ones. */
+    if (r >= 0 && out && *out && !(pins & PIN_NODINPUT)) {
+        if (playback) { di_playing = 1; di8_install(*out); logm("dinput: playing %u recorded controllers\n", di_ndev, 0, 0, 0); }
+        else if (capturing) { di_recording = 1; di8_install(*out); logm("dinput: recording controllers\n", 0, 0, 0, 0); }
+        else if (dinput_log) {
+            logm("dinput: DirectInput8Create version %x -> %x\n", ver, (unsigned)r, 0, 0);
+            dinput_guid_log("dinput:   interface", riid);
+            dinput_log_install(*out);
+        }
+    }
     if (r >= 0 && out && *out && (pins & PIN_NODINPUT)) {
         void **vt = *(void ***)*out;
         if (vt[4] != (void *)hk_EnumDevices) {
@@ -1786,7 +1806,7 @@ static const struct { const char *dll, *name; unsigned f; void *hook; int need; 
     {"user32.dll", "GetCursorPos", F_GCP, (void *)hk_GCP, 0},
     {"user32.dll", "GetCursorInfo", F_GCI, (void *)hk_GCI, 0},
     {"xinput1_3.dll", (const char *)2, F_XIGS, (void *)hk_XIGS, 0},
-    {"dinput8.dll", "DirectInput8Create", F_DI8CREATE, (void *)hk_DI8Create, 2},
+    {"dinput8.dll", "DirectInput8Create", F_DI8CREATE, (void *)hk_DI8Create, 0},
     {"d3d11.dll", "D3D11CreateDeviceAndSwapChain", F_D3D11CDS, (void *)hk_D3D11CreateDeviceAndSwapChain, 3},
 };
 #define NWRAPPED (sizeof wrapped / sizeof wrapped[0])
@@ -1935,6 +1955,7 @@ static void finish_impl(int take_lock) {
     if (capturing) logm("finish: captured %u key runs, %u pad changes, %u sync hashes, replay written %u times\n", ncap_keys, ncap_pads, nsync_rec, replay_writes);
     if (playback) logm("finish: playback %u of %u frames, sync checked %u, mismatched %u\n", frame, replay_frames, sync_checked, sync_bad_count);
     if (dinput_hidden) logm("finish: hid %u DirectInput game controller enumerations\n", dinput_hidden, 0, 0, 0);
+    if (di_recording || di_playing) logs("finish: DirectInput %s %u controllers, %u results\n", di_recording ? "recorded" : "played", di_ndev, di_nentries);
     if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
                                 liquid_frame_barriers, liquid_extra_barriers, 0, 0);
     logm("finish: %u resource loads run inline, %u save file redirects\n", sync_loads, redirects, 0, 0);
@@ -1980,6 +2001,7 @@ static void init(void) {
     liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
     liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
+    dinput_log = env_uint("TH175REC_DINPUT_LOG", 10, 0) != 0;
     speed = env_uint("TH175REC_SPEED", 10, 1);
     if (speed < 1) speed = 1; else if (speed > 16) speed = 16;
     speed_base = speed_want = speed;
@@ -2031,7 +2053,13 @@ static void init(void) {
     if (env_path(L"TH175REC_REPLAY", path, 600)) {
         if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
-    } else if (env_path(L"TH175REC_INPUT", path, 600)) load_input_script(path);
+    } else if (env_path(L"TH175REC_INPUT", path, 600)) {
+        /* Input scripts carry no DirectInput: controllers stay hidden unless the
+         * pins are given explicitly (then real ones play and are recorded). */
+        char given[16];
+        load_input_script(path);
+        if (!GetEnvironmentVariableA("TH175REC_PINS", given, sizeof given)) pins |= PIN_NODINPUT;
+    }
     /* While recording, frame sync makes the live liquid reproducible: the replay
      * can later be re-simulated without its liquid streams (notes/27). */
     if (liquid_frame_sync && playback) {

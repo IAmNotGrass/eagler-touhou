@@ -771,7 +771,7 @@ def read_replay(path):
     if fmt_ver not in (1, REPLAY_FORMAT):
         raise ReplayError(f'unsupported format version {fmt_ver}')
     out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'raw_keys': None, 'pads': [], 'streams': {},
-           'sync': [], 'game': [], 'saves': [], 'info': None, 'vbnd': None}
+           'sync': [], 'game': [], 'saves': [], 'info': None, 'vbnd': None, 'dinput': None}
     p, ended = 12, False
     while p < len(d):
         if p + 8 > len(d):
@@ -869,6 +869,23 @@ def read_replay(path):
         elif tag == 'VBND':
             if out['vbnd'] is None:
                 out['vbnd'] = decode_vbnd(body)
+        elif tag == 'DINP':
+            # DirectInput controllers (recorder dinput_replay.h): devices' DIDEVICEINSTANCEW,
+            # then results that changed, per device and method, keyed by call number.
+            if r.u('<I') != 1:
+                raise ReplayError('unknown DINP version')
+            devices = []
+            for _ in range(r.u('<I')):
+                inst = r.take(r.u('<I'))
+                # DIDEVICEINSTANCEA is 580 bytes (input.avs uses IDirectInput8A), the W one 1,100.
+                name = inst[40:40 + 520].decode('utf-16-le', 'replace').split('\0')[0] if len(inst) >= 1100 else inst[40:300].split(b'\0')[0].decode('latin-1')
+                devices.append(name)
+            results = collections.Counter()
+            for _ in range(r.u('<I')):
+                dev, method = r.u('<BB')
+                r.var(); r.u('<I'); r.take(r.var())
+                results[method] += 1
+            out['dinput'] = {'devices': devices, 'results': dict(results)}
         elif tag == 'SYNC':
             interval, n_sync = r.u('<II')
             out['sync_interval'] = interval
@@ -1159,7 +1176,11 @@ def replay_info(path, game_dir=None, as_json=False):
         frames = [r[0] for r in rp['vbnd']]
         print(f'  vspace     {len(rp["vbnd"])} new entities with their starting bounds'
               + (f' (frames {frames[0]}-{frames[-1]})' if frames else ''))
-    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'VBND', 'END '}
+    if rp['dinput'] is not None:
+        names = {3: 'caps', 6: 'setprop', 7: 'acquire', 9: 'state', 11: 'format', 13: 'coop', 15: 'info', 25: 'poll'}
+        res = {names.get(m, m): n for m, n in sorted(rp['dinput']['results'].items())}
+        print(f'  dinput     {len(rp["dinput"]["devices"])} controllers {rp["dinput"]["devices"]}, changed results {res}')
+    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'VBND', 'DINP', 'END '}
     extra = [t for t, _ in rp['chunks'] if t not in known]
     if extra:
         print(f'  unknown chunks: {extra}')

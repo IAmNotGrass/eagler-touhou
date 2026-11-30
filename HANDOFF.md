@@ -470,5 +470,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第十八轮（2026-11-30）：PLAN 的绘制，剩下的大差异帧（第 28 篇第八轮）。结局水墨插画（`ending_pic.fx`）宿主显现得靠前：着色器把 17×17 个采样累加进没有初始化的 `ave`，原版从 0 开始，SPIRV-Cross 译出的 GLSL 是未定义的值；本地缓存（`probe_shaders.py`）和网页版的着色器编译器都改为一律初始化局部变量为 0，芙兰第 45,900 帧整帧与原版相同。饕餮第 102,300 帧固定（STATIC）气泡里的字：原版按 textbox 的宽、高、对齐放在框里，宿主原来放在框的左上角；`probe_text` 加框高 `box_height`，plang 的 STATIC 气泡设宽、高、对齐，35,370 → 99。神奈子第 18,900 帧逐条截图与宿主相同，那张总览截图是原版渲染线程画到一半的状态；reimu-2 第 92,700 帧是波纹领先。七组截图合计 2,560,338 → 1,873,674，没有一张变差；回归全部一致，网页版逐字节相同。顺带：几个宿主同时重建着色器缓存会读到半写的文件，`run_entry_probe.py` 现在加文件锁。
 
+第十九轮（2026-12-01）：PLAN 的录像 mod（E）：DirectInput 手柄。Linux 上用 `/dev/uinput` 建虚拟手柄（`tools/vpad.c`；`joystick` 模式只出现在 DirectInput 里，普通手柄 Wine 会同时当 XInput），录制器 `--dinput-log` 记下 input.avs 的全部 DirectInput 调用：`IDirectInput8A`，启动时枚举一次游戏控制器并逐台设好格式、协作级别和轴范围，之后每帧 `Acquire`、`Poll`、`GetDeviceState`。新的 `dinput_replay.h`：录制时存每台控制器的 `DIDEVICEINSTANCEA` 和每个方法按调用序号变化的结果（`DINP` 块），回放时枚举录下的控制器并给出按序号回答的假设备，真实控制器不出现。默认固定规则改为 `0xBF`（不再藏 DirectInput），输入脚本运行没给 `--pins` 时仍加 nodinput。验证：回放送出的状态与录制时逐帧逐字节相同，去掉 `DINP` 时没有控制器，脚本 trace 一致；旧录像和输入脚本基准不变。input.avs 只在按键设置分配了 DirectInput 按钮后才交给脚本，脚本层的验证还要一份做过分配的录像。`rectrace.py replay-info` 显示 `DINP`。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 
