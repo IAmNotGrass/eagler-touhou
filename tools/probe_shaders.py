@@ -112,8 +112,10 @@ def prepare(extracted, out, cross, names=None):
                     if len(reflection.get('ubos',[]))>1:
                         report['interface_error']='multiple constant blocks are not implemented';ok=False
                 if ok:
+                    # HLSL locals that are read before being written (ending_pic.fx's `ave`)
+                    # start at zero in the original's shaders; GLSL leaves them undefined (notes/28 round 8).
                     for key,flags in [('glsl',['--version','330','--no-es','--no-420pack-extension']),('essl',['--version','300','--es'])]:
-                        converted=run([cross,files['spirv'],*flags,*rename,'--output',files[key]])
+                        converted=run([cross,files['spirv'],*flags,'--force-zero-initialized-variables',*rename,'--output',files[key]])
                         ok=converted and run(['glslangValidator','-S','frag',files[key]]) and ok
                     # Recompile the std140 GLSL and compare its reflected byte layout to
                     # HLSL. Refuse a cache entry if offsets/array or matrix strides change.

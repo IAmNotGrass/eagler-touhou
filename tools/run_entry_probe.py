@@ -189,7 +189,11 @@ def main():
         if args.mode=='sdl' and args.main and shader_map is None:
             sys.path.insert(0,str(Path(__file__).resolve().parent))
             from probe_shaders import prepare
-            shader_map,reports=prepare(args.extract,work/'shaders',args.cross)
+            # Parallel runs share the cache; one regenerating it (after probe_shaders.py or
+            # SPIRV-Cross changes) must not be read half-written by another.
+            with open(work/'shaders.lock','w') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                shader_map,reports=prepare(args.extract,work/'shaders',args.cross)
             if any(not r['success'] for r in reports):raise ValueError('entry shader translation failed; see shader cache report')
         if shader_map:command+=['--shader-map',str(shader_map.resolve())]
         if args.show_window:command.append('--show-window')

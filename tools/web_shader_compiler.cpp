@@ -86,7 +86,9 @@ static emscripten::val convert(const std::string &source){
         // Use a fresh IR for each target language, as the reference CLI does.
         spirv_cross::CompilerGLSL compiler(words);configure(compiler);
         const auto original_layout=layout(compiler);
-        auto options=compiler.get_common_options();options.version=330;options.es=false;options.enable_420pack_extension=false;compiler.set_common_options(options);
+        // Locals read before they are written start at zero, as in the original's shaders
+        // (ending_pic.fx accumulates into an uninitialised `ave`; notes/28 round 8).
+        auto options=compiler.get_common_options();options.version=330;options.es=false;options.enable_420pack_extension=false;options.force_zero_initialized_variables=true;compiler.set_common_options(options);
         const auto desktop=compiler.compile();
         spirv_cross::Compiler roundtrip(compile_spirv(desktop,false));
         if(original_layout!=layout(roundtrip))throw std::runtime_error("HLSL/GLSL constant byte layout mismatch");

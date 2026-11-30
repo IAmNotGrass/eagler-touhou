@@ -117,6 +117,9 @@ struct Options {
     std::string face="ＭＳ ゴシック";
     int size=16,weight=400,codepage=65001,wordwrap=0,wrap_width=-1,quality=0;
     int h_align=0,v_align=0,char_spacing=0,line_spacing=0,margin=0;
+    // The textbox height vertical alignment centres in; scripts leave it at -1, a plang
+    // STATIC balloon sets its box (notes/28 round 8).
+    int box_height=-1;
     std::map<uint32_t,CharacterOffset> character_offsets;
     void set_character_offset(const std::string &text,float x,float y){
         if(codepage!=65001)throw std::runtime_error("character offsets only support UTF-8 codepage 65001");
@@ -253,7 +256,7 @@ public:
         int min_x=0,min_y=0,max_x=0,max_y=0;
         for(auto line:lines){
             float shift=o.h_align==1?(o.wrap_width-line.width)*0.5f:o.h_align==2?o.wrap_width-line.width:0;
-            float vertical=o.v_align==1?(-1-out.height)*0.5f:o.v_align==2?-1-out.height:0;
+            float vertical=o.v_align==1?(o.box_height-out.height)*0.5f:o.v_align==2?o.box_height-out.height:0;
             // Original alignment also uses the default (-1) wrap width as its anchor.
             for(size_t i=line.first;i<line.last;++i){auto &p=placed[i];float logical_x=p.x+shift,logical_y=line.y+line.height-p.glyph.cell_height+vertical;p.lx=logical_x;p.ly=logical_y;
                 out.glyphs.push_back({p.codepoint,logical_x,logical_y,p.glyph.advance,p.glyph.cell_height});
