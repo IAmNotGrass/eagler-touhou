@@ -472,5 +472,7 @@ work/vspace-tests/results.json success=true：实际执行原版 commit/restore 
 
 第十九轮（2026-12-01）：PLAN 的录像 mod（E）：DirectInput 手柄。Linux 上用 `/dev/uinput` 建虚拟手柄（`tools/vpad.c`；`joystick` 模式只出现在 DirectInput 里，普通手柄 Wine 会同时当 XInput），录制器 `--dinput-log` 记下 input.avs 的全部 DirectInput 调用：`IDirectInput8A`，启动时枚举一次游戏控制器并逐台设好格式、协作级别和轴范围，之后每帧 `Acquire`、`Poll`、`GetDeviceState`。新的 `dinput_replay.h`：录制时存每台控制器的 `DIDEVICEINSTANCEA` 和每个方法按调用序号变化的结果（`DINP` 块），回放时枚举录下的控制器并给出按序号回答的假设备，真实控制器不出现。默认固定规则改为 `0xBF`（不再藏 DirectInput），输入脚本运行没给 `--pins` 时仍加 nodinput。验证：回放送出的状态与录制时逐帧逐字节相同，去掉 `DINP` 时没有控制器，脚本 trace 一致；旧录像和输入脚本基准不变。input.avs 只在按键设置分配了 DirectInput 按钮后才交给脚本，脚本层的验证还要一份做过分配的录像。`rectrace.py replay-info` 显示 `DINP`。
 
+第二十轮（2026-12-01）：PLAN 的绘制剩下的部分（第 28 篇第九轮）。神奈子水面气泡（每张 2–3 万像素）是 `liquid1.fx` 把液体画布画在半个像素处，纹素边界的取舍发生在游戏着色器里；第七轮只推了内置着色器的顶点坐标。按缩放比例放宽到游戏着色器会让拿坐标做运算的全屏着色器整行差 1，所以改为在着色器的 0 号纹理取样处推（`probe_gl.hpp` 的 `tie_lookups` 改写 `texture`/`textureLod`，`th175_tie` 只在点采样时非零），内置和游戏着色器一样处理。七组截图 1,873,674 → 1,678,059，237 张变好、2 张各差几十到一百多个像素。原版的 GIF 确实是单列竖条（160×1280 等），第七轮宿主竖条变差的原因另有，未查。饕餮第 8 关第 5,700 帧是旋转精灵离边界极近的采样经 bloom 扩散，归为 GPU 差别。网页版开着绘制 2,000 帧 trace 与原版一致。
+
 录像 mod（同日，单独会话）：录制器做成给玩家用的录像 mod（第 25 篇）。`.th175r` 录像带游戏版本哈希、起始存档（内嵌副本）和固定规则，内容是按键、XInput 四个槽位、窗口焦点、结果流（新增显示器尺寸、窗口模式等机器状态）和每 60 帧一个同步哈希，human-3 只有 8,781 字节。`th175rec.exe` 可以直接在 Windows 上用：不带参数是录制，拖入录像是回放，回放用录像里的存档副本，不碰玩家存档；不带参数且设置了 `TH175REC_DIR` 时保持第 21 篇的环境变量接口。human-3 转换后回放两次，12,591,197 条与原录像一致，150/150 同步检查通过；不写 trace 录的录像，带 trace 回放两次也一致。尚未在 Windows 本机运行。
 
