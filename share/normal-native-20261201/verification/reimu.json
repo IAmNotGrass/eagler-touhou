@@ -1,0 +1,33 @@
+{
+  "role": "reimu",
+  "difficulty": "normal",
+  "stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "ending": "reimu",
+  "frames": 73351,
+  "checks": 1222,
+  "knockdowns": 0,
+  "continues": 0,
+  "replay": "replays/reimu-normal-windows-live.rpy",
+  "replayBytes": 176279,
+  "replaySha256": "43b456eb7ce689c598262a7425238d63bc7bc6cc3a3f021912de4fb8b29a2a0c",
+  "audit": {
+    "verified": true,
+    "frames": 73351,
+    "checks": 1222,
+    "replaySha256": "43b456eb7ce689c598262a7425238d63bc7bc6cc3a3f021912de4fb8b29a2a0c",
+    "identicalCanonicalFinalSave": true,
+    "error": null,
+    "statusSha256": "7c5b2e71f8d4101c5c72221142be3e126cb4c6b5766e36d08fce8ae50f99b91d",
+    "recordingSaveSha256": "bd5c886d853bb6a17bd359be4ef27a362a98f64baf5d7419a0a59fafa7c2e314",
+    "playbackSaveSha256": "bd5c886d853bb6a17bd359be4ef27a362a98f64baf5d7419a0a59fafa7c2e314",
+    "auditRunId": "a3-final-d25dfa-v"
+  },
+  "verification": "Ordered complete story, new ending/save score evidence, independent full Windows playback; sync hashes every 60 frames, not a full script trace"
+}

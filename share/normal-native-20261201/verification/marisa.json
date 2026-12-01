@@ -1,0 +1,33 @@
+{
+  "role": "marisa",
+  "difficulty": "normal",
+  "stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "ending": "marisa",
+  "frames": 69175,
+  "checks": 1152,
+  "knockdowns": 0,
+  "continues": 0,
+  "replay": "replays/marisa-normal-windows-live.rpy",
+  "replayBytes": 231532,
+  "replaySha256": "aa74cb354f385b6219b4e6cba7ca4351872fedc4295a06c6d534ffe5a1832e45",
+  "audit": {
+    "verified": true,
+    "frames": 69175,
+    "checks": 1152,
+    "replaySha256": "aa74cb354f385b6219b4e6cba7ca4351872fedc4295a06c6d534ffe5a1832e45",
+    "identicalCanonicalFinalSave": true,
+    "error": null,
+    "statusSha256": "717f442e0670c1f0d3d59d0ec2cf5796acb49ec0953d9906c9af81dbe14abf9d",
+    "recordingSaveSha256": "36b91519cf5f20f5159cbd65cbe85ff726f9c30316aec39dc742298e80a4ac91",
+    "playbackSaveSha256": "36b91519cf5f20f5159cbd65cbe85ff726f9c30316aec39dc742298e80a4ac91",
+    "auditRunId": "a3-final-df0063-v"
+  },
+  "verification": "Ordered complete story, new ending/save score evidence, independent full Windows playback; sync hashes every 60 frames, not a full script trace"
+}
