@@ -214,10 +214,14 @@ static bool apply_framepointer(HSQUIRRELVM v,SQInteger index,probe_canvas::Canva
     }
     return true;
 }
-static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value){
+// Canvas and sprite parameters are read as floats without a range check (composition
+// translate etc.): Marisa Normal frame 45,714 translates an object by (NaN, NaN), and the
+// original accepts it (the object then draws nowhere). finite_only keeps the check where
+// the original's handling of NaN is not known.
+static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value,bool finite_only=false){
     SQFloat number;
-    if((sq_gettype(v,index)!=OT_INTEGER && sq_gettype(v,index)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,index,&number)) || !std::isfinite(number)){
-        sq_throwerror(v,"canvas numeric parameter must be finite");return false;
+    if((sq_gettype(v,index)!=OT_INTEGER && sq_gettype(v,index)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,index,&number)) || (finite_only && !std::isfinite(number))){
+        sq_throwerror(v,finite_only?"canvas numeric parameter must be finite":"canvas numeric parameter must be a number");return false;
     }
     value=number;return true;
 }
@@ -1550,7 +1554,7 @@ static void register_liquid(HSQUIRRELVM v){
     reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);
 }
 static SQInteger set_metrics(HSQUIRRELVM v,std::vector<float> &target,int count){
-    if(sq_gettop(v)!=count+1)return sq_throwerror(v,"invalid world metrics argument count");std::vector<float> next(count);for(int i=0;i<count;i++)if(!canvas_number(v,i+2,next[i]))return SQ_ERROR;target=std::move(next);return 0;
+    if(sq_gettop(v)!=count+1)return sq_throwerror(v,"invalid world metrics argument count");std::vector<float> next(count);for(int i=0;i<count;i++)if(!canvas_number(v,i+2,next[i],true))return SQ_ERROR;target=std::move(next);return 0;
 }
 // system.avs: render rate of the frame loop. The host renders every update (60 Hz).
 // vspace 013288f0 / 013289d0: integer arguments (floats truncate); world is

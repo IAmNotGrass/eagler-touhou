@@ -46,8 +46,9 @@ def main():
         run(prefix+'c.plot(_composition_create_textbox());')
         run(prefix+'c.plot(_dynamictexture_create_ripple(256,256));',1,'ripple plot geometry is not implemented')
         run(prefix+'c.color(1,0);',1,'invalid canvas modifier argument count')
-        run(prefix+'c.scale("bad",2);',1,'numeric parameter must be finite')
-        run(prefix+'c.color(1e100,0,0);',1,'numeric parameter must be finite')
+        run(prefix+'c.scale("bad",2);',1,'numeric parameter must be a number')
+        # The original stores non-finite values as given (Marisa Normal translates by NaN).
+        run(prefix+'c.plot(d).color(1e100,0,0).translate(0.0/0.0,0.0/0.0);')
         run(prefix+'c.blend("bad",1);',1,'mode must be an integer')
         run(prefix+'c.pixelshader(d);',1,'requires a pixelshader instance')
         run(prefix+'local x=d.unknown;',1,'unsupported image property')
