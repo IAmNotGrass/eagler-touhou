@@ -65,7 +65,10 @@ function frame(n) {
     local root = ::getroottable();
     local scene = read(root, "scene");
     local label = read(scene, "current_label"), contents = read(scene, "contents");
-    if (read(read(contents, "story_select"), "state") == 2) label = "story_select";
+    // A finished scene's contents can keep state 2 after the game returns to the title
+    // (the challenge result does), so the title wins over them.
+    if (label == "title") {}
+    else if (read(read(contents, "story_select"), "state") == 2) label = "story_select";
     else if (read(read(contents, "stage_result"), "state") == 2) label = "stage_result";
     else if (read(read(contents, "ending"), "state") == 2) label = "ending";
     else if (read(read(contents, "story_event"), "state") == 1) label = "story_event";

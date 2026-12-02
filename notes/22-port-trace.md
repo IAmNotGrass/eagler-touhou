@@ -341,6 +341,21 @@ menus-1 第 0 帧的 `_audio_set_volume`：`200_sound.nut` 的 `setvolume` 用 `
 
 截图（每 600 帧一张，原版用 `--capture` 加 `--speed 8`，截图前后自动降到 1 倍速，每份约 6 分钟）：灵梦 122 张，完全相同 30 张、少于 5,000 像素 115 张；魔理沙 115 张，完全相同 28 张、少于 5,000 像素 109 张（修改前后相同：那个位置是 NaN 的对象本来就看不见）。合计 307,476 个不同像素，多数差值不超过 4，没有新的大差异。
 
+## 第十八轮：剛欲な挑戦（2026-12-02）
+
+PLAN 的录像覆盖里，挑战模式（「剛欲な挑戦」）一直缺一份能进去的存档。解锁条件从脚本里查到：`story_select.nut` 进场时设 `is_gouyoku_selectable = "toutetu" in savedata.current.ending_count`（同一处 `is_toutetsu_selectable = "flandreC" in ending_count`），`session_data.nut` 的 `on_gameclear` 在 `character_clear_count` 里第一次出现饕餮时提示"MODE「強欲な挑戦」が解放されました"——也就是用饕餮通关一次。现有的录像都没有饕餮的通关（autoplay 只到第 8 关）。
+
+做法：
+
+1. 原版把灵梦 Normal 通关录像放到底，取回放写出的存档（`work/oracle/rn-endsave-saves`）。通关只改了灵梦的通关、使用、结局次数和 BGM 计数，没有单独的解锁标记。
+2. 在这份存档副本的 `ending_count` 里补上 `toutetu = 1`（`tools/save_codec.py` 读写，三个槽位都补），得到 `work/oracle/challenge-saves`。
+3. 宿主上用 autoplay 的 `story_route.nut`（`autoplay_profile <- "challenge"`）录 15,000 帧（`work/recordings/challenge-1`）：标题 → 进入挑战，灵梦 `gouyoku_reimu_stage1` → `gouyoku_battle`（第 2,654 帧起，对魔理沙）→ 第 4,100 帧暂停再继续 → 这一场没有赢，第 13,332 帧结算 → 回到标题。
+4. 原版用同一份按键和存档跑基准（`--input … --saves … --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`），宿主带那次的 vspace 记录回放。
+
+结果：宿主一开始就与原版全部一致，22,390,720 条，不用改。原版 trace 转成的输入（`rectrace.py input`，带原版的机器状态流）在网页版回放，trace 与 Linux 宿主逐字节相同（443,556,138 字节；直接用宿主录的按键时，网页版的 `_system_get_systemmetrics` 是浏览器的 1920，不是这台机器的 3120，所以要用转换后的输入）。截图 25 张：完全相同 4 张、少于 5,000 像素 16 张，合计 95,292 个像素，最多的第 5,100 帧 12,555 个，是星星精灵和光点上零散的小块（第 28 篇的旋转精灵一类）。已加入 `regress_all.sh`。
+
+还没有覆盖的：赢下一场之后的流程（`update_gouyoku_win_01`–`04` 进下一场）和挑战的通关；这份 agent 打不赢。另外 agent 在挑战输了回到标题后，结算画面的 `state` 仍是 2，agent 把场景一直当作结算；`story_route.nut` 改为标题优先（改前改后录到的按键在前 6,000 帧完全相同）。自由对战：`freebattle.nut` 这个场景存在，但别的脚本里都没有出现 `freebattle` 这个名字，标题菜单里也没有入口。
+
 ## 用法
 
 ```bash
