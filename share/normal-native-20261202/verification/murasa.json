@@ -1,0 +1,34 @@
+{
+  "role": "murasa",
+  "difficulty": "normal",
+  "stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "ending": "murasa",
+  "frames": 88257,
+  "checks": 1470,
+  "knockdowns": 0,
+  "continues": 0,
+  "replay": "replays/murasa-normal-windows-live.rpy",
+  "replayBytes": 223242,
+  "replaySha256": "e7d6c59698454614d52725eec0f4ad28de74ea4f3cb0b8b5159450a2f5482fbf",
+  "audit": {
+    "verified": true,
+    "frames": 88257,
+    "checks": 1470,
+    "replaySha256": "e7d6c59698454614d52725eec0f4ad28de74ea4f3cb0b8b5159450a2f5482fbf",
+    "identicalCanonicalFinalSave": true,
+    "error": null,
+    "statusSha256": "ed744669a0ac6d87ac0c536fb2eddec5b125e117b432fd31524870fff909ac17",
+    "recordingSaveSha256": "af3ba9da21544584e8e99eb8b68501efd706620729f851cef19c26bc3a08da65",
+    "playbackSaveSha256": "af3ba9da21544584e8e99eb8b68501efd706620729f851cef19c26bc3a08da65",
+    "auditRunId": "a3-final-24eb4d-v"
+  },
+  "verification": "Ordered complete story, new ending/save score evidence, independent full Windows playback; sync hashes every 60 frames, not a full script trace"
+}

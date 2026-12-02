@@ -1,0 +1,4 @@
+* -text
+replays/*.rpy binary
+models/*.zip binary
+models/*/recorded-route/*.nut -whitespace
