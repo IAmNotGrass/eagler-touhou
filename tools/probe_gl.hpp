@@ -326,9 +326,42 @@ public:
         }
         return out;
     }
+    // HLSL atan2: the original compiles its .fx at run time with D3DX11CompileFromMemory
+    // (d3dx11_43, so Microsoft's d3dcompiler_43), which expands atan2 into a fixed
+    // polynomial and quadrant fixes; the GL driver's atan differs from it in the last
+    // bits, and the sphere's linear lookups turn that into scattered +-1 pixels (notes/28
+    // round 14). Two-argument atan calls get that expansion, instruction for instruction.
+    static std::string fxc_intrinsics(const std::string &fragment){
+        size_t main_at=fragment.find("void main(");
+        if(main_at==std::string::npos)return fragment;
+        auto ident=[](char c){return std::isalnum((unsigned char)c) || c=='_';};
+        std::vector<size_t> calls;
+        for(size_t at=fragment.find("atan(",main_at);at!=std::string::npos;at=fragment.find("atan(",at+5)){
+            if(at>0 && ident(fragment[at-1]))continue;
+            int depth=0;bool comma=false;
+            for(size_t i=at+4;i<fragment.size();++i){char c=fragment[i];
+                if(c=='(')++depth;else if(c==')'){if(--depth==0)break;}else if(c==',' && depth==1)comma=true;}
+            if(comma)calls.push_back(at);
+        }
+        if(calls.empty())return fragment;
+        std::string out=fragment;
+        for(auto it=calls.rbegin();it!=calls.rend();++it)out.replace(*it,4,"th175_atan2");
+        const char *expansion=
+            "highp float th175_atan2(highp float y,highp float x){\n"
+            "highp float t=(1.0/max(abs(y),abs(x)))*min(abs(y),abs(x));highp float s=t*t;\n"
+            "highp float p=s*0.0208350997+-0.0851330012;p=s*p+0.180141002;p=s*p+-0.330299497;p=s*p+0.999866009;\n"
+            "highp float q=abs(x)<abs(y)?(p*t)*-2.0+1.57079637:0.0;highp float a=t*p+q;\n"
+            "a=(x< -x?-3.14159274:0.0)+a;\n"
+            "return (min(y,x)< -min(y,x) && max(y,x)>= -max(y,x))?-a:a;}\n"
+            "highp vec2 th175_atan2(highp vec2 y,highp vec2 x){return vec2(th175_atan2(y.x,x.x),th175_atan2(y.y,x.y));}\n"
+            "highp vec3 th175_atan2(highp vec3 y,highp vec3 x){return vec3(th175_atan2(y.xy,x.xy),th175_atan2(y.z,x.z));}\n"
+            "highp vec4 th175_atan2(highp vec4 y,highp vec4 x){return vec4(th175_atan2(y.xy,x.xy),th175_atan2(y.zw,x.zw));}\n";
+        out.insert(main_at,expansion);
+        return out;
+    }
     std::unique_ptr<Shader> compile(const std::string &fragment_in) {
         activate();
-        const std::string fragment=tie_lookups(fragment_in);
+        const std::string fragment=tie_lookups(fxc_intrinsics(fragment_in));
         const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
         std::string vertex_source=vertex,fragment_source=fragment;
 #ifdef __EMSCRIPTEN__
