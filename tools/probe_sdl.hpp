@@ -18,6 +18,7 @@
 #include <vector>
 
 class ProbeSDL {
+    bool gamepads_started=false,gamepads_ok=false;uint32_t gamepad_packets=0;
     SDL_Window *window_=nullptr;
     bool quit_=false;
     SDL_Renderer *renderer_=nullptr;
@@ -173,6 +174,30 @@ public:
             throw std::runtime_error(error("SDL_RenderClear"));
     }
     void poll(){SDL_Event event;while(SDL_PollEvent(&event)){if(event.type==SDL_EVENT_QUIT || event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED)quit_=true;}}
+    // A live gamepad as an XINPUT_STATE (packet number, wButtons, triggers, thumbs)
+    // for XInput slot 0-3: the connected gamepads in SDL's order. False when the
+    // slot has no gamepad. The gamepad subsystem starts on first use.
+    bool gamepad(int slot,unsigned char state[16]){
+        if(!gamepads_started){gamepads_started=true;gamepads_ok=SDL_InitSubSystem(SDL_INIT_GAMEPAD);}
+        if(!gamepads_ok || slot<0 || slot>3)return false;
+        int count=0;SDL_JoystickID *ids=SDL_GetGamepads(&count);
+        SDL_JoystickID id=ids && slot<count?ids[slot]:0;SDL_free(ids);
+        if(!id)return false;
+        SDL_Gamepad *pad=SDL_GetGamepadFromID(id);if(!pad)pad=SDL_OpenGamepad(id);if(!pad)return false;
+        static const std::pair<SDL_GamepadButton,int> bits[]={{SDL_GAMEPAD_BUTTON_DPAD_UP,0},{SDL_GAMEPAD_BUTTON_DPAD_DOWN,1},{SDL_GAMEPAD_BUTTON_DPAD_LEFT,2},
+            {SDL_GAMEPAD_BUTTON_DPAD_RIGHT,3},{SDL_GAMEPAD_BUTTON_START,4},{SDL_GAMEPAD_BUTTON_BACK,5},{SDL_GAMEPAD_BUTTON_LEFT_STICK,6},{SDL_GAMEPAD_BUTTON_RIGHT_STICK,7},
+            {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,8},{SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,9},{SDL_GAMEPAD_BUTTON_SOUTH,12},{SDL_GAMEPAD_BUTTON_EAST,13},
+            {SDL_GAMEPAD_BUTTON_WEST,14},{SDL_GAMEPAD_BUTTON_NORTH,15}};
+        unsigned buttons=0;for(auto [b,bit]:bits)if(SDL_GetGamepadButton(pad,b))buttons|=1u<<bit;
+        auto trigger=[&](SDL_GamepadAxis a){int v=SDL_GetGamepadAxis(pad,a);return (unsigned char)(v<=0?0:v*255/32767);};
+        auto thumb=[&](SDL_GamepadAxis a,bool flip){int v=SDL_GetGamepadAxis(pad,a);if(flip)v=-1-v;return (int16_t)v;};   // XInput's Y points up
+        int16_t thumbs[4]={thumb(SDL_GAMEPAD_AXIS_LEFTX,false),thumb(SDL_GAMEPAD_AXIS_LEFTY,true),thumb(SDL_GAMEPAD_AXIS_RIGHTX,false),thumb(SDL_GAMEPAD_AXIS_RIGHTY,true)};
+        uint32_t packet=++gamepad_packets;memcpy(state,&packet,4);
+        state[4]=(unsigned char)buttons;state[5]=(unsigned char)(buttons>>8);
+        state[6]=trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER);state[7]=trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        memcpy(state+8,thumbs,8);
+        return true;
+    }
     bool quit()const{return quit_;}
     // At most ~0.2 s waits for the device: a run faster than real time (oracle
     // replays) or a display above 60 Hz otherwise queued audio without bound

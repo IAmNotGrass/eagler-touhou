@@ -75,6 +75,22 @@ struct Host {
     int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
     int16_t hold_count[128]={},hold_timer[128]={};int hold_frames=0;   // input.avs hold state
     bool input_focused=false;
+    // input.avs XInput devices 1-4 (012f3720, vtable 0130a358): enabled flag
+    // (+0x150, set at start up), first reading taken (+0x151), the last state
+    // (+8 wButtons, +0xc/+0x10 triggers, +0x1c.. thumbs) and the first reading
+    // after enabling (+0x14.. triggers and thumbs), which the trigger and thumb
+    // codes are relative to.
+    struct XPad {bool enabled=true,first=false;unsigned buttons=0;int lt=0,rt=0,lx=0,ly=0,rx=0,ry=0,lt0=0,rt0=0,lx0=0,ly0=0,rx0=0,ry0=0;} xpads[4];
+    // input.avs DirectInput devices 5.. (constructor 012f21f0, vtable 0130a2b0),
+    // one per controller of the replay: created (a failed SetDataFormat or
+    // SetCooperativeLevel leaves no device), enabled flag (+0x14c), first
+    // reading taken (+0x14d), buttons 0-15 (+8), Z/Rz (+0xc/+0x10), X, Y, Rx, Ry
+    // (+0x1c..), POVs (+0x3c..), rest positions and the dead zones of X, Y, Rx,
+    // Ry (+0x154.., 500 at first).
+    struct DPad {bool created=false,enabled=true,first=false;std::string name;unsigned buttons=0;int z=0,rz=0,x=0,y=0,rx=0,ry=0,pov[4]={0,0,0,0};
+        int z0=0,rz0=0,x0=0,y0=0,rx0=0,ry0=0,dead[4]={500,500,500,500};};
+    std::vector<DPad> dpads;bool dpads_made=false;
+    int active_device=0;   // manager +0x2308: device of the last bound key seen down (012f3270, 012f3300)
     probe_liquid::Engine liquid;
     std::vector<float> vspace_metrics,vspace_viewport;
     unsigned delayload_revision=0,delayload_baseline=0;bool frameset_combine=true;
@@ -1592,28 +1608,31 @@ static SQInteger input_assign(HSQUIRRELVM v){
 static SQInteger input_hold_max(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)) || n<1 || n>3600)return sq_throwerror(v,"invalid input hold max frame");host(v).hold_max=n;return 0;}
 static SQInteger input_hold_group(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"invalid input hold groupmask");host(v).hold_group=n;return 0;}
 static SQInteger input_hold_enable(HSQUIRRELVM v){SQInteger n;SQBool enabled;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&n)) || SQ_FAILED(sq_getbool(v,3,&enabled)))return sq_throwerror(v,"_input_enable_hold(action, bool)");if(n>=0 && n<32)host(v).input_hold[n]=enabled;return 0;}
-static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
+// input.avs 012f8a10 -> manager 012f33a0: the device of the last bound key seen down.
+static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(short)host(v).active_device);return 1;}
 // input.avs 012f87e0 -> 012f3270: how many of the action's keys are down now
 // (each one asked of its device, as the per-frame update does), not a count of
 // frames; the action is taken as a byte.
 static bool key_query(Host &h,int key,bool focused);
+static int action_count(Host &h,int action,bool focused);
+static int device_count(const Host &h);
 static SQInteger input_getstate(HSQUIRRELVM v){
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
-    SQInteger n=0;sq_getinteger(v,2,&n);auto &h=host(v);int down=0;
-    for(int key:h.input_assignments[(int)(n&0xff)])if(key_query(h,key,h.input_focused))++down;
-    sq_pushinteger(v,(SQInteger)(short)down);return 1;
+    SQInteger n=0;sq_getinteger(v,2,&n);auto &h=host(v);
+    sq_pushinteger(v,(SQInteger)(short)action_count(h,(int)n,h.input_focused));return 1;
 }
 // input.avs 012f8cb0 -> manager 012f1fe0 -> device +0x24: the keyboard is
 // "Keyboard" (012f3690), the four XInput devices "XInput Device #N" (012f3010,
-// the name the device was built with); the DirectInput devices after them are
-// hidden by the recorder. No argument means device -1; for it, as for any
-// device past the list, the native returns no value (null).
+// the name the device was built with), the DirectInput devices their product
+// name. No argument means device -1; for it, as for any device past the list,
+// the native returns no value (null).
 static SQInteger input_devicename(HSQUIRRELVM v){
     SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
     SQInteger device=-1;if(n==2)sq_getinteger(v,2,&device);
     device=(short)device;
     if(device==0){sq_pushstring(v,"Keyboard",-1);return 1;}
     if(device>=1 && device<=4){char name[32];snprintf(name,sizeof name,"XInput Device #%d",(int)device);sq_pushstring(v,name,-1);return 1;}
+    auto &h=host(v);if(device>=5 && device<device_count(h)){sq_pushstring(v,h.dpads[device-5].name.c_str(),-1);return 1;}
     return 0;
 }
 // input.avs: action N is field N of every _vpadK table, rewritten each frame in this order.
@@ -1666,11 +1685,133 @@ static void write_engine_globals(HSQUIRRELVM v){
     for(int i=0;i<4;i++){sq_pushstring(v,keys[i],-1);sq_pushinteger(v,values[i]);sq_rawset(v,-3);}
     sq_settop(v,top);
 }
+// input.avs XInput device update (012f3cf0): when enabled, XInputGetState into a
+// zeroed state (a slot that is not connected leaves it zero) and keep buttons,
+// triggers and thumbs; the first update after enabling also keeps the triggers
+// and thumbs as the rest position. Replays read the frame's PAD line (the
+// recorder applies scripted states as frames advance, so frame 0 always reads
+// not connected), live runs SDL's gamepads; the autoplay agent has no controller.
+static void xpad_update(Host &h,int slot){
+    auto &p=h.xpads[slot];if(!p.enabled)return;
+    unsigned char st[16]={};auto &replay=th175_trace::state();
+    if(replay.replay){if(replay.frame>0)th175_trace::pad_state((unsigned)slot,replay.frame,st);}
+    else if(h.autoplay_path.empty())h.sdl->gamepad(slot,st);
+    auto s16=[&](int at){return (int)(int16_t)(st[at]|st[at+1]<<8);};
+    p.buttons=st[4]|st[5]<<8;p.lt=st[6];p.rt=st[7];p.lx=s16(8);p.ly=s16(10);p.rx=s16(12);p.ry=s16(14);
+    if(!p.first){p.lt0=p.lt;p.rt0=p.rt;p.lx0=p.lx;p.ly0=p.ly;p.rx0=p.rx;p.ry0=p.ry;p.first=true;}
+}
+// input.avs 012f3cc0: enabling a disabled device takes a new rest position at
+// its next update; returns the previous flag.
+static bool xpad_enable(Host::XPad &p,bool on){bool was=p.enabled;p.enabled=on;if(!was && on)p.first=false;return was;}
+// input.avs XInput query (012f3840): codes 0-3 the D-pad (right, left, down,
+// up), 4-7 the triggers past +200 / -200 from rest (left, right, left, right),
+// 8-15 the thumbs past +8000 / -8000 from rest (LX+, LX-, LY+, LY-, RX+, RX-,
+// RY+, RY-), 0x10-0x19 A, B, X, Y, LB, RB, left thumb, right thumb, Back, Start;
+// other codes and a disabled device read as up.
+static bool xpad_query(const Host::XPad &p,int code){
+    if(!p.enabled)return false;
+    switch(code){
+    case 0:return p.buttons>>3&1;case 1:return p.buttons>>2&1;case 2:return p.buttons>>1&1;case 3:return p.buttons&1;
+    case 4:return p.lt-p.lt0>200;case 5:return p.rt-p.rt0>200;case 6:return p.lt-p.lt0<-200;case 7:return p.rt-p.rt0<-200;
+    case 8:return p.lx-p.lx0>8000;case 9:return p.lx-p.lx0<-8000;case 10:return p.ly-p.ly0>8000;case 11:return p.ly-p.ly0<-8000;
+    case 12:return p.rx-p.rx0>8000;case 13:return p.rx-p.rx0<-8000;case 14:return p.ry-p.ry0>8000;case 15:return p.ry-p.ry0<-8000;
+    case 0x10:return p.buttons>>12&1;case 0x11:return p.buttons>>13&1;case 0x12:return p.buttons>>14&1;case 0x13:return p.buttons>>15&1;
+    case 0x14:return p.buttons>>8&1;case 0x15:return p.buttons>>9&1;case 0x16:return p.buttons>>6&1;case 0x17:return p.buttons>>7&1;
+    case 0x18:return p.buttons>>5&1;case 0x19:return p.buttons>>4&1;
+    }
+    return false;
+}
+// IDirectInputDevice8 methods by vtable index, as the recorder numbers them.
+enum {DI_SETPROPERTY=6,DI_ACQUIRE=7,DI_GETDEVICESTATE=9,DI_SETDATAFORMAT=11,DI_SETCOOPERATIVELEVEL=13,DI_GETDEVICEINFO=15,DI_POLL=25};
+static long di_call(int controller,int method,std::vector<unsigned char> *data=nullptr){
+    const auto *r=th175_trace::di_answer((unsigned)controller,(unsigned)method);
+    if(data){data->clear();if(r)*data=r->data;}
+    return r?(long)(int32_t)r->hr:(long)(int32_t)0x80004005;
+}
+// input.avs enumerates the attached controllers once at start up (the recorder
+// lists the replay's) and builds a device for each (012f21f0): CreateDevice,
+// SetDataFormat (DIJOYSTATE) and SetCooperativeLevel must give S_OK; then the
+// X and Y ranges, Acquire, GetDeviceInfo (the name is tszProductName), and one
+// Acquire, Poll, GetDeviceState whose Z and Rz become the rest positions.
+static void dpads_make(Host &h){
+    if(h.dpads_made)return;h.dpads_made=true;
+    auto &replay=th175_trace::state();
+    for(size_t i=0;i<replay.di_devices.size();++i){
+        Host::DPad p;int c=(int)i;std::vector<unsigned char> data;
+        if(di_call(c,DI_SETDATAFORMAT)==0 && di_call(c,DI_SETCOOPERATIVELEVEL)==0){
+            p.created=true;di_call(c,DI_SETPROPERTY);di_call(c,DI_SETPROPERTY);di_call(c,DI_ACQUIRE);
+            di_call(c,DI_GETDEVICEINFO,&data);
+            const auto &inst=data.size()>=580?data:replay.di_devices[i];
+            if(inst.size()>=560)p.name.assign((const char*)inst.data()+300,strnlen((const char*)inst.data()+300,260));
+            di_call(c,DI_ACQUIRE);di_call(c,DI_POLL);di_call(c,DI_GETDEVICESTATE,&data);
+            data.resize(80);int32_t w[20];memcpy(w,data.data(),80);p.z0=w[2];p.rz0=w[5];
+        }
+        h.dpads.push_back(p);
+    }
+}
+// input.avs DirectInput device update (012f2a60): when created and enabled,
+// Acquire, Poll and GetDeviceState (any failure keeps the last state); buttons
+// 0-15 are down when their byte is not 0. The first update after enabling keeps
+// the rest positions and widens the dead zones: an axis whose rest reading is
+// past +-999 gets a tenth of it (at least 500; a negative reading gives 500),
+// then X and Rx, Y and Ry each take the larger of the pair.
+static void dpad_update(Host &h,int controller){
+    auto &p=h.dpads[controller];if(!p.created || !p.enabled)return;
+    std::vector<unsigned char> data;
+    if(di_call(controller,DI_ACQUIRE)<0 || di_call(controller,DI_POLL)<0 || di_call(controller,DI_GETDEVICESTATE,&data)<0)return;
+    data.resize(80);int32_t w[20];memcpy(w,data.data(),80);
+    p.x=w[0];p.y=w[1];p.z=w[2];p.rx=w[3];p.ry=w[4];p.rz=w[5];for(int i=0;i<4;++i)p.pov[i]=w[8+i];
+    p.buttons=0;for(int i=0;i<16;++i)if(data[48+i])p.buttons|=1u<<i;
+    if(!p.first){
+        p.first=true;p.z0=p.z;p.rz0=p.rz;p.x0=p.x;p.y0=p.y;p.rx0=p.rx;p.ry0=p.ry;
+        auto widen=[](int rest,int &dead){if(std::abs(rest)>999){int d=(int)((int64_t)rest*10/100);dead=d<500?500:d;}};
+        widen(p.rx,p.dead[2]);widen(p.ry,p.dead[3]);widen(p.x,p.dead[0]);widen(p.y,p.dead[1]);
+        if(p.dead[0]<p.dead[2])p.dead[0]=p.dead[2];
+        if(p.dead[1]<p.dead[3])p.dead[1]=p.dead[3];
+        if(p.dead[2]<p.dead[0])p.dead[2]=p.dead[0];
+        if(p.dead[3]<p.dead[1])p.dead[3]=p.dead[1];
+    }
+}
+static bool dpad_enable(Host::DPad &p,bool on){bool was=p.enabled;p.enabled=on;if(!was && on)p.first=false;return was;}
+// input.avs DirectInput query (012f24f0): codes 0-3 the first POV (right
+// 4500..13499, left >= 22500, down 13500..22499, up < 4501 or > 31499; none
+// while it is negative), 4-7 Z and Rz past +500 / -500 from rest (Z+, Rz+, Z-,
+// Rz-), 8-15 X, Y, Rx, Ry past their dead zones (X+, X-, Y+, Y-, Rx+, Rx-, Ry+,
+// Ry-), 0x10 + i button i.
+static bool dpad_query(const Host::DPad &p,int code){
+    if(!p.created || !p.enabled)return false;
+    int pov=p.pov[0];
+    switch(code){
+    case 0:return pov>=0 && (unsigned)(pov-4500)<9000;case 1:return pov>=0 && pov>22499;
+    case 2:return pov>=0 && (unsigned)(pov-13500)<9000;case 3:return pov>=0 && (pov<4501 || pov>31499);
+    case 4:return p.z-p.z0>500;case 5:return p.rz-p.rz0>500;case 6:return p.z-p.z0<-500;case 7:return p.rz-p.rz0<-500;
+    case 8:return p.x-p.x0>p.dead[0];case 9:return p.x-p.x0<-p.dead[0];case 10:return p.y-p.y0>p.dead[1];case 11:return p.y-p.y0<-p.dead[1];
+    case 12:return p.rx-p.rx0>p.dead[2];case 13:return p.rx-p.rx0<-p.dead[2];case 14:return p.ry-p.ry0>p.dead[3];case 15:return p.ry-p.ry0<-p.dead[3];
+    }
+    return code>=0x10 && code<0x20 && (p.buttons>>(code-0x10)&1);
+}
+static int device_count(const Host &h){return 5+(int)h.dpads.size();}
+static bool keyboard_query(Host &h,int key,bool focused);
+// One bound key (device << 8 | code) through its device's query: the keyboard
+// (device 0), the XInput devices 1-4, the DirectInput devices after them.
+static bool key_query(Host &h,int key,bool focused){
+    key&=0xffff;int device=key>>8;
+    if(device>=1 && device<=4)return xpad_query(h.xpads[device-1],key&0xff);
+    if(device>=5)return device<device_count(h) && dpad_query(h.dpads[device-5],key&0xff);
+    return keyboard_query(h,key,focused);
+}
+// input.avs 012f3270: how many of the action's keys are down, each asked of its
+// device; every key seen down makes its device the active one.
+static int action_count(Host &h,int action,bool focused){
+    int down=0;
+    for(int key:h.input_assignments[action&0xff])if(key_query(h,key,focused)){++down;h.active_device=(key&0xffff)>>8;}
+    return down;
+}
 // One key through the keyboard device's query (input.avs 012f34b0): no query when
 // the window is not in front, Alt keys always read as up, and Enter reads as up
 // while Alt is down. Exact replays answer from the recorded GetAsyncKeyState
 // results in call order; older replays from held keys; live runs from SDL.
-static bool key_query(Host &h,int key,bool focused){
+static bool keyboard_query(Host &h,int key,bool focused){
     auto &replay=th175_trace::state();auto &queries=replay.key_queries;
     if(queries.enabled){
         if(!focused || key>=256 || key==0x12 || key==0xa4 || key==0xa5)return false;
@@ -1703,19 +1844,23 @@ static bool async_key(Host &h,int vk){
 // the keyboard, then the four XInput devices (enabled for the call); the
 // keyboard (012f3630) reports the wheel flags (not seen by the host), then the
 // first of VK 0..0xb7 held, Alt keys (0x12, 0xa4, 0xa5) skipped and not asked,
-// with no focus check; a controller (012f2da0) the first of its buttons 0..31.
+// with no focus check; a controller (012f2da0) the first of its codes 0..31.
 static SQInteger input_get_char(HSQUIRRELVM v){
     SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
     SQInteger arg=-1;if(n==2)sq_getinteger(v,2,&arg);
     const short device=(short)arg;auto &h=host(v);
     auto keyboard=[&]()->int{for(int vk=0;vk<0xb8;++vk){if(vk==0xa4 || vk==0xa5 || vk==0x12)continue;if(async_key(h,vk))return vk;}return 0xff;};
-    auto controller=[&](int)->int{if(th175_trace::state().pads_recorded)throw std::runtime_error("_input_get_char for a recorded controller is not implemented");return 0xff;};
-    int code=0xff,at=0;
-    try{
-        if(device==-1){for(at=0;at<5 && code==0xff;++at)code=at==0?keyboard():controller(at);--at;}
-        else if(device==0)code=keyboard();
-        else if(device>=1 && device<=4){code=controller(device);at=device;}
-    }catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    // 012f2da0: the first of codes 0..31 the device's query reports down.
+    auto controller=[&](int d)->int{for(int c=0;c<32;++c)if(d<=4?xpad_query(h.xpads[d-1],c):dpad_query(h.dpads[d-5],c))return c;return 0xff;};
+    int code=0xff,at=0;const int count=device_count(h);
+    // Device -1 enables each device for its question (012f2020; a DirectInput
+    // device that was off is also updated) and restores the flag afterwards.
+    if(device==-1){for(at=0;at<count && code==0xff;++at){
+        if(at==0){code=keyboard();continue;}
+        if(at<=4){bool was=xpad_enable(h.xpads[at-1],true);code=controller(at);xpad_enable(h.xpads[at-1],was);continue;}
+        auto &p=h.dpads[at-5];bool was=dpad_enable(p,true);if(!was)dpad_update(h,at-5);code=controller(at);dpad_enable(p,was);}--at;}
+    else if(device==0)code=keyboard();
+    else if(device>=1 && device<count){code=controller(device);at=device;}
     sq_pushinteger(v,code==0xff?0:(SQInteger)(short)(code|at<<8));return 1;
 }
 // input.avs 012f88b0: false while the window is not in front, otherwise the
@@ -1723,12 +1868,16 @@ static SQInteger input_get_char(HSQUIRRELVM v){
 static SQInteger input_asyncstate(HSQUIRRELVM v){
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
     SQInteger key=0;sq_getinteger(v,2,&key);auto &h=host(v);
-    // Devices: 0 keyboard, 1-4 the XInput pads (012f3720), then DirectInput
-    // controllers, which the recorder hides; an index past the list reads false.
+    // Devices: 0 keyboard, 1-4 the XInput pads (012f3720), then the DirectInput
+    // controllers; an index past the list reads false.
+    // The focus is checked first, so an unfocused call does not update the device.
+    // 012f2100 enables the device for the call, updates it (an XInput device
+    // reads its state again) and asks it about the code (the low byte).
     if(key>=256){
-        int device=(int)((key&0xffff)>>8);
-        if(device<=4 && th175_trace::state().pads_recorded)return sq_throwerror(v,"_input_get_asyncstate for a recorded controller is not implemented");
-        sq_pushbool(v,false);return 1;   // no controller connected
+        int device=(int)((key&0xffff)>>8);bool down=false;
+        if(h.input_focused && device>=1 && device<=4){auto &p=h.xpads[device-1];bool was=xpad_enable(p,true);xpad_update(h,device-1);down=xpad_query(p,(int)(key&0xff));xpad_enable(p,was);}
+        else if(h.input_focused && device>=5 && device<device_count(h)){auto &p=h.dpads[device-5];bool was=dpad_enable(p,true);dpad_update(h,device-5);down=dpad_query(p,(int)(key&0xff));dpad_enable(p,was);}
+        sq_pushbool(v,down);return 1;
     }
     if(key==1 || key==2 || key==4 || key==0xd8 || key==0xd9)return sq_throwerror(v,"_input_get_asyncstate for mouse buttons is not implemented");
     sq_pushbool(v,h.input_focused && key_query(h,(int)key,h.input_focused));return 1;
@@ -1761,6 +1910,21 @@ static void agent_frame(HSQUIRRELVM v,unsigned frame){
     }else if(sq_gettype(t,-1)!=OT_NULL){sq_settop(t,0);throw std::runtime_error("autoplay agent frame() must return an array of keys or null");}
     sq_settop(t,0);
 }
+// The kernel runs input.avs's per-frame update (012f1a40) once in frame 0 before
+// any script: it checks the window focus and updates every device, so the
+// controllers take their rest position there (no key is bound yet, the _vpad
+// tables do not exist yet).
+static void initial_input_update(HSQUIRRELVM v){
+    auto &h=host(v);auto &replay=th175_trace::state();auto &queries=replay.key_queries;
+    bool focused;
+    if(queries.enabled){focused=queries.read(th175_trace::KeyQueries::focus,replay.frame)!=0;if(!focused)queries.read(th175_trace::KeyQueries::focus,replay.frame);}
+    else if(replay.replay)focused=!replay.unfocused;
+    else focused=SDL_GetKeyboardFocus()!=nullptr || !h.autoplay_path.empty();
+    h.input_focused=focused;
+    dpads_make(h);
+    for(int slot=0;slot<4;++slot)xpad_update(h,slot);
+    for(int c=0;c<(int)h.dpads.size();++c)dpad_update(h,c);
+}
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.space.frame();
     if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
@@ -1782,9 +1946,13 @@ static void update_input(HSQUIRRELVM v){
     // Exact replays are not re-recorded: an extra query would advance their samples.
     if(h.input_log.file && !queries.enabled)
         h.input_log.sample(replay.frame,[&](int key){return key==0x100?!focused:key_query(h,key,focused);});
-    // Every binding is queried, even after one is down (the original reads them all).
-    // Pad by pad, action by action (012f1a40 over pad << 5 | field, 012f3270).
-    for(int i=0;i<128;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
+    // 012f1a40 updates every device (the XInput ones read their controller), then
+    // asks for every binding, even after one is down (the original reads them all),
+    // pad by pad, action by action (pad << 5 | field, 012f3270).
+    dpads_make(h);
+    for(int slot=0;slot<4;++slot)xpad_update(h,slot);
+    for(int c=0;c<(int)h.dpads.size();++c)dpad_update(h,c);
+    for(int i=0;i<128;i++)downs[i]=action_count(h,i,focused)!=0;
     // The keys are still queried (the recorded query order depends on it), then dropped.
     for(int pad=0;pad<4;++pad)if(h.invalid_period[pad]!=0)for(int i=pad*32;i<pad*32+32;i++){downs[i]=false;h.input_frames[i]=0;}
     // input.avs 012f1a40: while the hold group is not active in the gameobject
@@ -2395,6 +2563,9 @@ int main(int argc,char **argv) {
             return o.timeline->params_at(o.timeline->frame_at(o.pointer.tick));
         };}
     std::string entry=argc>2?argv[2]:"lib/script/boot.nut";
+#ifdef TH175_SDL
+    if(startup && h.sdl)initial_input_update(v);
+#endif
     SQRESULT result=startup?run_startup_config(v):execute(v,normalize(entry),0);
     if(SQ_SUCCEEDED(result) && invoke_main && !startup) {
         sq_settop(v,0);sq_pushroottable(v);sq_pushstring(v,"main",-1);

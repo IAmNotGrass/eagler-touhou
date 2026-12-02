@@ -10,6 +10,7 @@
 // are separate translation units and stay untraced, like lang_squirrel.
 #pragma once
 #include <squirrel.h>
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -93,6 +94,17 @@ struct State {
     bool on = false, replay = false;
     bool use_liquid_streams = true;
     bool pads_recorded = false;             // the replay script has controller states (PAD lines)
+    // XInput states by slot (PAD, PAD1-PAD3 lines), one per frame the controller
+    // is connected, in frame order; a frame without a line reads as not connected.
+    struct PadFrame { unsigned frame; unsigned char state[16]; };
+    std::vector<PadFrame> pad_frames[4];
+    // DirectInput controllers of the replay (DIDEV, DI lines): each controller's
+    // DIDEVICEINSTANCEA and, per controller and IDirectInputDevice8 method, the
+    // results that changed, by call number (tools/recorder/dinput_replay.h).
+    struct DiResult { unsigned call; uint32_t hr; std::vector<unsigned char> data; };
+    std::vector<std::vector<unsigned char>> di_devices;
+    std::map<std::pair<unsigned, unsigned>, std::vector<DiResult>> di_results;
+    std::map<std::pair<unsigned, unsigned>, unsigned> di_calls;
     FILE *out = nullptr;
     std::vector<unsigned char> buf;
     unsigned frame = 0;
@@ -373,14 +385,35 @@ inline unsigned key_code(const std::string &k) {
     return 0;
 }
 
+inline std::vector<unsigned char> hex_bytes(const char *hex) {
+    std::vector<unsigned char> out;
+    if (hex[0] == '-' && !hex[1]) return out;
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) { char b[3] = {hex[i], hex[i + 1], 0}; out.push_back((unsigned char)strtoul(b, nullptr, 16)); }
+    return out;
+}
+
 inline bool load_replay(const char *path) {
     auto &s = state();
     FILE *f = fopen(path, "r");
     if (!f) return false;
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
+    char *line = nullptr; size_t room = 0;
+    struct Free { char *&p; ~Free() { free(p); } } release{line};
+    while (getline(&line, &room, f) > 0) {
         const char *start = line;
         while (isspace((unsigned char)*start)) ++start;
+        if (!strncmp(start, "DIDEV ", 6) || !strncmp(start, "DI ", 3)) {
+            std::vector<std::string> w; std::string word;
+            for (const char *c = start; ; ++c) {
+                if (!*c || isspace((unsigned char)*c)) { if (!word.empty()) w.push_back(word); word.clear(); if (!*c) break; }
+                else word += *c;
+            }
+            bool ok = w[0] == "DIDEV" ? w.size() == 3 && strtoul(w[1].c_str(), nullptr, 10) == s.di_devices.size() : w.size() == 6;
+            if (!ok) { fprintf(stderr, "invalid DirectInput line in %s: %s", path, line); fclose(f); return false; }
+            if (w[0] == "DIDEV") s.di_devices.push_back(hex_bytes(w[2].c_str()));
+            else s.di_results[{(unsigned)strtoul(w[1].c_str(), nullptr, 10), (unsigned)strtoul(w[2].c_str(), nullptr, 10)}]
+                     .push_back({(unsigned)strtoul(w[3].c_str(), nullptr, 10), (uint32_t)strtoul(w[4].c_str(), nullptr, 16), hex_bytes(w[5].c_str())});
+            continue;
+        }
         if (start[0] == 'K' && (start[1] == '\0' || isspace((unsigned char)start[1]))) {
             s.key_queries.enabled = true;
             if (!s.key_queries.parse(start + 1)) {
@@ -399,12 +432,46 @@ inline bool load_replay(const char *path) {
             st.bits.push_back(c[0] == 'f' ? (unsigned)strtoul(d, nullptr, 16) : (unsigned)strtol(d, nullptr, 10));
             continue;
         }
-        if (strcasecmp(b, "PAD") == 0) { s.pads_recorded = true; continue; }   // controller replay is not wired into the host yet
+        if (strncasecmp(b, "PAD", 3) == 0 && (b[3] == '\0' || (b[3] >= '1' && b[3] <= '3' && b[4] == '\0'))) {
+            if (n < 3 || strlen(c) != 32) { fprintf(stderr, "invalid controller line in %s: %s", path, line); fclose(f); return false; }
+            unsigned slot = b[3] ? (unsigned)(b[3] - '0') : 0;
+            State::PadFrame p{(unsigned)strtoul(a, nullptr, 10), {}};
+            for (int i = 0; i < 16; ++i) { char hex[3] = {c[i * 2], c[i * 2 + 1], 0}; p.state[i] = (unsigned char)strtoul(hex, nullptr, 16); }
+            s.pad_frames[slot].push_back(p);
+            s.pads_recorded = true;
+            continue;
+        }
         unsigned vk = key_code(b);
         if (vk) s.keys.push_back({(unsigned)strtoul(a, nullptr, 10), vk, n >= 3 ? (unsigned)strtoul(c, nullptr, 10) : 2u});
     }
     fclose(f);
+    for (auto &frames : s.pad_frames)
+        std::stable_sort(frames.begin(), frames.end(), [](const State::PadFrame &x, const State::PadFrame &y) { return x.frame < y.frame; });
     s.replay = true;
+    return true;
+}
+
+// The next call of a DirectInput method on a replayed controller, answered as
+// the recorder plays it back: the last recorded result whose call number is not
+// past this call's; null when the recording has none (the recorder returns E_FAIL).
+inline const State::DiResult *di_answer(unsigned device, unsigned method) {
+    auto &s = state();
+    unsigned call = s.di_calls[{device, method}]++;
+    auto it = s.di_results.find({device, method});
+    if (it == s.di_results.end()) return nullptr;
+    const State::DiResult *found = nullptr;
+    for (const auto &r : it->second) { if (r.call > call) break; found = &r; }
+    return found;
+}
+
+// The controller state a replay gives a slot for a frame (XInputGetState as the
+// recorder plays it back): false when the slot is not connected then.
+inline bool pad_state(unsigned slot, unsigned frame, unsigned char out[16]) {
+    if (slot > 3) return false;
+    const auto &frames = state().pad_frames[slot];
+    auto it = std::lower_bound(frames.begin(), frames.end(), frame, [](const State::PadFrame &p, unsigned f) { return p.frame < f; });
+    if (it == frames.end() || it->frame != frame) return false;
+    memcpy(out, it->state, 16);
     return true;
 }
 

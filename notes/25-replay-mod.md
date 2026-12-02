@@ -90,7 +90,7 @@ python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
 
 - **键盘**：任何模块的 `GetAsyncKeyState`/`GetKeyState` 读到按下，就算这一帧按着；input.avs 本帧已经看到别的窗口在前台时不算。连续的帧合并为一段。
 - **窗口焦点**：input.avs 的 `GetForegroundWindow` 返回的不是游戏窗口，这一帧记为 `0x100` 段。回放时按段返回游戏窗口或 null，玩家切走窗口不影响回放。
-- **手柄**：input.avs 每帧轮询 XInput 四个槽位，四个都录，取每帧第一次读到的状态，只记变化。旧输入脚本只有槽位 0（`PAD`）；`PAD1`–`PAD3` 是新增的行，端口宿主会忽略这些行。
+- **手柄**：input.avs 每帧轮询 XInput 四个槽位，四个都录，取每帧第一次读到的状态，只记变化。旧输入脚本只有槽位 0（`PAD`）；`PAD1`–`PAD3` 是新增的行。端口宿主读这四种行，也读 `replay-input` / `rectrace.py input --dinput` 写出的 DirectInput 行（`DIDEV`、`DI`，第 22 篇第二十轮）。
 - **结果流**：下列原生函数的结果按调用顺序录下，回放时送回。
 
 | 原生函数 | 原因 |
@@ -193,7 +193,7 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 ## 边界与下一步
 
 - **Steam Input 不录。** 键盘、XInput 和 DirectInput 手柄都录（DirectInput 见下）；`--steam` 录的录像会标记出来。
-- **端口宿主不模拟 DirectInput**（也不模拟 XInput）：DirectInput 手柄的录像只能在原版上回放。录制和回放在脚本层验证过（上面"脚本层的验证"）。
+- **端口宿主模拟 XInput 和 DirectInput 手柄**（2026-12-02，第 22 篇第二十轮）：手柄录的录像也能在移植版上回放对照；XInput 录像、DirectInput 按键设置录像和 DirectInput 轴的录像都与原版逐条一致。震动（XInputSetState）不录也不模拟，脚本没有用到。
 - **整段录制。** 录像从启动游戏开始，到关闭游戏结束。按关卡切分需要在关卡开头重建完整游戏状态，原版做不到，暂不做。
 - **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；目前只在这一台机器上验证过。
 - **回放控制。** 有暂停和快进（上面），没有跳转：回放只能从头往后看。

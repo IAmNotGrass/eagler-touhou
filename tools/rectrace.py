@@ -533,7 +533,8 @@ def plang_event(native):
 
 def input_script(path):
     """Turn the environment reads of a recorded run into a synthetic input
-    script for run_recorder.py --input: keyboard runs and controller-0 states."""
+    script for run_recorder.py --input: keyboard runs and the controller states
+    (PAD for slot 0, PAD1-PAD3), the first read of each slot in each frame."""
     held = collections.defaultdict(set)   # vk -> frames held
     pads = {}
     last_xinput = None
@@ -560,12 +561,12 @@ def input_script(path):
             if rec['func'] in ('GetAsyncKeyState', 'GetKeyState') and rec['result'] & 0x8000 and rec['frame'] not in unfocused:
                 held[rec['arg'] & 0xFF].add(rec['frame'])
             last_xinput = rec if rec['func'] == 'XInputGetState' else None
-        elif rec['t'] == 'blob' and rec['func'] == 'XInputGetState' and last_xinput and last_xinput['arg'] == 0:
-            pads.setdefault(last_xinput['frame'], rec['hex'])
+        elif rec['t'] == 'blob' and rec['func'] == 'XInputGetState' and last_xinput and last_xinput['arg'] < 4:
+            pads.setdefault((last_xinput['frame'], last_xinput['arg']), rec['hex'])
     events = [(f, f'0x{vk:02x}', n) for vk, frames in held.items() for f, n in runs(frames)]
     events += [(f, 'UNFOCUS', n) for f, n in runs(unfocused)]
     lines = [f'# from {path}'] + [f'{f} {key} {n}' for f, key, n in sorted(events)]
-    lines += [f'{f} PAD {pads[f]}' for f in sorted(pads)]
+    lines += [f'{f} PAD{slot or ""} {pads[f, slot]}' for f, slot in sorted(pads)]
     lines += raw_key_lines(raw_keys.changes)
     lines += stream
     return '\n'.join(lines) + '\n'
@@ -874,18 +875,24 @@ def read_replay(path):
             # then results that changed, per device and method, keyed by call number.
             if r.u('<I') != 1:
                 raise ReplayError('unknown DINP version')
-            devices = []
+            devices, raw = [], []
             for _ in range(r.u('<I')):
                 inst = r.take(r.u('<I'))
                 # DIDEVICEINSTANCEA is 580 bytes (input.avs uses IDirectInput8A), the W one 1,100.
                 name = inst[40:40 + 520].decode('utf-16-le', 'replace').split('\0')[0] if len(inst) >= 1100 else inst[40:300].split(b'\0')[0].decode('latin-1')
                 devices.append(name)
+                raw.append(bytes(inst))
             results = collections.Counter()
+            entries, last = [], collections.defaultdict(int)
             for _ in range(r.u('<I')):
                 dev, method = r.u('<BB')
-                r.var(); r.u('<I'); r.take(r.var())
+                call = last[dev, method] + r.var()
+                last[dev, method] = call
+                hr = r.u('<I')
+                data = bytes(r.take(r.var()))
+                entries.append((dev, method, call, hr, data))
                 results[method] += 1
-            out['dinput'] = {'devices': devices, 'results': dict(results)}
+            out['dinput'] = {'devices': devices, 'raw': raw, 'entries': entries, 'results': dict(results)}
         elif tag == 'SYNC':
             interval, n_sync = r.u('<II')
             out['sync_interval'] = interval
@@ -1187,6 +1194,19 @@ def replay_info(path, game_dir=None, as_json=False):
     return rc
 
 
+def dinput_lines(rp):
+    """A replay's DirectInput controllers for the port host: "DIDEV <n>
+    <DIDEVICEINSTANCEA hex>" per controller, then "DI <n> <method> <call> <hr>
+    <data hex or ->" per recorded result (IDirectInputDevice8 vtable index, call
+    number counted per controller and method from 0)."""
+    if not rp.get('dinput'):
+        return []
+    d = rp['dinput']
+    lines = [f'DIDEV {i} {raw.hex()}' for i, raw in enumerate(d['raw'])]
+    lines += [f'DI {dev} {method} {call} {hr:08x} {data.hex() or "-"}' for dev, method, call, hr, data in d['entries']]
+    return lines
+
+
 def replay_input(path):
     """A replay as an input script for run_recorder.py --input and the port host."""
     rp = read_replay(path)
@@ -1204,6 +1224,7 @@ def replay_input(path):
                 tag = 'PAD' if s_ == 0 else f'PAD{s_}'
                 per_frame += [(g, f'{g} {tag} {v}') for g in range(f, nxt)]
     lines += [t for _, t in sorted(per_frame)]
+    lines += dinput_lines(rp)
     lines += raw_key_lines(rp['raw_keys'])
     for name, vals in rp['streams'].items():
         for ty, v in vals:
@@ -1260,6 +1281,7 @@ def main():
     c.add_argument('--allow-reorder', action='store_true', help='port mode: accept a run of calls to one native that differs only in order (counted)')
     k = sub.add_parser('input', help='write a replay input script from a recorded trace')
     k.add_argument('trace'); k.add_argument('out')
+    k.add_argument('--dinput', metavar='REPLAY', help='add the DirectInput controllers of this replay (the trace has none)')
     ri = sub.add_parser('replay-info', help='check and describe a replay file')
     ri.add_argument('replay'); ri.add_argument('--game-dir', type=Path, help='also check the game version against this folder')
     ri.add_argument('--json', action='store_true')
@@ -1314,7 +1336,10 @@ def main():
                 continue
             print(json.dumps(rec, ensure_ascii=False))
     elif args.cmd == 'input':
-        Path(args.out).write_text(input_script(args.trace), encoding='utf-8')
+        text = input_script(args.trace)
+        if args.dinput:
+            text += ''.join(line + '\n' for line in dinput_lines(read_replay(args.dinput)))
+        Path(args.out).write_text(text, encoding='utf-8')
         print(f'wrote {args.out}')
     else:
         sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps, args.allow_reorder))

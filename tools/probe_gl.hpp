@@ -243,7 +243,7 @@ public:
     struct Shader {
         ProbeGL *owner;GLuint program=0;GLint block_bytes=0;std::vector<GLint> samplers;std::vector<int> sampler_units;std::vector<float> values;
         std::string name;   // the .fx path, for --trace-frame
-        GLint tie=-1;       // th175_tie: the texel-tie nudge for texture unit 0 (see tie_lookups)
+        GLint tie=-1;       // th175_tie: unit 0's size when it is point-sampled, for the sampler's rounding (see tie_lookups)
         explicit Shader(ProbeGL *gl):owner(gl){}~Shader(){if(program)owner->DeleteProgram(program);}
         Shader(const Shader&)=delete;
         void clear(){values.clear();}
@@ -293,15 +293,17 @@ public:
         printf("GL shader backend version=%s\n",GetString(GL_VERSION));
     }
     ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(default_mip_sampler_)DeleteSamplers(1,&default_mip_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
-    // Point sampling exactly on a texel boundary (a sprite at a half pixel, a 0.5x
-    // scale, the liquid canvas drawn at x + 0.5): the original takes the texel the exact
-    // coordinate names, while the coordinate interpolated here lands a hair below it and
-    // takes the previous one, shifting whole sprites by a texel. Every lookup on texture
-    // unit 0 (the only point-sampled one) adds th175_tie, 1/1024 of a texel when the
-    // canvas filter is point, so ties resolve as in the original; a sample that close
-    // to a boundary otherwise is rare. Only the lookup moves: shaders that compute with
-    // the coordinate itself (fades, the fireballs' polar mapping) are unchanged
-    // (notes/28 rounds 7 and 9). TH175_NO_TIE_BIAS turns it off for comparison.
+    // Point sampling near a texel boundary: the original's sampler (D3D11 through DXVK
+    // on this GPU) rounds the texel coordinate u * size to the nearest 1/256 of a
+    // texel before taking its floor, so a sample less than 1/512 of a texel below a
+    // boundary takes the next texel (a sprite at a half pixel, a 0.5x scale, the liquid
+    // canvas at x + 0.5, the edges of rotated sprites). The sampler here truncates.
+    // Every lookup on texture unit 0 (the only point-sampled one) therefore rounds the
+    // coordinate the same way and reads that texel at its centre when th175_tie holds
+    // the texture size (the canvas filter is point); it is 0 otherwise. Only the lookup
+    // moves: shaders that compute with the coordinate itself (fades, the fireballs'
+    // polar mapping) are unchanged (notes/28 rounds 7, 9 and 11). TH175_NO_TIE_BIAS
+    // turns it off for comparison.
     static std::string tie_lookups(const std::string &fragment){
         std::vector<std::string> unit0;
         for(size_t at=fragment.find("uniform sampler2D ");at!=std::string::npos;at=fragment.find("uniform sampler2D ",at+1)){
@@ -313,10 +315,11 @@ public:
         size_t main_at=fragment.find("void main(");
         if(unit0.empty() || main_at==std::string::npos)return fragment;
         std::string out=fragment.substr(0,main_at)+
-            // highp: ESSL shaders may default to mediump, too coarse for 1/1024 of a texel.
+            // highp: ESSL shaders may default to mediump, too coarse for 1/256 of a texel.
             "uniform highp vec2 th175_tie;\n"
-            "highp vec4 th175_texture(highp sampler2D s,highp vec2 c){return texture(s,c+th175_tie);}\n"
-            "highp vec4 th175_textureLod(highp sampler2D s,highp vec2 c,highp float l){return textureLod(s,c+th175_tie,l);}\n"+fragment.substr(main_at);
+            "highp vec2 th175_point(highp vec2 c){if(th175_tie.x<=0.0)return c;return (floor(floor(c*th175_tie*256.0+0.5)/256.0)+0.5)/th175_tie;}\n"
+            "highp vec4 th175_texture(highp sampler2D s,highp vec2 c){return texture(s,th175_point(c));}\n"
+            "highp vec4 th175_textureLod(highp sampler2D s,highp vec2 c,highp float l){return textureLod(s,th175_point(c),l);}\n"+fragment.substr(main_at);
         for(auto &name:unit0)for(const char *fn:{"texture(","textureLod("}){
             std::string from=std::string(fn)+name+",",to=std::string("th175_")+fn+name+",";
             for(size_t at=out.find(from,main_at);at!=std::string::npos;at=out.find(from,at+to.size()))out.replace(at,from.size(),to);
@@ -410,7 +413,7 @@ private:
             Uniform1i(shader.samplers[i],unit);}
         if(shader.tie>=0){static const bool tie_bias=getenv("TH175_NO_TIE_BIAS")==nullptr;float w=0,h=0;
             if(tie_bias && filter==1 && !sources.empty())SDL_GetTextureSize(sources[0],&w,&h);
-            Uniform2f(shader.tie,w>0?1.0f/(1024.0f*w):0.0f,h>0?1.0f/(1024.0f*h):0.0f);}
+            Uniform2f(shader.tie,w>0 && h>0?w:0.0f,w>0 && h>0?h:0.0f);}
         if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
             std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
             BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}

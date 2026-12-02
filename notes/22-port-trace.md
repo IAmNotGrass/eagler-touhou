@@ -364,6 +364,34 @@ PLAN 的录像覆盖里，挑战模式（「剛欲な挑戦」）一直缺一份
 
 截图（每 600 帧一张）：神奈子 136 张，完全相同 30 张、少于 5,000 像素 127 张，合计 223,353 个像素；村纱 147 张，完全相同 31 张、少于 5,000 像素 137 张，合计 231,453 个像素。最多的两张：神奈子第 14,100 帧 39,474 个像素，几乎都在画面左边的蓝色光柱上（约 130 像素宽的渐变），差值多不超过 3（超过 4 的约 1,700 个），没有逐条查；村纱第 58,500 帧 50,364 个像素，在「世界の在り方を変える黒い水」的气泡高光上（缩放的精灵，第 28 篇的旋转精灵和 bloom 一类）。
 
+## 第二十轮：手柄（XInput、DirectInput）（2026-12-02）
+
+PLAN 的 E 里一直写着端口宿主不模拟手柄，手柄录的录像只能在原版上回放。这一轮按原版 input.avs 在宿主里还原两种手柄。
+
+**原版的读法**（input.avs）：
+
+- 设备表：0 是键盘，1–4 是 XInput 槽位 0–3（类 012f3720，虚表 0130a358），5 起是 DirectInput 控制器（构造 012f21f0，虚表 0130a2b0）。每帧 012f1a40 先按顺序更新全部设备，再对四个 pad 的 32 个动作逐个询问全部绑定键（012f3270）。
+- XInput 更新（012f3cf0）：启用时 XInputGetState 读进清零的结构（没连接就是全零，返回值不看），保存按钮、扳机、摇杆；启用后的第一次更新同时记下扳机和摇杆的静止位置。码（012f3840）：0–3 十字键右、左、下、上；4–7 左、右扳机相对静止位置 > 200 / < −200；8–15 摇杆相对静止位置 > 8000 / < −8000（LX+、LX−、LY+、LY−、RX+、RX−、RY+、RY−）；0x10–0x19 依次是 A、B、X、Y、LB、RB、左摇杆按下、右摇杆按下、Back、Start；其余的码不算按下。
+- DirectInput 更新（012f2a60）：Acquire、Poll、GetDeviceState 任一失败就保留上次的状态；按钮 0–15 是字节不为 0。第一次更新记下静止位置，并放宽死区：静止读数绝对值超过 999 的轴，死区取读数的十分之一（至少 500；读数为负时得 500），然后 X 与 Rx、Y 与 Ry 各取两者较大的。码（012f24f0）与第 25 篇相同。构造时依次 SetDataFormat、SetCooperativeLevel（都要 S_OK，否则没有这台设备）、两次 SetProperty、Acquire、GetDeviceInfo（名字取 `tszProductName`）、Acquire、Poll、GetDeviceState。
+- `_input_get_activedevice`（manager +0x2308）：012f3270 和 012f3300 每看到一个绑定键按下，就记下它的设备。宿主原来固定返回 0；`input_guide.nut` 和 `config.nut` 用它决定提示里写键盘还是手柄的按钮名。
+- `_input_get_char(-1)` 逐个设备启用后询问（DirectInput 设备原来没启用时还要先更新一次）。`_input_get_asyncstate` 对手柄键码先看焦点，再启用、更新、询问（`pause.nut` 用它问 Back，0x118）。
+- 内核在第 0 帧、任何脚本之前就跑一次 012f1a40：查焦点、更新全部设备，手柄的静止位置就在这时取。宿主原来第一次输入更新在第 1 帧，键盘精确回放里第 0 帧的那次焦点读数一直被带到第 1 帧（`KEY_REPLAY carried=1`）。现在宿主在主脚本之前也做这一次，carried 变为 0。
+
+**宿主**（`tools/entry_probe.cpp`）：XInput 四个槽位和 DirectInput 控制器按上面的规则实现。回放时读输入脚本的 `PAD`、`PAD1`–`PAD3` 行（录制器在帧号递增时才套用脚本的状态，所以第 0 帧总是未连接，宿主也一样），以及新的 `DIDEV`、`DI` 行（`.th175r` 的 `DINP`，按控制器和方法分别数调用序号取结果，与录制器的回放相同）。实时运行时 XInput 槽位读 SDL 的手柄（`ProbeSDL::gamepad`），网页版是同一份代码。`rectrace.py input` 现在写出四个槽位的 PAD 行，`--dinput REPLAY` 附上录像的 DirectInput 结果；`replay-input` 也写 DI 行。`tools/pad_script.py` 把键盘输入脚本按存档里的按键设置改成手柄输入，还能加摇杆、扳机和拔出事件。
+
+**验证**（原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`）：
+
+| 录像 | 内容 | 结果 |
+| --- | --- | --- |
+| xpad-menus | menus-2 的按键全部改成 XInput 槽位 0：菜单，按键设置里第一下手柄键把设备锁定为「XInput Device #1」 | 3,636,183 条一致 |
+| xpad-assign | 用 LY±、LX±、RT、B、Y、LT 给 8 个动作重新分配（LT 正好 200 不算按下，所以 BUTTON1 成了 B，PAUSE 是后来按到底的 LT），回标题进教程：摇杆移动、各个按钮、LT 暂停、暂停中按 Back、拔出 90 帧、按一次键盘 Z（当前设备切回键盘）。摇杆一直偏在 LX 6000 | 改第 0 帧之前在第 4,260 帧分开：原版第 0 帧槽位还没连接，静止位置是 0，所以 13,900 也算向右。改后 4,727,781 条一致 |
+| dinp-assign-base | 第 25 篇的 DirectInput 按键设置录像（POV 上下左右、按钮 0–3），原版重新回放出基准 | 2,745,049 条一致 |
+| dinp-axes-base | 新录（`vpad joystick`，原版实录）：上下左右绑到 Y−、Y+、X−、X+，BUTTON0–3 绑到按钮 0、1、Rx+、Ry+ | 3,650,397 条一致。Wine 把 RX 映射为 Z、RY 映射为 Rx；Rx 静止在 32767 附近，死区放宽到 3,276，X 也取这个值，所以 X 推到 ±1000 也不触发左右。原版就是这样，宿主也一样 |
+
+网页版（重新编译）四份 trace 与 Linux 宿主逐字节相同（92,703,964、72,320,323、53,446,313、73,804,316 字节）。实时 SDL 手柄：宿主开窗口跑 2,400 帧，虚拟手柄（普通模式）按 A 16 次、十字键右 1 次都进了 `_vpad1`，`_input_get_activedevice` 为 1。改动之后的回归（xpad-menus、xpad-assign、dinp-assign-base 已加入 `regress_all.sh`，dinp-axes-base 随后也加入）：全部 26 份录像和 human-3 仍与原版一致。
+
+还没有覆盖的：DirectInput 的 Z、Rz 码（这次 Z 没有绑定）；XInput 震动（012f3de0 的 XInputSetState，脚本没用到）和 manager +0x18 的取值接口（脚本没用到）；Steam Input 仍不录。
+
 ## 用法
 
 ```bash
