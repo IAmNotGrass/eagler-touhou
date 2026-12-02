@@ -142,7 +142,37 @@ struct Bitmap {
     int texture_width=0,texture_height=0,origin_x=0,origin_y=0;
     // Native R8 atlas represented as RGBA: coverage in R, G/B=0, A=255.
     std::vector<unsigned char> rgba;
+    // composition draws every glyph run as its own quad from the font atlas (notes/28
+    // round 12): a cell of (advance + 2 margin) x (cell height + 2 margin) with the glyph
+    // bitmap at (margin, margin), placed at the ink position minus the margin. x, y are
+    // relative to the texture origin; ax, ay where the cell sits in `atlas` (RGBA like
+    // `rgba`, cells kept apart by blank texels, so a border shader reading past a cell
+    // reads nothing, as it reads the next cell's margin in the native atlas).
+    struct Cell {int x,y,w,h,ax,ay;std::array<float,3> tint;};
+    std::vector<Cell> cells;
+    int atlas_width=0,atlas_height=0;
+    std::vector<unsigned char> atlas;
 };
+template<class P> void build_cells(Bitmap &out,const std::vector<const P*> &order,int margin){
+    const int gap=8;
+    std::vector<const P*> inked;for(auto *p:order)if(p->glyph.width && p->glyph.height)inked.push_back(p);
+    if(inked.empty())return;
+    long total=gap;int widest=0;
+    for(auto *p:inked){int w=p->glyph.advance+2*margin;widest=std::max(widest,w);total+=w+gap;}
+    int width=1;while(width<widest+2*gap || width<std::min(total,1024L))width*=2;
+    std::vector<Bitmap::Cell> cells;int x=gap,y=gap,row=0;
+    for(auto *p:inked){int w=p->glyph.advance+2*margin,h=p->glyph.cell_height+2*margin;
+        if(x+w+gap>width){x=gap;y+=row+gap;row=0;}
+        cells.push_back({p->x-margin-out.origin_x,p->y-margin-out.origin_y,w,h,x,y,p->tint});
+        x+=w+gap;row=std::max(row,h);}
+    int height=1;while(height<y+row+gap)height*=2;
+    if(width>8192 || height>8192)return; // drawn from the composed texture instead
+    std::vector<unsigned char> rgba((size_t)width*height*4);for(size_t i=3;i<rgba.size();i+=4)rgba[i]=255;
+    for(size_t i=0;i<inked.size();++i){const auto &g=inked[i]->glyph;const auto &c=cells[i];
+        for(int gy=0;gy<g.height;++gy)for(int gx=0;gx<g.width;++gx)
+            rgba[((size_t)(c.ay+margin+gy)*width+c.ax+margin+gx)*4]=g.alpha[(size_t)gy*g.width+gx];}
+    out.cells=std::move(cells);out.atlas_width=width;out.atlas_height=height;out.atlas=std::move(rgba);
+}
 // font_ft default gamma/quantization, confirmed against all 256 snapshot LUT entries.
 inline unsigned char coverage(unsigned char value){
     int power=(int)(std::pow(value/255.0,(double)0.6f)*255.0);
@@ -292,6 +322,15 @@ public:
             size_t index=((size_t)(p.y+gy-out.origin_y)*out.texture_width+p.x+gx-out.origin_x)*4;
             unsigned a=p.glyph.alpha[(size_t)gy*p.glyph.width+gx],old=rgba[index];rgba[index]=a+(old*(255-a)+127)/255;}};
         out.rgba=blank();
+        // Per-glyph cells, in the order composition 0f374440 draws them: each base run,
+        // then the ruby glyphs of the run that carries them. Runs without ink (spaces)
+        // are left out; their cells hold no coverage.
+        {std::vector<const Placement*> order;size_t base_count=placed.size();
+            for(size_t i=0;i<base_count;++i){order.push_back(&placed[i]);
+                size_t next=0;for(auto &r:rubies){if(!r.placed)continue;
+                    if(r.first_glyph==i)for(size_t k=0;k<r.glyphs.size();++k)order.push_back(&ruby_placed[next+k]);
+                    next+=r.glyphs.size();}}
+            build_cells(out,order,o.margin);}
         for(auto &p:ruby_placed)placed.push_back(std::move(p));
         for(auto &p:placed)stamp(out.rgba,p);
         for(auto &p:placed){

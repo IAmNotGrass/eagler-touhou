@@ -18,12 +18,17 @@ namespace probe_canvas {
 struct TextResource {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;std::array<float,3> tint={{1,1,1}};
     // Mixed-colour text: one texture per colour, same size and origin as `image`.
     std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
+    // One quad per glyph run, as composition draws text (probe_text::Bitmap::Cell): x, y
+    // from the texture origin, ax, ay the cell in `atlas`, tint the run's colour.
+    struct Cell {float x,y,w,h,ax,ay;std::array<float,3> tint;};
+    std::shared_ptr<ProbeSDL::Image> atlas;std::vector<Cell> cells;
     // The native draws every glyph run at floor(position + run x + offset), so a
     // fractional position moves glyphs individually. The text is composed again
     // with that fraction folded in (one cached variant per fraction) and drawn at
     // the floored position; `render_variant` is set by settext.
     struct Variant {std::shared_ptr<ProbeSDL::Image> image;int origin_x=0,origin_y=0;
-        std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;};
+        std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
+        std::shared_ptr<ProbeSDL::Image> atlas;std::vector<Cell> cells;};
     std::function<Variant(float,float)> render_variant;
     std::map<std::pair<uint32_t,uint32_t>,Variant> variants;
     template<class BeforeUpload> const Variant *variant(float fx,float fy,BeforeUpload before_upload){
@@ -220,6 +225,29 @@ public:
                 // Browser CSS/DPR can resize the window framebuffer independently
                 // of game coordinates. Offscreen targets still keep pixel units.
                 if(!target && !SDL_GetRenderOutputSize(renderer,&viewport_width,&viewport_height))throw std::runtime_error(SDL_GetError());
+                // composition draws text one glyph run at a time, each a quad from the font
+                // atlas (probe_text::Bitmap::Cell); a border shader then sees only that
+                // glyph, and where cells overlap the runs blend one over another (notes/28
+                // round 12). A clipped textbox keeps the composed texture.
+                if(command.text && !transform.clipped){
+                    const auto &atlas=variant?variant->atlas:command.text->atlas;
+                    const auto &cells=variant?variant->cells:command.text->cells;
+                    if(atlas && !cells.empty()){
+                        const double aw=atlas->width,ah=atlas->height;
+                        if(shader->values.size()<2)shader->values.resize(2);
+                        shader->values[0]=1.0f/atlas->width;shader->values[1]=1.0f/atlas->height;
+                        sources[0]=atlas->frames.at(0);
+                        device_blend_=command.blend;
+                        for(const auto &c:cells){
+                            Transform t;t.translate={{f32(transform.translate[0]+(double)c.x),f32(transform.translate[1]+(double)c.y)}};
+                            float u=f32(c.ax/aw),v=f32(c.ay/ah),u2=f32((c.ax+(double)c.w)/aw),v2=f32((c.ay+(double)c.h)/ah);
+                            Quad cell={{{{0,0,u,v}},{{c.w,0,u2,v}},{{c.w,-c.h,u2,v2}},{{0,-c.h,u,v2}}}};
+                            auto color=command.color;for(int i=0;i<3;++i)color[i]*=c.tint[i];
+                            backend.gl().draw(*shader,sources,target,viewport_width,viewport_height,transform_quad(cell,t,screen_width,screen_height),color,command.blend,canvas.filter,draw_batch(target));
+                        }
+                        return;
+                    }
+                }
                 if(command.text && !(variant?variant->layers:command.text->layers).empty()){
                     for(auto &layer:variant?variant->layers:command.text->layers){
                         auto color=command.color;for(int i=0;i<3;++i)color[i]*=layer.second[i];

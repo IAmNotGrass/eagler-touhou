@@ -302,6 +302,13 @@ static SQInteger canvas_plot(HSQUIRRELVM v){
 static uint32_t hash_path(const std::string &path);
 static std::string normalize(std::string name);
 struct PlangText {std::shared_ptr<probe_canvas::TextResource> text;float width=0,height=0;};
+// The per-glyph atlas and cells of a composed text (probe_text::Bitmap::Cell).
+template<class T> static void text_cells(ProbeSDL *sdl,const probe_text::Bitmap &b,T &out){
+    out.atlas.reset();out.cells.clear();
+    if(b.atlas.empty())return;
+    out.atlas=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.atlas_width,b.atlas_height,b.atlas).release());
+    for(auto &c:b.cells)out.cells.push_back({(float)c.x,(float)c.y,(float)c.w,(float)c.h,(float)c.ax,(float)c.ay,c.tint});
+}
 static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &name){
     std::string path=normalize(name);if(path.empty())return nullptr;
     auto cached=h.plang_images.find(path);if(cached!=h.plang_images.end())return cached->second;
@@ -326,12 +333,13 @@ static PlangText &plang_text(Host &h,probe_plang::Balloon &b){
     if(!bitmap.rgba.empty())text->image=std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba).release());
     text->origin_x=bitmap.origin_x;text->origin_y=bitmap.origin_y;text->tint=bitmap.tint;
     for(auto &layer:bitmap.layers)text->layers.push_back({std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
+    text_cells(h.sdl.get(),bitmap,*text);
     probe_text::Fonts *fonts=&h.fonts;ProbeSDL *sdl=h.sdl.get();std::string source=b.text;
     text->render_variant=[fonts,sdl,source,o](float fx,float fy){
         auto v=fonts->render(source,o,fx,fy);probe_canvas::TextResource::Variant out;
         if(!v.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,v.rgba).release());
         for(auto &layer:v.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,layer.rgba).release()),layer.tint});
-        out.origin_x=v.origin_x;out.origin_y=v.origin_y;return out;};
+        text_cells(sdl,v,out);out.origin_x=v.origin_x;out.origin_y=v.origin_y;return out;};
     auto made=std::make_shared<PlangText>();made->text=text;made->width=(float)bitmap.width;made->height=(float)bitmap.height;
     b.render=made;return *made;
 }
@@ -1365,8 +1373,9 @@ static SQInteger text_settext(HSQUIRRELVM v){
         // Commit only after rasterization and texture upload both succeed.
         std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
         for(auto &layer:bitmap.layers)layers.push_back({std::shared_ptr<ProbeSDL::Image>(host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
+        probe_canvas::TextResource::Variant cells;text_cells(host(v).sdl.get(),bitmap,cells);
         t->render->image=std::shared_ptr<ProbeSDL::Image>(image.release());t->render->origin_x=bitmap.origin_x;t->render->origin_y=bitmap.origin_y;t->render->tint=bitmap.tint;
-        t->render->layers=std::move(layers);
+        t->render->layers=std::move(layers);t->render->atlas=cells.atlas;t->render->cells=std::move(cells.cells);
         // A fractional draw position moves glyphs one by one (probe_canvas TextResource).
         t->render->variants.clear();
         {std::string source(text,sq_getsize(v,2));probe_text::Options options=t->options;
@@ -1375,7 +1384,7 @@ static SQInteger text_settext(HSQUIRRELVM v){
                 auto b=fonts->render(source,options,fx,fy);probe_canvas::TextResource::Variant out;
                 if(!b.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,b.rgba).release());
                 for(auto &layer:b.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,layer.rgba).release()),layer.tint});
-                out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
+                text_cells(sdl,b,out);out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
         size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
         printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
