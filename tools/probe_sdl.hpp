@@ -29,11 +29,17 @@ public:
     SDL_Renderer *renderer(){return renderer_;}
     struct Image {
         int width=0,height=0;std::vector<SDL_Texture*> frames;std::vector<int> delays;
+        // A GIF loaded while frameset combining is on (the default) keeps its frames
+        // stacked top to bottom in one texture, as composition does (0f37d3e0 hands the
+        // flag to the loader; toutetu.nut turns it off for its sprites, which then have a
+        // texture per frame): drawn with v = f32((k*height+y)/total) (notes/28 round 10).
+        // `frames` keeps one texture per frame as well, for the rest of the host.
+        SDL_Texture *strip=nullptr;bool combined=false;
         // Live images, for the host's --memstat report.
         static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
         Image(){live().insert(this);}
         Image(const Image&)=delete;Image &operator=(const Image&)=delete;
-        ~Image(){live().erase(this);for(SDL_Texture *texture:frames)SDL_DestroyTexture(texture);}
+        ~Image(){live().erase(this);for(SDL_Texture *texture:frames)SDL_DestroyTexture(texture);if(strip)SDL_DestroyTexture(strip);}
     };
     std::unique_ptr<Image> rgba(int width,int height,const std::vector<unsigned char> &pixels) {
         if(width<=0 || height<=0 || width>8192 || height>8192 || pixels.size()!=(size_t)width*height*4)
@@ -46,7 +52,7 @@ public:
         std::unique_ptr<Image> result(new Image);result->width=width;result->height=height;
         result->frames.push_back(texture);result->delays.push_back(0);return result;
     }
-    std::unique_ptr<Image> image(const std::vector<char> &bytes) {
+    std::unique_ptr<Image> image(const std::vector<char> &bytes,bool combine=true) {
         std::unique_ptr<Image> image(new Image);
         if(bytes.size()>=12 && std::memcmp(bytes.data(),"RenderTarget",12)==0) {
             std::istringstream definition(std::string(bytes.begin(),bytes.end()));std::string line;std::getline(definition,line);
@@ -74,6 +80,16 @@ public:
                 SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);SDL_DestroySurface(surface);
                 if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface"));
                 image->frames.push_back(texture);image->delays.push_back(frame.delay_ms);
+            }
+            image->combined=combine && decoded.frames.size()>1;
+            static const bool strips=getenv("TH175_NO_GIF_STRIP")==nullptr;   // experiments: per-frame textures
+            if(strips && image->combined && (size_t)decoded.height*decoded.frames.size()<=16384) {
+                std::vector<unsigned char> stacked;stacked.reserve((size_t)decoded.width*decoded.height*4*decoded.frames.size());
+                for(auto &frame:decoded.frames)stacked.insert(stacked.end(),frame.rgba.begin(),frame.rgba.end());
+                SDL_Surface *surface=SDL_CreateSurfaceFrom(decoded.width,decoded.height*(int)decoded.frames.size(),SDL_PIXELFORMAT_RGBA32,stacked.data(),decoded.width*4);
+                if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom strip"));
+                image->strip=SDL_CreateTextureFromSurface(renderer_,surface);SDL_DestroySurface(surface);
+                if(!image->strip)throw std::runtime_error(error("SDL_CreateTextureFromSurface strip"));
             }
         } else {
             if(bytes.size()<8 || std::memcmp(bytes.data(),"\x89PNG\r\n\x1a\n",8)!=0)throw std::runtime_error("unsupported image/resource format");

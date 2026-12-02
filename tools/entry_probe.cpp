@@ -484,9 +484,11 @@ static SQInteger image_get(HSQUIRRELVM v){
     if(object.kind=="sprite" && (name=="width" || name=="height")){int axis=name=="width"?2:3;sq_pushinteger(v,(SQInteger)(object.sprite_rect[axis]<0?(axis==2?image.width:image.height):object.sprite_rect[axis]));return 1;}
     // A GIF resource reports its first keyframe sprite's texture size (0f37e790 ->
     // Sprite 0f381960), and the frames share one texture stacked vertically:
-    // fire_ball.gif (64x32, 4 frames) reads 64x128. Taller strips than a D3D11
-    // texture allows would need the wrapping layout, which is not traced.
-    if(name=="height" && image.frames.size()>1){
+    // fire_ball.gif (64x32, 4 frames) reads 64x128. Loaded with frameset combining off
+    // (toutetu.nut), every frame has its own texture and the height is the frame's.
+    // Taller strips than a D3D11 texture allows would need the wrapping layout, which
+    // is not traced.
+    if(name=="height" && image.combined){
         long long strip=(long long)image.height*(long long)image.frames.size();
         if(strip>16384)return sq_throwerror(v,"GIF resource taller than one texture strip is not implemented");
         sq_pushinteger(v,(SQInteger)strip);return 1;
@@ -901,7 +903,7 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL
     if(host(v).sdl) {
-        try {obj->image=host(v).sdl->image(obj->bytes);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
+        try {obj->image=host(v).sdl->image(obj->bytes,host(v).frameset_combine);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif

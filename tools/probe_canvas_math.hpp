@@ -30,16 +30,18 @@ inline Quad transform_quad(Quad quad,const Transform &t,int screen_width,int scr
     }
     return quad;
 }
-inline Quad geometry(int texture_width,int texture_height,const Transform &t,int screen_width,int screen_height){
+// strip_height>0: the texture is a GIF strip; v = f32((strip_offset + y) / strip_height).
+inline Quad geometry(int texture_width,int texture_height,const Transform &t,int screen_width,int screen_height,int strip_offset=0,int strip_height=0){
     if(texture_width<=0 || texture_height<=0 || screen_width<=0 || screen_height<=0)throw std::runtime_error("invalid canvas geometry dimensions");
     float w=(float)texture_width,h=(float)texture_height,u=0,v=0,u2=1,v2=1;
     if(t.clipped){w=t.clip[2]<0?w:t.clip[2];h=t.clip[3]<0?h:t.clip[3];
         u=f32(t.clip[0]/(double)texture_width);v=f32(t.clip[1]/(double)texture_height);
         u2=f32(f32(t.clip[0]+(double)w)/(double)texture_width);v2=f32(f32(t.clip[1]+(double)h)/(double)texture_height);}
+    if(strip_height>0){float y=t.clipped?t.clip[1]:0.0f;v=f32((strip_offset+(double)y)/strip_height);v2=f32((strip_offset+(double)f32(y+(double)h))/strip_height);}
     Quad quad={{{{0,0,u,v}},{{w,0,u2,v}},{{w,-h,u2,v2}},{{0,-h,u,v2}}}};
     return transform_quad(quad,t,screen_width,screen_height);
 }
-inline Quad sprite_geometry(int texture_width,int texture_height,const std::array<float,6> &r,const Transform &t,int screen_width,int screen_height){
+inline Quad sprite_geometry(int texture_width,int texture_height,const std::array<float,6> &r,const Transform &t,int screen_width,int screen_height,int strip_offset=0,int strip_height=0){
     if(texture_width<=0 || texture_height<=0)throw std::runtime_error("invalid sprite texture dimensions");
     float x=r[0],y=r[1],w=r[2]<0?(float)texture_width:r[2],h=r[3]<0?(float)texture_height:r[3];
     float cx=r[4],cy=r[5];
@@ -55,6 +57,7 @@ inline Quad sprite_geometry(int texture_width,int texture_height,const std::arra
     }
     float u=f32(x/(double)texture_width),v=f32(y/(double)texture_height);
     float u2=f32(f32(x+(double)w)/(double)texture_width),v2=f32(f32(y+(double)h)/(double)texture_height);
+    if(strip_height>0){v=f32((strip_offset+(double)y)/strip_height);v2=f32((strip_offset+(double)f32(y+(double)h))/strip_height);}
     float left=f32(0.0-(double)cx),right=f32(w-(double)cx),top=f32(cy+0.0),bottom=f32(cy-(double)h);
     Quad quad={{{{left,top,u,v}},{{right,top,u2,v}},{{right,bottom,u2,v2}},{{left,bottom,u,v2}}}};
     Transform sprite_transform=t;sprite_transform.angle=-t.angle;

@@ -1956,6 +1956,8 @@ static void finish_impl(int take_lock) {
     if (playback) logm("finish: playback %u of %u frames, sync checked %u, mismatched %u\n", frame, replay_frames, sync_checked, sync_bad_count);
     if (dinput_hidden) logm("finish: hid %u DirectInput game controller enumerations\n", dinput_hidden, 0, 0, 0);
     if (di_recording || di_playing) logs("finish: DirectInput %s %u controllers, %u results\n", di_recording ? "recorded" : "played", di_ndev, di_nentries);
+    for (unsigned d = 0; (di_recording || di_playing) && d < di_ndev; ++d)
+        logm("finish: DirectInput device %u calls: Acquire %u, Poll %u, GetDeviceState %u\n", d, di_calls[d][7], di_calls[d][25], di_calls[d][9]);
     if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
                                 liquid_frame_barriers, liquid_extra_barriers, 0, 0);
     logm("finish: %u resource loads run inline, %u save file redirects\n", sync_loads, redirects, 0, 0);

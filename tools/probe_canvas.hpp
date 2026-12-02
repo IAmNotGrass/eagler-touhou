@@ -204,14 +204,16 @@ public:
                 // shader is mov_sat of the colour too; the font shader clamps likewise.
                 if(!shader){if(!builtin_){finish_batch();builtin_=backend.gl().compile("#version 330\nin vec2 input_texcord;in vec4 input_color;out vec4 result;uniform sampler2D image;void main(){result=texture(image,input_texcord)*clamp(input_color,0.0,1.0);}");}shader=builtin_;}
                 // composition keeps an animated GIF as one texture with the frames stacked
-                // top to bottom; the host keeps one texture per frame. A host strip did not
-                // help even with texel ties resolved (notes/28 round 7): larger GIFs may not be
-                // laid out as one column in the original.
-                auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height):geometry(image->width,image->height,transform,screen_width,screen_height);
+                // top to bottom (unless it was loaded with frameset combining off): frame k
+                // samples v = f32((k*height + y) / total), which shaders that work from the
+                // texture coordinate see too (notes/28 round 10).
+                bool strip=image->strip && !command.text;
+                int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frames.size():0;
+                auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height,strip_offset,strip_height):geometry(image->width,image->height,transform,screen_width,screen_height,strip_offset,strip_height);
                 if(!trace_prefix.empty()){trace_quad_=quad;trace_has_quad_=true;}
                 struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
-                std::vector<SDL_Texture*> sources={image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
+                std::vector<SDL_Texture*> sources={strip?image->strip:image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
                 // Geometry is normalized against the screen; preserve its pixel
                 // coordinates when the selected offscreen target is smaller.
                 int viewport_width=screen_width,viewport_height=screen_height;

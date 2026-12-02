@@ -196,7 +196,10 @@ static const di_entry *di_play(void *s, unsigned method) { return di_answer(((di
 static void di_copy_out(const di_entry *e, void *out, unsigned room) {
     if (e && e->len && out) memcpy(out, di_data + e->off, e->len < room ? e->len : room);
 }
-#define DI_HR(e) ((e) ? (e)->hr : (long)0x80004005)   /* E_FAIL when the recording has nothing */
+/* The recorded HRESULT, E_FAIL when the recording has nothing. A function, not a macro:
+ * DI_HR(di_play(...)) must ask for the next result once (a macro used its argument twice,
+ * so every Acquire, Poll, ... took two call numbers and playback ran ahead). */
+static long DI_HR(const di_entry *e) { return e ? e->hr : (long)0x80004005; }
 static long WINAPI df0_QueryInterface(void *s, const void *iid, void **out) { (void)iid; if (out) *out = s; ++((di_fake *)s)->refs; return 0; }
 static unsigned long WINAPI df1_AddRef(void *s) { return (unsigned long)++((di_fake *)s)->refs; }
 static unsigned long WINAPI df2_Release(void *s) { return (unsigned long)--((di_fake *)s)->refs; }   /* fakes live for the process */
