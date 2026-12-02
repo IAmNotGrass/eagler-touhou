@@ -40,7 +40,7 @@ def squirrel_as_original(vendor):
         raise ValueError(f'{unit}: SQTable constructor not as expected')
 
 
-def build(vendor, work, source, sdl_root=None, giflib=None):
+def build(vendor, work, source, sdl_root=None, giflib=None, freetype=None):
     squirrel_as_original(vendor)
     includes = vendor / 'include'
     units = sorted((vendor / 'squirrel').glob('*.cpp')) + [source.with_name('probe_squtil.cpp')]
@@ -54,23 +54,31 @@ def build(vendor, work, source, sdl_root=None, giflib=None):
     if sdl_root is not None:
         library=sdl_root/'usr/lib32'
         if not (library/'libSDL3.so').is_file():raise ValueError(f'project-local SDL3 library missing: {library}')
-        flags += ['-DTH175_SDL','-I/usr/include/freetype2']
-        link = ['-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-lfreetype']
-        files += [source.with_name('probe_sdl.hpp'),source.with_name('probe_gl.hpp'),source.with_name('probe_gif.hpp'),source.with_name('probe_text.hpp'),source.with_name('probe_ripple.hpp'),source.with_name('probe_canvas.hpp'),source.with_name('probe_canvas_math.hpp'),source.with_name('probe_tilemap.hpp'),source.with_name('probe_tilemap_bindings.hpp'),source.with_name('probe_audio.hpp'),source.with_name('probe_audio_web.hpp'),library/'libSDL3.so',Path('/usr/lib32/libfreetype.so'),*sorted(Path('/usr/include/freetype2').rglob('*.h'))]
+        # FreeType 2.10.4 from source, as the original font_ft links (tools/prepare_freetype.py).
+        if freetype is None:freetype=Path(__file__).resolve().parent.parent/'work/vendor/freetype-2.10.4'
+        if not (freetype/'include/ft2build.h').is_file():raise ValueError('FreeType sources missing; run tools/prepare_freetype.py')
+        flags += ['-DTH175_SDL','-I',str(freetype/'include')]
+        link = ['-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3']
+        files += [source.with_name('probe_sdl.hpp'),source.with_name('probe_gl.hpp'),source.with_name('probe_gif.hpp'),source.with_name('probe_text.hpp'),source.with_name('probe_ripple.hpp'),source.with_name('probe_canvas.hpp'),source.with_name('probe_canvas_math.hpp'),source.with_name('probe_tilemap.hpp'),source.with_name('probe_tilemap_bindings.hpp'),source.with_name('probe_audio.hpp'),source.with_name('probe_audio_web.hpp'),library/'libSDL3.so']
         gif_units=[giflib/name for name in ('dgif_lib.c','gifalloc.c','gif_err.c','openbsd-reallocarray.c')]
         if any(not p.is_file() for p in gif_units):raise ValueError('GIFLIB sources missing; run tools/prepare_giflib.py')
         files += gif_units + sorted(giflib.glob('*.h'))
         flags += ['-I',str(giflib)]
-    digest = hashlib.sha256(json.dumps(flags).encode())
-    for file in files:
-        digest.update(file.read_bytes())
-    fingerprint = digest.hexdigest()
     suffix='-sdl' if sdl_root is not None else ''
     binary, stamp = work / ('entry_probe'+suffix), work / ('build'+suffix+'.json')
     # Runs started together must not build the same binary at once.
     work.mkdir(parents=True, exist_ok=True)
     with open(work / ('build'+suffix+'.lock'), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if sdl_root is not None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from prepare_freetype import objects as freetype_objects
+            ft_objects = freetype_objects(freetype, work/'freetype-sdl', ['gcc','-m32','-O2'])
+            files += ft_objects; link = [*map(str,ft_objects), *link]
+        digest = hashlib.sha256(json.dumps(flags).encode())
+        for file in files:
+            digest.update(file.read_bytes())
+        fingerprint = digest.hexdigest()
         if binary.is_file() and stamp.is_file() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint:
             return binary
         return compile_binary(binary, stamp, fingerprint, suffix, work, sdl_root, gif_units, giflib, flags, includes, vendor, source, units, link)
@@ -115,6 +123,7 @@ def main():
     parser.add_argument('--mode', choices=['bare','filesystem','metadata','sdl'], default='filesystem')
     parser.add_argument('--sdl-root',type=Path,default=project/'work/vendor/sdl3-32')
     parser.add_argument('--giflib',type=Path,default=project/'work/vendor/giflib-6.1.3')
+    parser.add_argument('--freetype',type=Path,default=project/'work/vendor/freetype-2.10.4')
     parser.add_argument('--shader-map',type=Path,help='use a prepared GLSL cache map')
     parser.add_argument('--cross',type=Path,default=project/'work/vendor/spirv-cross/usr/bin/spirv-cross')
     parser.add_argument('--headless',action='store_true',help='explicitly use SDL dummy video/audio drivers for tests')
@@ -153,7 +162,7 @@ def main():
         parser.error("--headless, --show-window, --canvas-flush, --canvas-capture and --backend-test require --mode sdl")
     try:
         work = args.work.resolve();work.mkdir(parents=True,exist_ok=True)
-        binary = build(args.vendor.resolve(), work, Path(__file__).with_name('entry_probe.cpp'),args.sdl_root.resolve() if args.mode=='sdl' else None,args.giflib.resolve())
+        binary = build(args.vendor.resolve(), work, Path(__file__).with_name('entry_probe.cpp'),args.sdl_root.resolve() if args.mode=='sdl' else None,args.giflib.resolve(),args.freetype.resolve())
         if args.build_only:
             print(binary)
             return 0

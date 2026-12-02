@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Fetch pinned upstream FreeType 2.10.4 source into work/vendor, with no system installation.
+
+The original font_ft.avs links FreeType statically; its glyph coverage matches
+2.10.4 texel for texel and differs from 2.10.0 and from 2.11.1 and later (notes/28
+round 13), so the port builds this version from source with its default
+configuration (include/freetype/config/ftmodule.h and ftoption.h as shipped).
+`objects()` compiles the library for a given compiler (the Linux host, the web
+build) and keeps the objects until the source or the command changes."""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import urllib.request
+
+VERSION = '2.10.4'
+SHA256 = '86a854d8905b19698bbc8f23b860bc104246ce4854dcea8e3b0fb21284f75784'
+URL = f'https://download.savannah.gnu.org/releases/freetype/freetype-{VERSION}.tar.xz'
+# docs/INSTALL.ANY of 2.10.4: the base layer and every module of the default ftmodule.h.
+SOURCES = [f'src/base/{name}.c' for name in (
+    'ftsystem', 'ftinit', 'ftdebug', 'ftbase', 'ftbbox', 'ftbdf', 'ftbitmap', 'ftcid', 'ftfstype', 'ftgasp', 'ftglyph',
+    'ftgxval', 'ftmm', 'ftotval', 'ftpatent', 'ftpfr', 'ftstroke', 'ftsynth', 'fttype1', 'ftwinfnt')] + [
+    'src/autofit/autofit.c', 'src/bdf/bdf.c', 'src/cff/cff.c', 'src/cid/type1cid.c', 'src/gzip/ftgzip.c', 'src/lzw/ftlzw.c',
+    'src/pcf/pcf.c', 'src/pfr/pfr.c', 'src/psaux/psaux.c', 'src/pshinter/pshinter.c', 'src/psnames/psnames.c',
+    'src/raster/raster.c', 'src/sfnt/sfnt.c', 'src/smooth/smooth.c', 'src/truetype/truetype.c', 'src/type1/type1.c',
+    'src/type42/type42.c', 'src/winfonts/winfnt.c']
+
+
+def root(vendor):
+    return vendor / f'freetype-{VERSION}'
+
+
+def prepare(vendor):
+    vendor = vendor.resolve(); vendor.mkdir(parents=True, exist_ok=True)
+    archive = vendor / f'freetype-{VERSION}.tar.xz'
+    if not archive.exists():
+        temporary = archive.with_suffix('.partial')
+        with urllib.request.urlopen(URL, timeout=60) as response, temporary.open('wb') as output:
+            while block := response.read(1024 * 1024): output.write(block)
+        temporary.replace(archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
+        raise ValueError('FreeType archive checksum mismatch')
+    destination = root(vendor)
+    if not destination.exists():
+        subprocess.run(['bsdtar', '-xf', str(archive), '-C', str(vendor)], check=True)
+    if any(not (destination / name).is_file() for name in SOURCES) or not (destination / 'include/ft2build.h').is_file():
+        raise ValueError('FreeType source tree is incomplete')
+    return destination
+
+
+def objects(source_root, out, compiler, env=None, jobs=8):
+    """Compile SOURCES with `compiler` (a command list ending before the file
+    arguments) into `out`; reuse them while the sources and the command are the same."""
+    out.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(json.dumps(compiler).encode())
+    for path in sorted(source_root.rglob('*')):
+        if path.suffix in ('.c', '.h') and path.is_file():
+            digest.update(str(path.relative_to(source_root)).encode()); digest.update(path.read_bytes())
+    stamp, fingerprint = out / 'freetype.json', digest.hexdigest()
+    result = [out / (Path(name).stem + '.o') for name in SOURCES]
+    if stamp.is_file() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint and all(p.is_file() for p in result):
+        return result
+    command = lambda name, obj: [*compiler, '-DFT2_BUILD_LIBRARY', '-I', str(source_root / 'include'), '-c', str(source_root / name), '-o', str(obj)]
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        for future in [pool.submit(subprocess.run, command(name, obj), env=env, check=True) for name, obj in zip(SOURCES, result)]:
+            future.result()
+    stamp.write_text(json.dumps({'fingerprint': fingerprint, 'version': VERSION, 'compiler': compiler}, indent=2) + '\n')
+    return result
+
+
+def main():
+    project = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--vendor', type=Path, default=project / 'work/vendor')
+    args = parser.parse_args()
+    destination = prepare(args.vendor)
+    print(f'FreeType {VERSION} archive verified: {SHA256}; source ready: {destination}')
+
+
+if __name__ == '__main__': main()

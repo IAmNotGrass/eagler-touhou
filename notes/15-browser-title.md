@@ -13,7 +13,7 @@ python3 -I tools/serve_web_probe.py
 
 打开 `http://127.0.0.1:8175/`，点击“打开标题”。服务只监听回环地址；页面与全部生成内容在 ignore 的 `work/web-probe/`。音频在点击时解锁，点击画面取得键盘焦点。页面绘制尺寸随窗口缩放，游戏坐标与绘制缓冲保持 1280×720。
 
-本机工具链已装在 `work/vendor/emsdk/`，版本 **Emscripten 7.0.1**（compiler ac0578743420bcbe9a4f77d0b6599c25f8d43702；emsdk a7c808831a666cc903fedb906c171a718cd97341）。其他机器可用官方 SDK 安装相同版本，再传 `--sdk /path/to/emsdk`。SDL3 3.4.2、FreeType 2.14.3、libvorbis 1.3.7、libogg 1.3.5 使用该 SDK 已固定版本与校验值的 ports；GIFLIB 与 Squirrel 沿用已有本地第三方目录。没有改系统 shell 配置。
+本机工具链已装在 `work/vendor/emsdk/`，版本 **Emscripten 7.0.1**（compiler ac0578743420bcbe9a4f77d0b6599c25f8d43702；emsdk a7c808831a666cc903fedb906c171a718cd97341）。其他机器可用官方 SDK 安装相同版本，再传 `--sdk /path/to/emsdk`。SDL3 3.4.2、libvorbis 1.3.7、libogg 1.3.5 使用该 SDK 已固定版本与校验值的 ports；FreeType 原来也用 port（2.14.3），2026-12-02 起改为从源码编 2.10.4（`tools/prepare_freetype.py`，与原版相同，第 28 篇第十三轮）；GIFLIB 与 Squirrel 沿用已有本地第三方目录。没有改系统 shell 配置。
 
 构建结果 `th175.mjs` / `th175.wasm` **不嵌入原版游戏文件**。`build.json` 记录编译命令、版本、源码校验值与 Wasm 字节数；本次 Wasm 为 2,521,826 字节，`completeGame=false`。当前开发页所用的约 235 MB 私有资源由构建工具从用户已有解包结果准备，浏览器逐文件校验 SHA-256 后装入 MEMFS。`assets.json` 为 2,727 项（含转换后的 shader 和挂载表）。原版 `.index` 中有未知名字的文本哈希，不能只依赖 manifest 的 name 字段选择资源；title 模式纳入实际 LOAD/RESOURCE/AUDIO/FONT/FIND 记录及文本配置。`--assets all` 可准备全部有效资源。
 

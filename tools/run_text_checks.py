@@ -21,7 +21,11 @@ def main():
     from text_snapshot import extract
     from probe_shaders import prepare
     sdl=project/'work/vendor/sdl3-32';gif=project/'work/vendor/giflib-6.1.3';library=sdl/'usr/lib32'
-    host=build(project/'work/vendor/squirrel-3.1',args.host_work.resolve(),tools/'entry_probe.cpp',sdl,gif)
+    from prepare_freetype import prepare as prepare_freetype
+    freetype=prepare_freetype(project/'work/vendor')
+    host=build(project/'work/vendor/squirrel-3.1',args.host_work.resolve(),tools/'entry_probe.cpp',sdl,gif,freetype)
+    from prepare_freetype import objects as freetype_objects
+    ft_objects=freetype_objects(freetype,args.host_work.resolve()/'freetype-sdl',['gcc','-m32','-O2'])
     extract(args.dump,work/'snapshot')
     cache,reports=prepare(args.extract,work/'shaders',project/'work/vendor/spirv-cross/usr/bin/spirv-cross')
     if any(not r['success'] for r in reports):raise ValueError('font shader preparation failed')
@@ -34,12 +38,12 @@ def main():
     (work/'fonts.tsv').write_text(''.join(rows))
     objects=[args.host_work.resolve()/(name+'.o') for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray')]
     binary=work/'test_text_runtime'
-    command=['g++','-std=c++17','-m32','-O2','-I/usr/include/freetype2','-I',str(gif),str(tools/'test_text_runtime.cpp'),*map(str,objects),'-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-lfreetype','-o',str(binary)]
+    command=['g++','-std=c++17','-m32','-O2','-I',str(freetype/'include'),'-I',str(gif),str(tools/'test_text_runtime.cpp'),*map(str,objects),*map(str,ft_objects),'-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-o',str(binary)]
     subprocess.run(command,check=True)
     module=project/'work/modules-complete/0f370000_composition.avs'
     if hashlib.sha256(module.read_bytes()).hexdigest()!='d6ec66d09d0cd77e7971ae8c7876c3b3095937152f4cba6adb5e5327bfd20490':raise ValueError('unexpected native composition module SHA-256')
     native=work/'test_text_offsets_native'
-    native_command=['g++','-std=c++17','-m32','-O2','-fno-strict-aliasing','-I/usr/include/freetype2',str(tools/'test_text_offsets_native.cpp'),'-o',str(native)]
+    native_command=['g++','-std=c++17','-m32','-O2','-fno-strict-aliasing','-I',str(freetype/'include'),str(tools/'test_text_offsets_native.cpp'),'-o',str(native)]
     subprocess.run(native_command,check=True)
     env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     results=[]

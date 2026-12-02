@@ -22,7 +22,7 @@ cd /home/grass1337/Projects/th175-re
 python3 -I tools/run_entry_probe.py --title
 ```
 
-窗口持续运行，关闭窗口退出。启动包括加载和片头，标题约在第 1,800 帧完整可见。需要本机已有的 32 位编译工具链、FreeType、项目内 SDL3/GIFLIB/Squirrel、OpenGL 3.3，以及 `/usr/bin/ffmpeg` 解码 OGG；当前 `work/` 已备妥。启动器默认选用 OpenGL，不能用 dummy/software 视频驱动运行标题 shader。
+窗口持续运行，关闭窗口退出。启动包括加载和片头，标题约在第 1,800 帧完整可见。需要本机已有的 32 位编译工具链、项目内 SDL3/GIFLIB/Squirrel/FreeType 2.10.4（`tools/prepare_freetype.py`）、OpenGL 3.3，以及 `/usr/bin/ffmpeg` 解码 OGG；当前 `work/` 已备妥。启动器默认选用 OpenGL，不能用 dummy/software 视频驱动运行标题 shader。
 
 保存标题截图并保留窗口：
 

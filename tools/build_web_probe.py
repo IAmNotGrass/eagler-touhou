@@ -84,8 +84,11 @@ def main():
     # -mno-nontrapping-fptoint: out-of-range and NaN float->int conversions give
     # INT_MIN like x86 cvttss2si (the original), not wasm's saturating result
     # (+inf -> INT_MAX, NaN -> 0); reimu-2 frame 73,557 depends on it (notes/22).
-    common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=freetype','--use-port=vorbis']
-    objects=[]
+    # FreeType 2.10.4 from source, as the original font_ft (tools/prepare_freetype.py), not Emscripten's port.
+    from prepare_freetype import prepare as prepare_freetype, objects as freetype_objects
+    freetype=prepare_freetype(project/'work/vendor')
+    common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=vorbis','-I',str(freetype/'include')]
+    objects=freetype_objects(freetype,output/'freetype',[sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-fwasm-exceptions'],env=env,jobs=4)
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
         source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
         subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
