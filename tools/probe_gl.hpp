@@ -331,22 +331,85 @@ public:
     // polynomial and quadrant fixes; the GL driver's atan differs from it in the last
     // bits, and the sphere's linear lookups turn that into scattered +-1 pixels (notes/28
     // round 14). Two-argument atan calls get that expansion, instruction for instruction.
-    static std::string fxc_intrinsics(const std::string &fragment){
+    //
+    // sin/cos: fxc leaves them as the DXBC sincos instruction, and DXVK (the original runs
+    // on DXVK here) lowers sincos to its own approximation instead of the driver's sin and
+    // cos: |x| * 4/pi split into octant and fraction, an odd polynomial with fma for
+    // sin(t*pi/4), the other function as sqrt(1 - s*s) by inversesqrt, then the octant's
+    // swap and signs (the SPIR-V it emits for liquid0.fx, notes/28 round 15). Its error is
+    // about 2e-4, so the liquid's refraction coordinate lands on the other side of a
+    // 1/256 filter step for whole rows. Desktop GL gets the same operations with `precise`
+    // and fma (GL_ARB_gpu_shader5), so the driver neither fuses nor rewrites them; WebGL 2
+    // has neither and gets plain arithmetic.
+    static std::string fxc_intrinsics(const std::string &fragment_in){
+        std::string fragment=fragment_in;
+#ifndef __EMSCRIPTEN__
+        // Where a sum of two products feeds sin/cos or a texture coordinate, the driver fuses
+        // whichever product it likes (and may move a constant term), while DXVK runs the mad
+        // fxc chose; with the sin/cos below now matching, that choice decides the 1/256 filter
+        // step on parts of rows (notes/28 round 15). fxc's choice follows its own scheduling
+        // (liquid0 fuses the right product, a division being a reciprocal multiply only
+        // afterwards; steam_fluctuation the right; wavelet the left), so only the verified
+        // translations are rewritten, by exact text, to the operations in DXVK's SPIR-V.
+        using Rewrite=std::pair<std::string,std::string>;
+        std::vector<std::vector<Rewrite>> fused={
+            // liquid0.fx: x / 640.0 + sin(y * 0.3 + frame) * 0.005 + 1.0
+            {{"_258.x = mod(((gl_FragCoord.x * 0.001562500023283064365386962890625) + (sin((gl_FragCoord.y * 0.300000011920928955078125) + _60.frame) * 0.004999999888241291046142578125)) + 1.0, 1.0);",
+              "precise float th175_x = gl_FragCoord.x * 0.001562500023283064365386962890625;"
+              "precise float th175_u = fma(sin(fma(gl_FragCoord.y, 0.300000011920928955078125, _60.frame)), 0.004999999888241291046142578125, th175_x) + 1.0;"
+              "_258.x = mod(th175_u, 1.0);"}},
+            // steam_fluctuation.fx: cos(y * 10 + frame * 0.02)
+            {{"cos((input_texcord.y * 10.0) + (float(_38.frame) * 0.0199999995529651641845703125))",
+              "cos(fma(float(_38.frame), 0.0199999995529651641845703125, input_texcord.y * 10.0))"}},
+        };
+        // ground_wave.fx, wavelet.fx (centre 0.9) and wavelet2.fx (centre 0.5):
+        // dist = sqrt(pow(c.x, 2) + pow(c.y, 2)) is dp2 to fxc, fma(y, y, x * x) in DXVK;
+        // w = (sin(dist * 50 + frame / 10.0) * 0.5 + 0.5) * wa * (1 - dist); the lookup at
+        // TexCd * (1 - w) + centre * w, where fxc fuses 1 - w as fma(-w', 1 - dist, 1)
+        // although w is used twice (the driver will not fuse it then).
+        for(auto names:{std::array<const char*,4>{"_118","_136","_153","0.89999997615814208984375"},std::array<const char*,4>{"_117","_135","_152","0.5"}}){
+            const std::string v=names[0],d=names[1],w=names[2],c=names[3];
+            fused.push_back({
+                {"float "+d+" = sqrt(pow("+v+".x, 2.0) + pow("+v+".y, 2.0));",
+                 "precise float "+d+" = sqrt(fma("+v+".y, "+v+".y, "+v+".x * "+v+".x));"},
+                {"float "+w+" = (((sin(("+d+" * 50.0) + (float(_44.frame) * 0.100000001490116119384765625)) * 0.5) + 0.5) * _44.wa) * (1.0 - "+d+");",
+                 "precise float th175_w = fma(sin(fma("+d+", 50.0, float(_44.frame) * 0.100000001490116119384765625)), 0.5, 0.5) * _44.wa;"
+                 "precise float "+w+" = (1.0 - "+d+") * th175_w;"
+                 "precise float th175_k = fma(-th175_w, 1.0 - "+d+", 1.0);"
+                 "precise vec2 th175_c = fma(input_texcord, vec2(th175_k), vec2("+w+" * "+c+"));"},
+                {"texture(SPIRV_Cross_Combinedg_texg_sampler, (input_texcord * (1.0 - "+w+")) + vec2("+c+" * "+w+"))",
+                 "texture(SPIRV_Cross_Combinedg_texg_sampler, th175_c)"}});
+        }
+        // A shader's rewrites apply together, and only when each text occurs exactly once.
+        for(auto &group:fused){
+            bool all=true;
+            for(auto &r:group){size_t at=fragment.find(r.first);if(at==std::string::npos || fragment.find(r.first,at+1)!=std::string::npos){all=false;break;}}
+            if(all)for(auto &r:group)fragment.replace(fragment.find(r.first),r.first.size(),r.second);
+        }
+#endif
         size_t main_at=fragment.find("void main(");
         if(main_at==std::string::npos)return fragment;
         auto ident=[](char c){return std::isalnum((unsigned char)c) || c=='_';};
-        std::vector<size_t> calls;
+        std::vector<std::pair<size_t,std::pair<size_t,const char*>>> edits;  // position, (length, replacement)
+        bool atan2=false,trig=false;
         for(size_t at=fragment.find("atan(",main_at);at!=std::string::npos;at=fragment.find("atan(",at+5)){
             if(at>0 && ident(fragment[at-1]))continue;
             int depth=0;bool comma=false;
             for(size_t i=at+4;i<fragment.size();++i){char c=fragment[i];
                 if(c=='(')++depth;else if(c==')'){if(--depth==0)break;}else if(c==',' && depth==1)comma=true;}
-            if(comma)calls.push_back(at);
+            if(comma){edits.push_back({at,{4,"th175_atan2"}});atan2=true;}
         }
-        if(calls.empty())return fragment;
+        for(const char *name:{"sin(","cos("})
+            for(size_t at=fragment.find(name,main_at);at!=std::string::npos;at=fragment.find(name,at+4)){
+                if(at>0 && ident(fragment[at-1]))continue;
+                edits.push_back({at,{3,name[0]=='s'?"th175_sin":"th175_cos"}});trig=true;
+            }
+        if(edits.empty())return fragment;
+        std::sort(edits.begin(),edits.end(),[](const auto &a,const auto &b){return a.first>b.first;});
         std::string out=fragment;
-        for(auto it=calls.rbegin();it!=calls.rend();++it)out.replace(*it,4,"th175_atan2");
-        const char *expansion=
+        for(auto &e:edits)out.replace(e.first,e.second.first,e.second.second);
+        std::string definitions;
+        if(atan2)definitions+=
             "highp float th175_atan2(highp float y,highp float x){\n"
             "highp float t=(1.0/max(abs(y),abs(x)))*min(abs(y),abs(x));highp float s=t*t;\n"
             "highp float p=s*0.0208350997+-0.0851330012;p=s*p+0.180141002;p=s*p+-0.330299497;p=s*p+0.999866009;\n"
@@ -356,7 +419,39 @@ public:
             "highp vec2 th175_atan2(highp vec2 y,highp vec2 x){return vec2(th175_atan2(y.x,x.x),th175_atan2(y.y,x.y));}\n"
             "highp vec3 th175_atan2(highp vec3 y,highp vec3 x){return vec3(th175_atan2(y.xy,x.xy),th175_atan2(y.z,x.z));}\n"
             "highp vec4 th175_atan2(highp vec4 y,highp vec4 x){return vec4(th175_atan2(y.xy,x.xy),th175_atan2(y.zw,x.zw));}\n";
-        out.insert(main_at,expansion);
+        if(trig){
+#ifdef __EMSCRIPTEN__
+            const std::string precise="",fma="th175_fma";
+            definitions+="highp float th175_fma(highp float a,highp float b,highp float c){return a*b+c;}\n";
+#else
+            const std::string precise="precise ",fma="fma";
+#endif
+            definitions+=
+                "highp vec2 th175_sincos(highp float x){\n"
+                +precise+"highp float xs=abs(x)*1.27323949;\n"
+                +precise+"highp float fr=fract(xs);\n"
+                "uint q=xs>4294967296.0?0xffffffffu:uint(max(xs,0.0));\n"
+                +precise+"highp float t=(q&1u)==0u?fr:1.0-fr;\n"
+                +precise+"highp float t2=t*t;\n"+precise+"highp float t4=t2*t2;\n"+precise+"highp float t6=t4*t2;\n"
+                +precise+"highp float p=t6*-3.65762025e-05;\n"
+                "p="+fma+"(t4,0.00249039452,p);p="+fma+"(t2,-0.0807455108,p);p=p+0.785398185;\n"
+                +precise+"highp float s=p*t;\n"
+                +precise+"highp float c2="+fma+"(-s,s,1.0);\n"
+                +precise+"highp float c=c2*inversesqrt(c2);\n"
+                "bool swap=((q+1u)&2u)==0u;highp float a=swap?s:c;highp float b=swap?c:s;\n"
+                "bool negative=(floatBitsToInt(x)<0)!=((q&4u)!=0u);\n"
+                "return vec2(negative?-a:a,((q+2u)&4u)==0u?b:-b);}\n"
+                "highp float th175_sin(highp float x){return th175_sincos(x).x;}\n"
+                "highp float th175_cos(highp float x){return th175_sincos(x).y;}\n";
+            for(const char *f:{"sin","cos"})definitions+=std::string()+
+                "highp vec2 th175_"+f+"(highp vec2 x){return vec2(th175_"+f+"(x.x),th175_"+f+"(x.y));}\n"
+                "highp vec3 th175_"+f+"(highp vec3 x){return vec3(th175_"+f+"(x.xy),th175_"+f+"(x.z));}\n"
+                "highp vec4 th175_"+f+"(highp vec4 x){return vec4(th175_"+f+"(x.xy),th175_"+f+"(x.zw));}\n";
+        }
+        out.insert(main_at,definitions);
+#ifndef __EMSCRIPTEN__
+        if(trig && out.compare(0,9,"#version ")==0){size_t eol=out.find('\n');if(eol!=std::string::npos)out.insert(eol+1,"#extension GL_ARB_gpu_shader5 : require\n");}
+#endif
         return out;
     }
     std::unique_ptr<Shader> compile(const std::string &fragment_in) {
