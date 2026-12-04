@@ -8,6 +8,7 @@ import struct
 import os
 import io
 import wave
+import math
 
 
 def fnv(path):
@@ -138,6 +139,16 @@ def main():
                  'if(_input_get_devicename(0)!="Keyboard" || _input_get_devicename(4)!="XInput Device #4")throw "names";'
                  'if(_input_get_char()!=0 || _input_get_char(0)!=0 || _input_get_char(3)!=0)throw "no key held";'},flags=('--sdl',))
             run({'data/test.nut':'_audio_enable_analyze();'},flags=('--sdl',),expected=1)
+            # With a BGM playing, the table holds the block after the playing one: non-zero for a tone.
+            tone=io.BytesIO()
+            with wave.open(tone,'wb') as wav:
+                wav.setnchannels(2);wav.setsampwidth(2);wav.setframerate(44100)
+                wav.writeframes(b''.join(struct.pack('<hh',v,v) for v in (int(12000*math.sin(i*0.05)) for i in range(44100))))
+            log=run({'data/test.nut':'local s=_audio_create(4,"data/bgm.wav");_audio_play(s);_audio_enable_analyze(true);'
+                     '::main<-function(){suspend();suspend();local any=false;for(local i=0;i<56;i++)if(_audio_get_freqamount(i)!=0.0)any=true;'
+                     'if(!any)throw "freq with bgm";_audio_enable_analyze(false);if(_audio_get_freqamount(7)!=0.0)throw "freq disabled";print("PASS_FREQ_BGM");suspend();};',
+                     'data/bgm.wav':tone.getvalue()},flags=('--sdl','--invoke-main','--frames','3'))
+            assert 'PASS_FREQ_BGM' in log
             run({'data/test.nut':'_input_get_char(1,2);'},flags=('--sdl',),expected=1)
             run({'data/test.nut':'if(_input_get_devicename(5)!=null || _input_get_devicename(-1)!=null)throw "no device, no name";'},flags=('--sdl',))
             log=run({'data/test.nut':'_audio_set_mastervolume(-1);'},flags=('--sdl',),expected=1)

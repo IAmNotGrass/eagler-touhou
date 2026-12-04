@@ -11,7 +11,7 @@ python3 -I tools/build_web_probe.py --assets none --work work/web-standalone
 python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 ```
 
-打开 <http://127.0.0.1:8176/>，选择原版 `game.exe`、`data.cga`、`data.cgb` 后点击“打开标题”。浏览器解密、挂载全部 6,212 项有效资源，并把实际脚本调用的 44 份 HLSL 转换成 WebGL2 shader。独立输出目录不含原版资源或预转换缓存，玩家文件在浏览器内读取。OGG 在 Wasm 内解码、经 Web Audio 播放，存档写入 IndexedDB；资源包刷新后需重选。当前完成标题至角色选择流程；确认角色后已能创建首个辅助对象，教程地图的 5 个图层与 35 种已用图块已经恢复并接入绘制；第一块真实地形已完成空间实体注册和属性同步；当前首先缺少液体静态区域生成 `_liquid_generate_static`，完整碰撞查询与液体模拟仍待实现，教程仍不可玩。战斗与正式启动器接入继续推进。
+打开 <http://127.0.0.1:8176/>，选择原版 `game.exe`、`data.cga`、`data.cgb` 后点击“打开标题”。浏览器解密、挂载全部 6,212 项有效资源，并把实际脚本调用的 44 份 HLSL 转换成 WebGL2 shader。独立输出目录不含原版资源或预转换缓存，玩家文件在浏览器内读取。OGG 在 Wasm 内解码、经 SDL3 音频播放，存档写入 IndexedDB；资源包刷新后需重选。当前完成标题至角色选择流程；确认角色后已能创建首个辅助对象，教程地图的 5 个图层与 35 种已用图块已经恢复并接入绘制；第一块真实地形已完成空间实体注册和属性同步；当前首先缺少液体静态区域生成 `_liquid_generate_static`，完整碰撞查询与液体模拟仍待实现，教程仍不可玩。战斗与正式启动器接入继续推进。
 
 浏览器验收覆盖 44 份实时转换程序、11 组 shader / 2,777,088 通道、29 组 Canvas GPU 像素回读，以及标题、角色选择、左右切换、X 返回标题、非零音频和刷新后的存档摘要（`--story`，角色菜单报告 `work/web-story-tests/result.json`，本轮空间实体阶段报告 `work/web-vspace-tests/result.json`（另加 `--tutorial`，验证真实地形参数提交并记录液体生成缺口））。程序源码、固定工具链和验证方法见上面的运行记录。私有预备资源对照可用 `--assets title`，产物留在 ignored work/。
 

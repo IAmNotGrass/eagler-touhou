@@ -93,6 +93,10 @@ struct KeyQueries {
 struct State {
     bool on = false, replay = false;
     bool use_liquid_streams = true;
+    // --record-input: the music room spectrum keeps the host's own value instead of the
+    // pinned -100, and the host writes each value into the key script as an S line, so
+    // the original replays the same values (otherwise a recorded session shows no bars).
+    bool live_spectrum = false;
     bool pads_recorded = false;             // the replay script has controller states (PAD lines)
     // XInput states by slot (PAD, PAD1-PAD3 lines), one per frame the controller
     // is connected, in frame order; a frame without a line reads as not connected.
@@ -255,7 +259,7 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
             }
             push_override(v, st.types[st.cursor], st.bits[st.cursor]);
             ++st.cursor;
-        } else if (rule.pin) push_override(v, rule.type, rule.pinned);
+        } else if (rule.pin && !(s.live_spectrum && std::string(rule.name) == "_audio_get_freqamount")) push_override(v, rule.type, rule.pinned);
     }
     if (flags & NF_RESOURCE) ++s.resource_requests;
     if (flags & NF_LOADCLEAR) s.resource_requests = 0;

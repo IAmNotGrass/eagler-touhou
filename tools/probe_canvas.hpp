@@ -140,8 +140,8 @@ public:
             }
             ~Restore(){SDL_SetRenderTarget(renderer,target);SDL_SetRenderDrawColorFloat(renderer,r,g,b,a);}
         } restore(renderer);
-#ifdef __EMSCRIPTEN__
-        // Keep the SDL window framebuffer selected while WebGL owns offscreen targets.
+#ifdef TH175_GLES
+        // Keep the SDL window framebuffer selected while the GLES path owns offscreen targets.
         const bool web_batch=trace_prefix.empty();
 #else
         const bool web_batch=false;

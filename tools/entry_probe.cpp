@@ -1455,13 +1455,7 @@ static SQInteger audio_create(HSQUIRRELVM v){
     if(type!=1 && type!=4)return sq_throwerror(v,"unsupported audio device type");
     std::string logical=normalize(path);auto found=host(v).files.find(hash_path(logical));if(found==host(v).files.end())return sq_throwerror(v,("audio resource not mounted: "+logical).c_str());
     std::unique_ptr<AudioInstance> instance(new AudioInstance);instance->sound=std::make_shared<probe_audio::Sound>();auto &sound=*instance->sound;sound.path=found->second;sound.type=type;
-    try{if(type==1){sound.load();
-#ifdef __EMSCRIPTEN__
-            // Web Audio keeps its own copy: upload sound effects now and drop the
-            // wasm one (if the audio context is not up yet, play() uploads later).
-            if(!sound.web_id && (sound.web_id=th175_web_audio_upload(sound.pcm.data(),(int)(sound.pcm.size()/2))))sound.release_pcm();
-#endif
-        }
+    try{if(type==1)sound.load();
         auto config=host(v).files.find(hash_path(logical+".ini"));
         if(config!=host(v).files.end()){std::ifstream input(config->second);std::string text((std::istreambuf_iterator<char>(input)),{});sound.configure(text);}
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
@@ -1500,7 +1494,10 @@ static SQInteger audio_enable_analyze(HSQUIRRELVM v){
 // 0 for an index of 56 or more (compared unsigned).
 static SQInteger audio_freqamount(HSQUIRRELVM v){
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _audio_set_mastervolume(_volume);)");
-    SQInteger i=0;sq_getinteger(v,2,&i);sq_pushfloat(v,(SQFloat)(float)host(v).audio.freq_amount((unsigned)i));return 1;
+    SQInteger i=0;sq_getinteger(v,2,&i);const float value=(float)host(v).audio.freq_amount((unsigned)i);
+    // A recorded session logs the value for the original to replay (probe_trace live_spectrum).
+    if(th175_trace::state().live_spectrum && host(v).input_log.file){uint32_t bits;std::memcpy(&bits,&value,4);fprintf(host(v).input_log.file,"S _audio_get_freqamount f %08x\n",bits);}
+    sq_pushfloat(v,(SQFloat)value);return 1;
 }
 // liquid.avs natives (wrappers 0f4245b0..0f425100); the engine is probe_liquid.hpp.
 // Floats are read with sq_getfloat and integers with sq_getinteger, as in the
@@ -2452,7 +2449,7 @@ int main(int argc,char **argv) {
         else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
 #ifdef TH175_SDL
         else if(option=="--autoplay" && i+1<argc)h.autoplay_path=argv[++i];
-        else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");
+        else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");th175_trace::state().live_spectrum=true;
             if(!h.input_log.file){fprintf(stderr,"cannot write input log %s\n",path.c_str());close_vm(v);return 2;}
             fprintf(h.input_log.file,"# th175 host input: <frame> <key> <hold>, frames as tools/run_recorder.py --input counts them\n");}
 #endif

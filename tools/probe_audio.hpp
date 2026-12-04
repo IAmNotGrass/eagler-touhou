@@ -5,7 +5,6 @@
 #include <SDL3/SDL.h>
 #ifdef __EMSCRIPTEN__
 #include <vorbis/vorbisfile.h>
-#include "probe_audio_web.hpp"
 #else
 #include <sys/wait.h>
 #endif
@@ -17,6 +16,7 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -32,27 +32,15 @@ struct Sound {
     std::string path;int type=1,polyphony_type=0,polyphony_max=0,interval=0;
     int source_rate=48000;
     float volume=1;size_t loop_begin=0,loop_end=SIZE_MAX;uint64_t last_play=0;
-#ifdef __EMSCRIPTEN__
-    int web_id=0;~Sound(){if(web_id)th175_web_audio_release(web_id);}
-#endif
     std::vector<float> pcm; // F32 stereo at 48000 Hz, loaded on demand for BGM.
     // Length of the decoded sound in 48 kHz frames; kept when the PCM is released.
     size_t frame_count=0;
-    // Decoded and ready to play: the PCM here, or the Web Audio buffer in a browser.
-    bool ready()const{
-#ifdef __EMSCRIPTEN__
-        return web_id!=0 || !pcm.empty();
-#else
-        return !pcm.empty();
-#endif
-    }
+    // Decoded and ready to play.
+    bool ready()const{return !pcm.empty();}
     void release_pcm(){std::vector<float>().swap(pcm);}
     // Drop everything decoded; the next play decodes again.
     void unload(){
         release_pcm();
-#ifdef __EMSCRIPTEN__
-        if(web_id){th175_web_audio_release(web_id);web_id=0;}
-#endif
     }
     void configure(const std::string &text){
         if(type==4){std::ifstream f(path,std::ios::binary);char header[128]={};f.read(header,sizeof(header));
@@ -144,70 +132,67 @@ class Mixer {
 public:
     uint64_t frames=0;float bgm_position=0;int bgm_loops=0;
     // _audio_enable_analyze / _audio_get_freqamount (audio_xa2 08d97a50/08d97880,
-    // analysis in the streaming callback 08d92e60): while enabled, each decoded
-    // BGM chunk of N frames gives 56 values, octave o (f0 = 55 * 2^o, o = 0..7)
-    // and band b (f = f0 + b * (f0 / 7), integer division), of
+    // analysis in the streaming callback 08d92e60). The original refills its two
+    // XAudio2 buffers with one ov_read each (up to 0x8000 bytes, 16-bit), so a block
+    // is one Vorbis packet's output, N = 1,024 frames at the file's own rate for the
+    // usual long blocks, and the table changes about once a frame. For each new block
+    // it fills 56 values, octave o (f0 = 55 * 2^o, o = 0..7) and band b
+    // (f = f0 + b * (f0 / 7), integer division), of
     //   0.9 * (f ? 2 : 1) / N * sum_i x[i] * cos((f / (N / rate)) * (2 pi / N) * i)
-    // with x the first channel's 16-bit samples (the f / (N / rate) is the
-    // original's, not a DFT bin). Disabled, or without a 16-bit stereo BGM, the
-    // table is all zero. The host uses the 8,192 frames before the BGM's play
-    // position of its own 48 kHz decode; the web build keeps no PCM and reports
-    // zeros. Oracle replays pin the value, so none of this is in a trace.
+    // with x the block's first-channel 16-bit samples and rate the file's sample
+    // rate (the f / (N / rate) is the original's, not a DFT bin). The block decoded
+    // last is the one after the block playing (two buffers). Disabled, or without a
+    // 16-bit stereo BGM, the table is all zero. The host takes blocks of 1,024
+    // source frames from its 48 kHz decode at the source rate's spacing, one block
+    // ahead of the play position, and refills the table when that block changes
+    // (the browser build too, since its audio goes through the same mixer). Oracle replays pin the value,
+    // so none of this is in a trace (notes/22 table entry 62).
     bool analyze=false;
+    mutable std::array<double,56> freq_table_{};mutable const Sound *freq_sound_=nullptr;mutable long long freq_block_=-1;
     double freq_amount(unsigned index)const{
         if(!analyze || index>=56)return 0.0;
         const Voice *bgm=nullptr;for(auto &v:voices_)if(v.sound->type==4 && !v.sound->pcm.empty())bgm=&v;
         if(!bgm)return 0.0;
-        const auto &pcm=bgm->sound->pcm;const size_t total=pcm.size()/2,N=8192;
-        if(bgm->position<N || bgm->position>total)return 0.0;
-        const unsigned octave=index/7,band=index%7,f0=55u<<octave,f=f0+band*(f0/7);
-        const double rate=48000.0,step=6.283185307/(double)N,k=(double)f/((double)N/rate);
-        double sum=0;size_t first=bgm->position-N;
-        for(size_t i=0;i<N;++i){double x=(double)(int)(pcm[(first+i)*2]*32767.0f);sum+=x*std::cos(k*(step*(double)i));}
-        return sum*(f?2.0:1.0)/(double)N*0.9;
+        const auto &pcm=bgm->sound->pcm;const size_t total=pcm.size()/2,N=1024;
+        const double rate=(double)bgm->sound->source_rate,spacing=48000.0/rate;
+        const long long block=(long long)((double)bgm->position/spacing)/(long long)N+1;
+        if(block!=freq_block_ || bgm->sound.get()!=freq_sound_){
+            freq_block_=block;freq_sound_=bgm->sound.get();freq_table_.fill(0.0);
+            const double first=(double)(block*(long long)N);
+            if((size_t)((first+N)*spacing)<total){
+                std::array<double,N> x;
+                for(size_t i=0;i<N;++i)x[i]=(double)(int)(pcm[(size_t)((first+i)*spacing)*2]*32767.0f);
+                const double step=6.283185307179586/(double)N;
+                for(unsigned k=0;k<56;++k){
+                    const unsigned f0=55u<<(k/7),f=f0+(k%7)*(f0/7);const double w=(double)f/((double)N/rate);
+                    double sum=0;for(size_t i=0;i<N;++i)sum+=x[i]*std::cos(w*(step*(double)i));
+                    freq_table_[k]=sum*(f?2.0:1.0)/(double)N*0.9;
+                }
+            }
+        }
+        return freq_table_[index];
     }
     void stop(const std::shared_ptr<Sound> &s){
-#ifdef __EMSCRIPTEN__
-        if(s->web_id)th175_web_audio_stop(s->web_id);
-#endif
         voices_.erase(std::remove_if(voices_.begin(),voices_.end(),[&](const Voice &v){return v.sound==s;}),voices_.end());}
     bool playing(const std::shared_ptr<Sound> &s)const{
-#ifdef __EMSCRIPTEN__
-        return s->web_id && th175_web_audio_playing(s->web_id);
-#endif
         for(auto &v:voices_)if(v.sound==s)return true;return false;}
     void play(const std::shared_ptr<Sound> &s,int repeats){
         s->load();
-#ifdef __EMSCRIPTEN__
-        frames=(uint64_t)(th175_web_audio_clock()*48000);
-        if(!s->web_id){s->web_id=th175_web_audio_upload(s->pcm.data(),s->pcm.size()/2);if(!s->web_id)throw std::runtime_error("Web Audio PCM upload failed");}
-        s->release_pcm();   // Web Audio keeps its own copy; the wasm heap does not need it.
-#endif
         if(repeats<0)throw std::runtime_error("negative audio loop count");
         if(s->type==4 || s->polyphony_type==2 || s->polyphony_type==4)stop(s);
         if((s->polyphony_type==3 || s->polyphony_type==4) && frames-s->last_play<(uint64_t)s->interval*48)return;
         size_t count=0;for(auto &v:voices_)count+=v.sound==s;if(s->polyphony_type==1 && count>=(size_t)s->polyphony_max)return;
-        // The original has no voice limit a script can hit. Web Audio finishes
-        // voices in real time, so a run faster than real time (autoplay --speed)
-        // piles them up: at the cap the oldest sound effect is stopped instead.
+        // The original has no voice limit a script can hit; a guard against a script
+        // piling up voices: at the cap the oldest sound effect is stopped instead.
         if(voices_.size()>=256){
             auto oldest=std::find_if(voices_.begin(),voices_.end(),[](const Voice &v){return v.sound->type!=4;});
             if(oldest==voices_.end())throw std::runtime_error("audio voice limit reached");
             auto victim=oldest->sound;stop(victim);
         }
-#ifdef __EMSCRIPTEN__
-        th175_web_audio_play(s->web_id,repeats,s->type==4,s->volume,std::min(s->loop_begin,s->frame_count),std::min(s->loop_end,s->frame_count));
-#endif
         Voice voice;voice.sound=s;voice.repeats=repeats;voices_.push_back(voice);s->last_play=frames;
         if(s->type==4){bgm_position=0;bgm_loops=0;remember_bgm(s);}
     }
     std::vector<float> mix(size_t count){
-#ifdef __EMSCRIPTEN__
-        // AudioBufferSourceNode plays independently of expensive render frames.
-        for(auto &v:voices_)th175_web_audio_gain(v.sound->web_id,v.sound->volume);
-        voices_.erase(std::remove_if(voices_.begin(),voices_.end(),[](const Voice &v){return !th175_web_audio_playing(v.sound->web_id);}),voices_.end());
-        frames=(uint64_t)(th175_web_audio_clock()*48000);bgm_position=th175_web_audio_position();bgm_loops=th175_web_audio_loops();return {};
-#endif
         std::vector<float> out(count*2,0);
         for(auto &v:voices_){auto &s=*v.sound;size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
             for(size_t i=0;i<count;i++){

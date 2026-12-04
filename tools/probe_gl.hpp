@@ -1,12 +1,13 @@
-// Desktop OpenGL shader execution within SDL's OpenGL renderer context.
+// Shader execution within SDL's GLES 2 renderer, on a GLES 3 context: WebGL 2 in the
+// browser and a GLES 3.2 context on the desktop (eagler-touhou reconstruction.md asks for
+// SDL3 + GLES 3 everywhere; SDL's desktop OpenGL renderer only gives a legacy
+// compatibility context). TH175_GLES marks what the two share; __EMSCRIPTEN__ is left
+// for what WebGL 2 lacks (GLES 3.2's precise and fma).
 #ifndef TH175_PROBE_GL_HPP
 #define TH175_PROBE_GL_HPP
+#define TH175_GLES 1
 #include <SDL3/SDL.h>
-#ifdef __EMSCRIPTEN__
 #include <GLES3/gl3.h>
-#else
-#include <SDL3/SDL_opengl.h>
-#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -66,7 +67,7 @@ class ProbeGL {
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     struct State {
         ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
         const GLenum caps[4]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE};
 #else
         const GLenum caps[5]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE,GL_FRAMEBUFFER_SRGB};
@@ -77,7 +78,7 @@ class ProbeGL {
             g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
             g.GetIntegerv(GL_PACK_ALIGNMENT,&packalignment);g.GetIntegerv(GL_PACK_ROW_LENGTH,&packrow);g.GetIntegerv(GL_PACK_SKIP_ROWS,&packrows);g.GetIntegerv(GL_PACK_SKIP_PIXELS,&packpixels);g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
             for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.GetIntegerv(GL_TEXTURE_BINDING_2D,&texture[i]);
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
                 // WebGL2 queries sampler binding on the active texture unit;
                 // getIndexedParameter only accepts UBO/transform-feedback slots.
                 g.GetIntegerv(GL_SAMPLER_BINDING,&sampler[i]);
@@ -170,7 +171,7 @@ class ProbeGL {
                 if(FILE *out=fopen(path.c_str(),"wb")){uint32_t head[2]={(uint32_t)w,(uint32_t)h};fwrite(head,4,2,out);fwrite(level.data(),1,level.size(),out);fclose(out);}}
             if(w==1 && h==1)break;
             const int nw=std::max(w/2,1),nh=std::max(h/2,1);level=mip_level(level,w,h,nw,nh);w=nw;h=nh;
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
             TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
 #else
             TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
@@ -183,14 +184,14 @@ class ProbeGL {
         return true;
     }
     static GLuint texture(SDL_Texture *texture) {
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
         Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER,0);
 #else
         Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER,0);
 #endif
         SDL_PropertiesID props=SDL_GetTextureProperties(texture);
         if(id<=0)throw std::runtime_error("SDL texture has no OpenGL texture object; use a renderer-native format");
-#ifndef __EMSCRIPTEN__
+#ifndef TH175_GLES
         if(SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGL_TEXTURE_TARGET_NUMBER,0)!=GL_TEXTURE_2D || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_W_FLOAT,0)!=1 || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_H_FLOAT,0)!=1)throw std::runtime_error("shader texture requires normalized GL_TEXTURE_2D coordinates");
 #else
         if(SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_TARGET_NUMBER,GL_TEXTURE_2D)!=GL_TEXTURE_2D)throw std::runtime_error("WebGL requires a 2D texture");
@@ -253,7 +254,7 @@ public:
         void push_bits(uint32_t bits){float value;std::memcpy(&value,&bits,4);push(value);}
     };
     explicit ProbeGL(SDL_Renderer *renderer):renderer_(renderer),context_(SDL_GL_GetCurrentContext()) {
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
         if(std::string(SDL_GetRendererName(renderer))!="opengles2" || !context_)throw std::runtime_error("pixel shaders require WebGL2");
 #else
         if(std::string(SDL_GetRendererName(renderer))!="opengl" || !context_)throw std::runtime_error("pixel shaders require the desktop OpenGL renderer");
@@ -270,7 +271,7 @@ public:
         LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
 #undef LOAD
         GLint major=0,minor=0;GetIntegerv(GL_MAJOR_VERSION,&major);GetIntegerv(GL_MINOR_VERSION,&minor);
-#ifdef __EMSCRIPTEN__
+#ifdef TH175_GLES
         if(major<3)throw std::runtime_error("WebGL2 / GLES 3.0 is required for pixel shaders");
 #else
         if(major<3 || (major==3 && minor<3))throw std::runtime_error("OpenGL 3.3 is required for pixel shaders");
@@ -338,8 +339,8 @@ public:
     // sin(t*pi/4), the other function as sqrt(1 - s*s) by inversesqrt, then the octant's
     // swap and signs (the SPIR-V it emits for liquid0.fx, notes/28 round 15). Its error is
     // about 2e-4, so the liquid's refraction coordinate lands on the other side of a
-    // 1/256 filter step for whole rows. Desktop GL gets the same operations with `precise`
-    // and fma (GL_ARB_gpu_shader5), so the driver neither fuses nor rewrites them; WebGL 2
+    // 1/256 filter step for whole rows. The desktop's GLES 3.2 gets the same operations with
+    // `precise` and fma (core in ESSL 3.20), so the driver neither fuses nor rewrites them; WebGL 2
     // has neither and gets plain arithmetic.
     static std::string fxc_intrinsics(const std::string &fragment_in){
         std::string fragment=fragment_in;
@@ -449,9 +450,6 @@ public:
                 "highp vec4 th175_"+f+"(highp vec4 x){return vec4(th175_"+f+"(x.xy),th175_"+f+"(x.zw));}\n";
         }
         out.insert(main_at,definitions);
-#ifndef __EMSCRIPTEN__
-        if(trig && out.compare(0,9,"#version ")==0){size_t eol=out.find('\n');if(eol!=std::string::npos)out.insert(eol+1,"#extension GL_ARB_gpu_shader5 : require\n");}
-#endif
         return out;
     }
     std::unique_ptr<Shader> compile(const std::string &fragment_in) {
@@ -459,9 +457,16 @@ public:
         const std::string fragment=tie_lookups(fxc_intrinsics(fragment_in));
         const char *vertex="#version 330\nlayout(location=0) in vec2 vertex_position;layout(location=1) in vec2 vertex_uv;layout(location=2) in vec4 vertex_color;out vec4 input_color;out vec2 input_texcord;void main(){gl_Position=vec4(vertex_position,0,1);input_texcord=vertex_uv;input_color=vertex_color;}";
         std::string vertex_source=vertex,fragment_source=fragment;
+#ifdef TH175_GLES
+        // GLSL 3.30 sources (builtins, and the prepared game shaders on the desktop) become
+        // ESSL with highp defaults; the browser's game shaders are already ESSL. The desktop
+        // context is GLES 3.2, whose ESSL 3.20 has the precise and fma fxc_intrinsics uses.
 #ifdef __EMSCRIPTEN__
-        // Builtin shaders share their body; packaged game shaders are already ESSL.
-        auto essl=[](std::string &source){if(source.compare(0,12,"#version 330")==0)source.replace(0,12,"#version 300 es\nprecision highp float;\nprecision highp int;");};
+        const char *version="#version 300 es";
+#else
+        const char *version="#version 320 es";
+#endif
+        auto essl=[version](std::string &source){if(source.compare(0,12,"#version 330")==0)source.replace(0,12,std::string(version)+"\nprecision highp float;\nprecision highp int;");};
         essl(vertex_source);essl(fragment_source);
 #endif
         GLuint vs=stage(GL_VERTEX_SHADER,vertex_source),fs=0;

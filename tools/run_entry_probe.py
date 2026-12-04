@@ -59,7 +59,7 @@ def build(vendor, work, source, sdl_root=None, giflib=None, freetype=None):
         if not (freetype/'include/ft2build.h').is_file():raise ValueError('FreeType sources missing; run tools/prepare_freetype.py')
         flags += ['-DTH175_SDL','-I',str(freetype/'include')]
         link = ['-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3']
-        files += [source.with_name('probe_sdl.hpp'),source.with_name('probe_gl.hpp'),source.with_name('probe_gif.hpp'),source.with_name('probe_text.hpp'),source.with_name('probe_ripple.hpp'),source.with_name('probe_canvas.hpp'),source.with_name('probe_canvas_math.hpp'),source.with_name('probe_tilemap.hpp'),source.with_name('probe_tilemap_bindings.hpp'),source.with_name('probe_audio.hpp'),source.with_name('probe_audio_web.hpp'),library/'libSDL3.so']
+        files += [source.with_name('probe_sdl.hpp'),source.with_name('probe_gl.hpp'),source.with_name('probe_gif.hpp'),source.with_name('probe_text.hpp'),source.with_name('probe_ripple.hpp'),source.with_name('probe_canvas.hpp'),source.with_name('probe_canvas_math.hpp'),source.with_name('probe_tilemap.hpp'),source.with_name('probe_tilemap_bindings.hpp'),source.with_name('probe_audio.hpp'),library/'libSDL3.so']
         gif_units=[giflib/name for name in ('dgif_lib.c','gifalloc.c','gif_err.c','openbsd-reallocarray.c')]
         if any(not p.is_file() for p in gif_units):raise ValueError('GIFLIB sources missing; run tools/prepare_giflib.py')
         files += gif_units + sorted(giflib.glob('*.h'))
@@ -226,7 +226,7 @@ def main():
             command+=['--capture-frames',args.capture_frames,'--capture-dir',str(args.capture_dir.resolve())]
         env=os.environ.copy()
         if args.mode=='sdl':
-            env.setdefault('SDL_RENDER_DRIVER','opengl')
+            env.setdefault('SDL_RENDER_DRIVER','opengles2')  # SDL's GLES 2 renderer on a GLES 3.2 context (probe_gl.hpp)
             env['LD_LIBRARY_PATH']=str(args.sdl_root.resolve()/'usr/lib32')+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
             if args.headless:
                 env.update(SDL_VIDEO_DRIVER='dummy',SDL_AUDIO_DRIVER='dummy',SDL_RENDER_DRIVER='software')

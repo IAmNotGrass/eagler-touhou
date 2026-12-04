@@ -6,7 +6,6 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
 #include <emscripten.h>
-#include "probe_audio_web.hpp"
 #endif
 #include "probe_gif.hpp"
 #include "probe_gl.hpp"
@@ -119,16 +118,21 @@ public:
         emscripten_log(EM_LOG_CONSOLE,"WEB_INIT SDL");SDL_SetMainReady();
 #endif
         if(!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO))throw std::runtime_error(error("SDL_Init"));
-#ifdef __EMSCRIPTEN__
+        // SDL's GLES 2 renderer on a GLES 3 context (probe_gl.hpp): WebGL 2 in the browser,
+        // GLES 3.2 on the desktop.
         SDL_SetHint(SDL_HINT_RENDER_DRIVER,"opengles2");
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
+#ifdef __EMSCRIPTEN__
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+#else
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,2);
 #endif
         SDL_WindowFlags flags=visible?0:SDL_WINDOW_HIDDEN;
-#ifdef __EMSCRIPTEN__
-        // Keep the requested GLES 3.0 context: the GLES renderer otherwise
+        // Keep the requested GLES 3 context: the GLES renderer otherwise
         // recreates a plain window with its default GLES 2.0 attributes.
-        flags|=SDL_WINDOW_OPENGL;emscripten_log(EM_LOG_CONSOLE,"WEB_INIT WebGL2 window");
+        flags|=SDL_WINDOW_OPENGL;
+#ifdef __EMSCRIPTEN__
+        emscripten_log(EM_LOG_CONSOLE,"WEB_INIT WebGL2 window");
 #endif
         if(!SDL_CreateWindowAndRenderer("th175 Linux prototype",1280,720,flags,&window_,&renderer_))
             throw std::runtime_error(error("SDL_CreateWindowAndRenderer"));
@@ -144,9 +148,6 @@ public:
     }
     void volume(float value) {
         if(!SDL_SetAudioStreamGain(audio_,value))throw std::runtime_error(error("SDL_SetAudioStreamGain"));
-#ifdef __EMSCRIPTEN__
-        th175_web_audio_master(value);
-#endif
         printf("SDL master_volume=%g verified=%g\n",value,SDL_GetAudioStreamGain(audio_));
     }
     float volume() {return SDL_GetAudioStreamGain(audio_);}
