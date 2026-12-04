@@ -407,7 +407,98 @@ static void WINAPI draw_indexed_hook(void *ctx, UINT count, UINT start, int base
     if (draw_state == 1) draw_capture_after(ctx, 1, count, start, base);
 }
 
+/* ---- per-frame hashes (TH175REC_FRAME_HASHES, with the render sync): each presented
+ * back buffer, as frame-hashes.txt lines "<frame> <hash>": the logic frame whose
+ * commands the pass drew, and MurmurHash3 x86_32 with seeds 0 and 0x9747b28c (16 hex
+ * digits) over one u32 R | G << 8 | B << 16 per pixel, rows top to bottom. The host's
+ * --frame-hashes writes the same (tools/frame_hashes.py compares them). */
+static HANDLE hash_out = INVALID_HANDLE_VALUE;
+static void *hash_staging;
+static capture_tex_desc hash_desc;
+static unsigned hash_written, hash_failed;
+/* Reading mapped staging memory byte by byte runs at tens of MB/s when the driver
+ * maps it write-combined; 16-byte streaming loads (SSE4.1 MOVNTDQA) read it at GB/s. */
+typedef long long hash_v2di __attribute__((vector_size(16)));
+__attribute__((target("sse4.1"))) static void copy_mapped(BYTE *dst, const BYTE *src, SIZE_T n) {
+    SIZE_T i = 0;
+    if (!((SIZE_T)src & 15))
+        for (; i + 16 <= n; i += 16) {
+            hash_v2di v = __builtin_nontemporal_load((const hash_v2di *)(src + i));
+            __builtin_memcpy(dst + i, &v, 16);
+        }
+    for (; i < n; ++i) dst[i] = src[i];
+}
+static unsigned rotl32(unsigned x, int r) { return (x << r) | (x >> (32 - r)); }
+static unsigned fmix32(unsigned h) { h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; return h; }
+static void hash_back_buffer(void *chain, unsigned f) {
+    void *tex = NULL, *dev = NULL, *ctx = NULL;
+    capture_tex_desc desc;
+    capture_mapped m;
+    int ok = 0;
+    if (COM(chain, 9, long (WINAPI *)(void *, UINT, const capture_guid *, void **))(chain, 0, &IID_Texture2D, &tex) < 0 || !tex) goto done;
+    COM(tex, 10, void (WINAPI *)(void *, capture_tex_desc *))(tex, &desc);
+    COM(tex, 3, void (WINAPI *)(void *, void **))(tex, &dev);
+    if (!dev || desc.SampleCount > 1 || (desc.Format != 28 && desc.Format != 87)) goto done;   /* R8G8B8A8 / B8G8R8A8 UNORM */
+    COM(dev, 40, void (WINAPI *)(void *, void **))(dev, &ctx);
+    if (!ctx) goto done;
+    if (hash_staging && (hash_desc.Width != desc.Width || hash_desc.Height != desc.Height || hash_desc.Format != desc.Format)) { COM_RELEASE(hash_staging); hash_staging = NULL; }
+    if (!hash_staging) {
+        capture_tex_desc stage = desc;
+        stage.MipLevels = 1; stage.ArraySize = 1; stage.SampleCount = 1; stage.SampleQuality = 0;
+        stage.Usage = 3; stage.BindFlags = 0; stage.CPUAccessFlags = 0x20000; stage.MiscFlags = 0;
+        if (COM(dev, 5, long (WINAPI *)(void *, const capture_tex_desc *, const void *, void **))(dev, &stage, NULL, &hash_staging) < 0) { hash_staging = NULL; goto done; }
+        hash_desc = desc;
+    }
+    COM(ctx, 47, void (WINAPI *)(void *, void *, void *))(ctx, hash_staging, tex);   /* CopyResource */
+    if (COM(ctx, 14, long (WINAPI *)(void *, void *, UINT, UINT, UINT, capture_mapped *))(ctx, hash_staging, 0, 1, 0, &m) < 0) goto done;
+    {
+        /* Mapped staging memory may be uncached: copy it out in rows first. */
+        SIZE_T row_bytes = (SIZE_T)desc.Width * 4, need = row_bytes * desc.Height;
+        static BYTE *pixels; static SIZE_T pixels_cap;
+        if (pixels_cap < need) {
+            if (pixels) VirtualFree(pixels, 0, MEM_RELEASE);
+            pixels = VirtualAlloc(NULL, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            pixels_cap = pixels ? need : 0;
+        }
+        if (!pixels) { COM(ctx, 15, void (WINAPI *)(void *, void *, UINT))(ctx, hash_staging, 0); goto done; }
+        for (UINT y = 0; y < desc.Height; ++y) copy_mapped(pixels + y * row_bytes, (const BYTE *)m.pData + (SIZE_T)y * m.RowPitch, row_bytes);
+        COM(ctx, 15, void (WINAPI *)(void *, void *, UINT))(ctx, hash_staging, 0);
+        unsigned h1 = 0, h2 = 0x9747b28cu, len = 0;
+        int bgr = desc.Format == 87;
+        for (UINT y = 0; y < desc.Height; ++y) {
+            const BYTE *row = pixels + y * row_bytes;
+            for (UINT x = 0; x < desc.Width; ++x, row += 4) {
+                unsigned k = bgr ? (unsigned)row[2] | (unsigned)row[1] << 8 | (unsigned)row[0] << 16
+                                 : (unsigned)row[0] | (unsigned)row[1] << 8 | (unsigned)row[2] << 16;
+                k *= 0xcc9e2d51u; k = rotl32(k, 15); k *= 0x1b873593u;
+                h1 ^= k; h1 = rotl32(h1, 13); h1 = h1 * 5 + 0xe6546b64u;
+                h2 ^= k; h2 = rotl32(h2, 13); h2 = h2 * 5 + 0xe6546b64u;
+                len += 4;
+            }
+        }
+        h1 = fmix32(h1 ^ len); h2 = fmix32(h2 ^ len);
+        if (hash_out == INVALID_HANDLE_VALUE) {
+            static const WCHAR leaf[] = {'f', 'r', 'a', 'm', 'e', '-', 'h', 'a', 's', 'h', 'e', 's', '.', 't', 'x', 't', 0};
+            hash_out = open_out(leaf);
+        }
+        char line[48]; DWORD w;
+        unsigned n = fmt(line, sizeof line, "%u %08x%08x\n", f, h1, h2);
+        ok = hash_out != INVALID_HANDLE_VALUE && WriteFile(hash_out, line, n, &w, NULL);
+    }
+done:
+    if (ok) ++hash_written;
+    else if (!hash_failed++) logm("frame hashes: frame %u failed\n", f, 0, 0, 0);
+    COM_RELEASE(ctx); COM_RELEASE(dev); COM_RELEASE(tex);
+}
+
 static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
+    thread_log("Present", pass_frame);
+    unsigned pass = pass_frame;
+    if (render_sync) {
+        if (frame_hashes && pass) hash_back_buffer(chain, pass);
+        /* Faster playback presents without waiting for the display. */
+        if (speed > 1) sync = 0;
+    }
     if (draw_state == 1) {
         WCHAR leaf[40]; void *tex = NULL; capture_tex_desc desc;
         capture_draw_leaf(leaf, draw_pass_frame, ~0u);
@@ -426,7 +517,12 @@ static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
         capture_last = frame;
         capture_back_buffer(chain, frame);
     }
-    return capture_present_real(chain, sync, flags);
+    long r = capture_present_real(chain, sync, flags);
+    thread_log("Present-returned", (unsigned)r);
+    /* The render thread finishes its pass once Present has returned (it then lets the
+     * logic thread wake it for the next one); the logic clock is released only now. */
+    if (render_sync && pass > presented_frame) presented_frame = pass;
+    return r;
 }
 
 static long WINAPI hk_D3D11CreateDeviceAndSwapChain(void *adapter, int driver, HMODULE soft, UINT flags, const int *levels, UINT nlevels,

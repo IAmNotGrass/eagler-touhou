@@ -220,8 +220,12 @@ inline const std::array<SQFUNCTION, 2048> &trampolines() {
     return table;
 }
 
+// A recorded value replaces the native's result; 'k' (a replay's "keep the
+// game's own result") leaves it, 'n' is null.
 inline void push_override(HSQUIRRELVM v, char type, unsigned bits) {
+    if (type == 'k') return;
     sq_pop(v, 1);
+    if (type == 'n') { sq_pushnull(v); return; }
     if (type == 'f') { SQFloat f; memcpy(&f, &bits, 4); sq_pushfloat(v, f); }
     else if (type == 'b') sq_pushbool(v, bits != 0);
     else sq_pushinteger(v, (SQInteger)bits);
@@ -251,7 +255,7 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
         auto found = s.streams.find(rule.name);
         if (found != s.streams.end() && found->second.cursor < found->second.bits.size()) {
             Stream &st = found->second;
-            if (rule.type == 'b' || rule.type == 'i') {
+            if ((rule.type == 'b' || rule.type == 'i') && st.types[st.cursor] != 'k' && st.types[st.cursor] != 'n') {
                 SQInteger mine = 0; SQBool b = SQFalse;
                 if (sq_gettype(v, -1) == OT_BOOL) { sq_getbool(v, -1, &b); mine = b ? 1 : 0; } else sq_getinteger(v, -1, &mine);
                 auto &sh = s.shadow[rule.name]; ++sh.calls;
@@ -374,7 +378,7 @@ inline void begin_frame() {
     }
     if (!s.on) return;
     u8(TAG_FRAME); u32(s.frame);
-    if (s.frame % 600 == 0) { flush(); fflush(s.out); }
+    if (s.frame % 600 == 0) { flush(); if (s.out) fflush(s.out); }
 }
 
 inline unsigned key_code(const std::string &k) {

@@ -92,6 +92,13 @@ def main():
     ap.add_argument('--dinput-log', action='store_true', help='log every DirectInput call input.avs makes to recorder.log (use with --pins bf so controllers are visible)')
     ap.add_argument('--capture', metavar='FRAMES',
                     help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
+    ap.add_argument('--render-sync', action='store_true',
+                    help='replays and input scripts: start each logic frame only after the previous frame was drawn and presented, '
+                         'so every frame has exactly its own picture (notes/28)')
+    ap.add_argument('--frame-hashes', action='store_true',
+                    help='with --render-sync: write frame-hashes.txt, a hash of every presented frame (tools/frame_hashes.py)')
+    ap.add_argument('--thread-log', metavar='FROM,TO',
+                    help='log the thread entering each avs_* export and Present in frames FROM..TO (recorder.log "tl" lines)')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
                          '(the game then runs but never presents a frame on this machine)')
@@ -128,6 +135,12 @@ def main():
         env['TH175REC_VSPACE_WATCH'] = args.vspace_watch
     if args.dinput_log:
         env['TH175REC_DINPUT_LOG'] = '1'
+    if args.thread_log:
+        env['TH175REC_THREAD_LOG'] = args.thread_log
+    if args.render_sync or args.frame_hashes:
+        env['TH175REC_RENDER_SYNC'] = '1'
+    if args.frame_hashes:
+        env['TH175REC_FRAME_HASHES'] = '1'
     if args.capture:
         env['TH175REC_CAPTURE'] = args.capture
     if args.capture_draws:

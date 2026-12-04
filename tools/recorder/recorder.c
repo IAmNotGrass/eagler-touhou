@@ -1295,9 +1295,38 @@ static void finish(void);
 static void playback_controls(void);
 static int capture_near(unsigned f);
 static unsigned speed, speed_want;
+
+/* Render sync (TH175REC_RENDER_SYNC, replays and input scripts): the logic thread
+ * starts frame f + 1 only after the render pass that drew frame f's commands has
+ * been presented. Without it the render thread draws whatever was published last
+ * and the logic thread may be frames ahead; textures it updates directly
+ * (dynamictexture ripples) then show a later state than the commands (notes/28).
+ *
+ * game.exe's AVS::GameLoop (00417b80) runs the logic frames from a 60 fps timer on
+ * the logic thread (00417e30) while holding the loop's mutex; after the frames that
+ * were due it wakes the render thread (00418250), which takes the same mutex for
+ * avs_pre_render, then renders and presents outside it. Blocking the logic thread
+ * anywhere in that loop would block the render pass too. Instead the logic thread's
+ * clock (timeGetTime, already virtual for replays) stands still from
+ * avs_post_interactive until the pass of that frame reaches Present: no further
+ * frame falls due, the loop keeps releasing the mutex, and the render pass runs.
+ * The clock then resumes from where it stopped, so the engine never falls behind
+ * and never skips a pass. TH175REC_FRAME_HASHES adds a hash of every presented
+ * frame (frame_capture.h). */
+static int render_sync, frame_hashes;
+static volatile unsigned logic_ended;      /* frame whose avs_post_interactive has been entered */
+static volatile unsigned pass_frame;       /* frame drawn by the current pass (set at avs_pre_render) */
+static volatile unsigned presented_frame;  /* last frame whose pass reached Present */
+static unsigned render_sync_missed, render_sync_waits;
+static volatile int pass_seen;              /* a render pass has started: the renderer runs */
+static DWORD frame_start_virtual;           /* the logic clock when the current frame started */
+
+static DWORD render_sync_now(void);
+static void thread_log(const char *what, unsigned idx);
 static void frame_tick(void) {
     if (!vm_thread) vm_thread = GetCurrentThreadId();
     playback_controls();
+    if (render_sync) frame_start_virtual = render_sync_now();
     speed = speed_want > 1 && capture_near(frame + 1) ? 1 : speed_want;
     ++frame;
     if (tracing) {
@@ -1318,12 +1347,29 @@ static void frame_tick(void) {
     if (liquid_from) liquid_snapshot(frame);
 }
 
-typedef struct { void *orig; unsigned idx; unsigned is_frame; } export_hook;
+typedef struct { void *orig; unsigned idx; unsigned is_frame; const char *name; unsigned kind; } export_hook;
+enum { EXPORT_LOGIC_END = 1, EXPORT_RENDER_BEGIN = 2 };
 static export_hook exports[256];
 static unsigned nexports;
 
+/* TH175REC_THREAD_LOG=FROM,TO: the thread entering each avs_* export and the swap
+ * chain's Present in frames FROM..TO, in order (recorder.log "tl" lines). */
+static unsigned thread_log_from, thread_log_to;
+static volatile LONG thread_log_seq;
+static void thread_log(const char *what, unsigned idx) {
+    if (!thread_log_from || frame < thread_log_from || frame > thread_log_to) return;
+    char line[200]; DWORD w;
+    unsigned ms = GetTickCount();   /* the DLL's own import: not the wrapped one */
+    unsigned n = fmt(line, sizeof line, "tl %u f%u t%u %s %u @%u\n", (unsigned)__atomic_add_fetch(&thread_log_seq, 1, __ATOMIC_SEQ_CST), frame,
+                     (unsigned)GetCurrentThreadId(), what, idx, ms);
+    if (log_h != INVALID_HANDLE_VALUE) WriteFile(log_h, line, n, &w, NULL);
+}
+
 __attribute__((used)) void __cdecl export_pre(export_hook *e) {
     if (e->is_frame) frame_tick();
+    if (e->kind == EXPORT_LOGIC_END) logic_ended = frame;
+    else if (e->kind == EXPORT_RENDER_BEGIN) { pass_frame = logic_ended; if (logic_ended) pass_seen = 1; }
+    thread_log(e->name, e->idx);
     if (e->idx == vspace_interactive_idx) vspace_pending();
     if (!tracing) return;
     EnterCriticalSection(&lock);
@@ -1376,7 +1422,8 @@ static void hook_exports(int m) {
             sq_init_orig = orig; target = (void *)sq_init_wrap;
         } else {
             export_hook *e = &exports[nexports];
-            e->orig = orig; e->idx = nexports;
+            e->orig = orig; e->idx = nexports; e->name = name;
+            e->kind = str_eq(name, "avs_post_interactive") ? EXPORT_LOGIC_END : str_eq(name, "avs_pre_render") ? EXPORT_RENDER_BEGIN : 0;
             e->is_frame = is_sq && str_eq(name, "avs_pre_interactive");
             if (str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
                 if (*slot == 0x1660 && vspace_install(base)) { if (vspace_log) vspace_interactive_idx = nexports; }
@@ -1485,9 +1532,81 @@ static DWORD virtual_time(DWORD now) {
     }
     return tgt_virtual_base + (now - tgt_real_base) * speed_set;
 }
+/* The logic thread's clock under the render sync. It advances only by the real time
+ * between two reads (times --speed) from the last value it gave, so a hold (it does
+ * not advance) never makes it jump afterwards. While a frame's logic runs it stays
+ * within 17 ms of the frame's start, so a slow frame (loading) leaves no later frame
+ * overdue. Between frames it moves at most 12 ms per read: the frame timer polls it,
+ * and a step shorter than a frame (16.7 ms) can pass a due time but never two, even
+ * when a wake-up comes late (at --speed 8 two real milliseconds are a whole frame) or
+ * the timer waits several frames (after its catch-up limit, 00419910). */
+#define RENDER_SYNC_TICK_CAP_MS 17u
+#define RENDER_SYNC_STEP_MS 12u
+#define RENDER_SYNC_TIMEOUT_MS 1000u
+#define RENDER_SYNC_STARTUP_MS 100u
+static DWORD lc_value, lc_real;   /* last value given, and the real time of that read */
+static int lc_started;
+static unsigned render_sync_startup;   /* frames held before the first pass, not presented */
+static unsigned held_frame;       /* frame the logic clock stands still after (0: running) */
+static unsigned released_frame;   /* last frame held (not held again after a timeout) */
+static DWORD held_since;
+static DWORD logic_clock(DWORD now, int advance) {
+    if (!lc_started) { lc_value = virtual_time(now); lc_real = now; lc_started = 1; return lc_value; }
+    DWORD elapsed = now - lc_real;
+    lc_real = now;
+    if (advance && (int)elapsed > 0) {
+        DWORD step = elapsed * (speed ? speed : 1), v;
+        if (frame && logic_ended == frame) v = lc_value + (step > RENDER_SYNC_STEP_MS ? RENDER_SYNC_STEP_MS : step);
+        else {
+            v = lc_value + step;
+            if (frame_start_virtual && (int)(v - frame_start_virtual) > (int)RENDER_SYNC_TICK_CAP_MS)
+                v = frame_start_virtual + RENDER_SYNC_TICK_CAP_MS;
+        }
+        if ((int)(v - lc_value) > 0) lc_value = v;
+    }
+    return lc_value;
+}
+/* Stands still after a frame's logic until its pass is presented. */
+static DWORD render_sync_clock(DWORD now) {
+    /* Frames that were already due ran past a hold (the startup's loading frames,
+     * which the frame timer runs back to back): hold the latest one instead. */
+    if (held_frame && logic_ended == frame && frame > held_frame) {
+        thread_log("overtaken", held_frame);
+        held_frame = 0;
+    }
+    if (held_frame) {
+        /* Before the renderer has started a pass (loading) nothing will be presented;
+         * the short hold only keeps the clock from running ahead of the frames. */
+        int timed_out = now - held_since > (pass_seen ? RENDER_SYNC_TIMEOUT_MS : RENDER_SYNC_STARTUP_MS);
+        if (presented_frame < held_frame && !timed_out) return logic_clock(now, 0);
+        if (presented_frame < held_frame && !pass_seen) ++render_sync_startup;
+        else if (presented_frame < held_frame && render_sync_missed++ < 20)
+            logm("render sync: frame %u not presented within %u ms (last presented %u)\n", held_frame, RENDER_SYNC_TIMEOUT_MS, presented_frame, 0);
+        thread_log("release", presented_frame);
+        logic_clock(now, 0);   /* the held time does not count */
+        released_frame = held_frame; held_frame = 0;
+    }
+    if (frame && logic_ended == frame && presented_frame < frame && released_frame != frame) {
+        held_frame = frame; held_since = now;
+        ++render_sync_waits;
+        DWORD v = logic_clock(now, 0);
+        thread_log("hold", v);
+        return v;
+    }
+    return logic_clock(now, 1);
+}
+
+static DWORD render_sync_now(void) {
+    return real[F_TGT] ? logic_clock(((DWORD (WINAPI *)(void))real[F_TGT])(), !held_frame) : 0;
+}
+
 static DWORD WINAPI hk_TGT(void) {
     DWORD now = ((DWORD (WINAPI *)(void))real[F_TGT])(), r = now;
-    if (synthetic && vm_thread && GetCurrentThreadId() == vm_thread) r = virtual_time(now);
+    if (synthetic && vm_thread && GetCurrentThreadId() == vm_thread) {
+        if (render_sync) {
+            r = render_sync_clock(now);
+        } else r = virtual_time(now);
+    }
     t_time(F_TGT, __builtin_return_address(0), r);
     return r;
 }
@@ -1812,7 +1931,7 @@ static const struct { const char *dll, *name; unsigned f; void *hook; int need; 
 #define NWRAPPED (sizeof wrapped / sizeof wrapped[0])
 static int wrap_wanted(unsigned i) {
     return wrapped[i].need == 0 || (wrapped[i].need == 1 && save_dir[0]) || (wrapped[i].need == 2 && (pins & PIN_NODINPUT))
-        || (wrapped[i].need == 3 && (capture_count || draw_capture_frame));
+        || (wrapped[i].need == 3 && (capture_count || draw_capture_frame || thread_log_from || render_sync));
 }
 
 /* ---------------------------------------------------------------- mapper hooks */
@@ -1960,6 +2079,10 @@ static void finish_impl(int take_lock) {
         logm("finish: DirectInput device %u calls: Acquire %u, Poll %u, GetDeviceState %u\n", d, di_calls[d][7], di_calls[d][25], di_calls[d][9]);
     if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
                                 liquid_frame_barriers, liquid_extra_barriers, 0, 0);
+    if (render_sync) logm("render sync: last presented frame %u, %u waits, %u timed out (%u before the first pass)\n",
+                          presented_frame, render_sync_waits, render_sync_missed, render_sync_startup);
+    if (render_sync) logm("render sync: %u frame hashes\n", hash_written, 0, 0, 0);
+    if (hash_out != INVALID_HANDLE_VALUE) CloseHandle(hash_out);
     logm("finish: %u resource loads run inline, %u save file redirects\n", sync_loads, redirects, 0, 0);
     for (int i = 0; i < nmods && i < 64; ++i) {
         if (pool_submits[i]) logs("finish: kernel pool tasks from %s: %u\n", mods[i].name, pool_submits[i], 0);
@@ -2000,6 +2123,18 @@ static void init(void) {
     pins = env_uint("TH175REC_PINS", 16, PIN_DEFAULT);
     if (env_uint("TH175REC_SETTLE", 10, 1) == 0) pins &= ~(PIN_LOADS | PIN_CLOCK | PIN_FPS | PIN_RANDOM | PIN_GLOBALS | PIN_AUDIO);
     stop_frame = env_uint("TH175REC_FRAMES", 10, 0);
+    render_sync = env_uint("TH175REC_RENDER_SYNC", 10, 0) != 0;
+    frame_hashes = render_sync && env_uint("TH175REC_FRAME_HASHES", 10, 0) != 0;
+    {
+        char spec[40]; DWORD n = GetEnvironmentVariableA("TH175REC_THREAD_LOG", spec, sizeof spec);
+        if (n && n < sizeof spec) {
+            const char *q = spec;
+            while (*q >= '0' && *q <= '9') thread_log_from = thread_log_from * 10 + (unsigned)(*q++ - '0');
+            if (*q == ',') ++q;
+            while (*q >= '0' && *q <= '9') thread_log_to = thread_log_to * 10 + (unsigned)(*q++ - '0');
+            if (thread_log_to < thread_log_from) thread_log_to = thread_log_from;
+        }
+    }
     liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
     liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;

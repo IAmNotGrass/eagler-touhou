@@ -190,6 +190,10 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 
 构建可复现（lld `/Brepro`）：两次构建的 exe 和 dll 逐字节相同，玩家下载可以和自己构建的结果对照。exe 29,184 字节，dll 107,520 字节，zip 67,848 字节。
 
+## 在移植版上直接播放（2026-12-04）
+
+宿主 `python3 -I tools/run_entry_probe.py --play 录像.th175r` 直接读录像（`tools/probe_replay.hpp`），与 th175rec.exe 拖入录像相同：核对游戏版本，起始存档写到 `<user-data>/playback/`，按键、手柄、DirectInput、结果流和 `VBND` 实体边界按回放规则送回，不再先用 `replay-input`、`replay-vspace` 转换。11 份 Windows 原版录像直接播放与原版逐条一致（第 30 篇）。
+
 ## 边界与下一步
 
 - **Steam Input 不录。** 键盘、XInput 和 DirectInput 手柄都录（DirectInput 见下）；`--steam` 录的录像会标记出来。

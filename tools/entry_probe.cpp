@@ -7,6 +7,7 @@
 // CGS updates existing slots directly in the original, outside the traced API.
 #include "probe_cgs.hpp"
 #include "probe_trace.hpp"
+#include "probe_replay.hpp"
 #include <algorithm>
 #include <random>
 #include <cerrno>
@@ -2403,7 +2404,17 @@ static void browser_frame(void *argument){
 int main(int argc,char **argv) {
     if(argc<2){fprintf(stderr,"usage: entry_probe mount.tsv [entry] [--bare|--metadata|--sdl]\n");return 2;}
     if(sizeof(SQInteger)!=4 || sizeof(SQFloat)!=4 || sizeof(SQChar)!=1)return 2;
+    // --play REPLAY: a replay of the original (.th175r), played as th175rec.exe plays it
+    // (probe_replay.hpp). It runs in the oracle configuration, with or without --trace.
+    const char *play_path=nullptr;
+    for(int i=3;i+1<argc;++i)if(!strcmp(argv[i],"--play"))play_path=argv[i+1];
+    if(play_path){
+        for(int i=3;i<argc;++i)if(!strcmp(argv[i],"--replay")||!strcmp(argv[i],"--vspace-memory")){fprintf(stderr,"--play replaces %s\n",argv[i]);return 2;}
+        std::string error;
+        if(!th175_replay::load(play_path,error)){fprintf(stderr,"REPLAY_ERROR %s: %s\n",play_path,error.c_str());return 2;}
+    }
     if(!th175_trace::configure(argc,argv)){th175_trace::finish();return 1;}
+    if(play_path)th175_trace::state().on=true;   // traced natives (pins, streams) without a trace file
     std::unique_ptr<Host> owned_host(new Host);Host &h=*owned_host;std::ifstream mounts(argv[1]);if(!mounts)return 2;
     std::string line;
     while(std::getline(mounts,line)) {
@@ -2424,6 +2435,7 @@ int main(int argc,char **argv) {
     std::vector<std::array<unsigned,3>> capture_ranges;
     auto capture_wanted=[&](unsigned f){for(auto &r:capture_ranges)if(f>=r[0]&&f<=r[1]&&(f-r[0])%r[2]==0)return true;return false;};
     unsigned frame_limit=0,capture_frame=0;std::string trace_prefix;std::vector<unsigned> trace_frames;
+    FILE *frame_hashes=nullptr;
     for(int i=3;i<argc;++i) {
         std::string option=argv[i];
         if(option=="--bare")bare=true;
@@ -2447,6 +2459,11 @@ int main(int argc,char **argv) {
                 if(comma>at)trace_frames.push_back((unsigned)std::stoul(list.substr(at,comma-at)));at=comma+1;}}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
         else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
+        // --frame-hashes FILE: "<frame> <hash>" for every rendered frame, the frame being the
+        // trace frame whose commands it drew (rendered frame - 1), as the recorder's
+        // --frame-hashes under --render-sync writes them (tools/frame_hashes.py).
+        else if(option=="--frame-hashes" && i+1<argc){frame_hashes=fopen(argv[++i],"w");
+            if(!frame_hashes){fprintf(stderr,"cannot write %s\n",argv[i]);close_vm(v);return 2;}}
 #ifdef TH175_SDL
         else if(option=="--autoplay" && i+1<argc)h.autoplay_path=argv[++i];
         else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");th175_trace::state().live_spectrum=true;
@@ -2474,6 +2491,7 @@ int main(int argc,char **argv) {
         else if(option=="--backend-test" && i+2<argc){selftest_png=argv[++i];selftest_wav=argv[++i];}
         else if(option=="--user-data" && i+1<argc)h.user_data=argv[++i];
         else if((option=="--trace" || option=="--replay") && i+1<argc)++i;   // handled by th175_trace::configure
+        else if(option=="--play" && i+1<argc){++i;startup=true;}            // loaded before the VM exists
         else if(option=="--no-liquid-streams")th175_trace::state().use_liquid_streams=false;
         else if(option=="--vspace-memory" && i+1<argc){
             // Recorder vspace-memory.bin: bounds the original's new entities started with.
@@ -2487,6 +2505,35 @@ int main(int argc,char **argv) {
         else if(option=="--liquid-diagnostic" && i+2<argc){h.liquid_diagnostic=fopen(argv[++i],"wb");h.liquid_diagnostic_from=(unsigned)std::stoul(argv[++i]);
             if(!h.liquid_diagnostic){fprintf(stderr,"cannot write liquid diagnostic\n");close_vm(v);return 2;}fwrite("THLIQ001",8,1,h.liquid_diagnostic);}
         else {fprintf(stderr,"unknown option: %s\n",argv[i]);close_vm(v);return 2;}
+    }
+    if(play_path){
+        const auto &rp=th175_replay::loaded();auto &tr=th175_trace::state();
+        if(!frame_limit)frame_limit=rp.frames;
+        // New entities start with the bounds they had in the original (notes/24, VBND).
+        if(rp.has_vbnd){
+            for(const auto &b:rp.vbnd)h.space.seeds.push_back({b.frame,{{b.bounds[0],b.bounds[1],b.bounds[2],b.bounds[3]}}});
+            h.space.current_frame=[]{return (uint32_t)th175_trace::state().frame;};
+        }
+        // The starting saves go to <user-data>/playback, as the replay mod's replays\playback\:
+        // the player's own saves are never read or written.
+        if(h.user_data.empty()){fprintf(stderr,"--play needs --user-data\n");close_vm(v);return 2;}
+        std::string playback=h.user_data+"/playback";
+        if(mkdir(playback.c_str(),0700)!=0 && errno!=EEXIST){fprintf(stderr,"cannot create %s\n",playback.c_str());close_vm(v);return 2;}
+        try{
+            for(const auto &sv:rp.saves){
+                if(sv.name.find('/')!=std::string::npos||sv.name.find('\\')!=std::string::npos||sv.name.empty()||sv.name[0]=='.')throw std::runtime_error("invalid save name "+sv.name);
+                std::string path=playback+"/"+sv.name;
+                if(unlink(path.c_str())!=0 && errno!=ENOENT)throw std::runtime_error("cannot clear "+path);
+                if(!sv.absent)write_save_file(playback,sv.name,sv.data);
+            }
+        }catch(const std::exception &e){fprintf(stderr,"REPLAY_ERROR %s\n",e.what());close_vm(v);return 2;}
+        h.user_data=playback;
+        size_t pad_frames=0;for(const auto &f:tr.pad_frames)pad_frames+=f.size();
+        unsigned long long values=0;for(const auto &st:tr.streams)values+=st.second.bits.size();
+        printf("REPLAY %s format=%u recorder=%u frames=%u pins=%#x flags=%#x keys=%zu exact_keys=%u pad_frames=%zu controllers=%zu streams=%zu values=%llu bounds=%zu sync=%zu playing=%u\n",
+            play_path,rp.format,rp.recorder,rp.frames,rp.pins,rp.flags,tr.keys.size(),tr.key_queries.total,pad_frames,tr.di_devices.size(),tr.streams.size(),values,rp.vbnd.size(),rp.sync.size(),frame_limit);
+        for(const auto &g:rp.game)printf("REPLAY_GAME %s %llu %s\n",g.name.c_str(),(unsigned long long)g.size,th175_replay::hex(g.sha256,32).c_str());
+        fflush(stdout);
     }
 #ifdef __EMSCRIPTEN__
     if(oracle_script_only && (!startup || !frame_limit || !sdl || !th175_trace::state().on || !th175_trace::state().replay)){
@@ -2611,6 +2658,7 @@ int main(int argc,char **argv) {
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
+                if(frame_hashes && rendered_frames>1)fprintf(frame_hashes,"%u %s\n",rendered_frames-1,h.sdl->frame_hash().c_str());
                 if(!capture_dir.empty() && capture_wanted(rendered_frames)){
                     char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered_frames);h.sdl->capture(capture_dir+leaf);
                 }
@@ -2655,5 +2703,6 @@ int main(int argc,char **argv) {
     bool finished_frames=false;
 #endif
     th175_trace::finish();
+    if(frame_hashes)fclose(frame_hashes);
     close_vm(v);return SQ_FAILED(result)?1:suspended && !finished_frames?3:0;
 }

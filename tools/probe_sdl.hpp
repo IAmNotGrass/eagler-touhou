@@ -119,18 +119,22 @@ public:
 #endif
         if(!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO))throw std::runtime_error(error("SDL_Init"));
         // SDL's GLES 2 renderer on a GLES 3 context (probe_gl.hpp): WebGL 2 in the browser,
-        // GLES 3.2 on the desktop.
+        // GLES 3.2 on the desktop. SDL_RENDER_DRIVER in the environment still wins (the
+        // headless checks use SDL's software renderer with the dummy video driver).
         SDL_SetHint(SDL_HINT_RENDER_DRIVER,"opengles2");
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
-#ifdef __EMSCRIPTEN__
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
-#else
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,2);
-#endif
         SDL_WindowFlags flags=visible?0:SDL_WINDOW_HIDDEN;
-        // Keep the requested GLES 3 context: the GLES renderer otherwise
-        // recreates a plain window with its default GLES 2.0 attributes.
-        flags|=SDL_WINDOW_OPENGL;
+        const char *driver=SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+        if(driver && !strcmp(driver,"opengles2")){
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
+#ifdef __EMSCRIPTEN__
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+#else
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,2);
+#endif
+            // Keep the requested GLES 3 context: the GLES renderer otherwise
+            // recreates a plain window with its default GLES 2.0 attributes.
+            flags|=SDL_WINDOW_OPENGL;
+        }
 #ifdef __EMSCRIPTEN__
         emscripten_log(EM_LOG_CONSOLE,"WEB_INIT WebGL2 window");
 #endif
@@ -244,6 +248,34 @@ public:
         bool bmp=path.size()>=4 && path.substr(path.size()-4)==".bmp";
         bool ok=bmp?SDL_SaveBMP(surface,path.c_str()):SDL_SavePNG(surface,path.c_str());SDL_DestroySurface(surface);
         if(!ok)throw std::runtime_error(error("SDL_SavePNG"));
+    }
+    // The picture as the recorder's frame-hashes.txt hashes it (frame_capture.h):
+    // MurmurHash3 x86_32 with seeds 0 and 0x9747b28c over one u32 R | G << 8 | B << 16
+    // per pixel, rows top to bottom; 16 hex digits.
+    std::string frame_hash() {
+        SDL_Surface *surface=SDL_RenderReadPixels(renderer_,nullptr);
+        if(!surface)throw std::runtime_error(error("SDL_RenderReadPixels"));
+        if(surface->format!=SDL_PIXELFORMAT_RGBA32){
+            SDL_Surface *rgba=SDL_ConvertSurface(surface,SDL_PIXELFORMAT_RGBA32);SDL_DestroySurface(surface);
+            if(!rgba)throw std::runtime_error(error("SDL_ConvertSurface"));
+            surface=rgba;
+        }
+        auto rotl=[](Uint32 x,int r){return (x<<r)|(x>>(32-r));};
+        auto fmix=[](Uint32 h){h^=h>>16;h*=0x85ebca6bu;h^=h>>13;h*=0xc2b2ae35u;h^=h>>16;return h;};
+        Uint32 h1=0,h2=0x9747b28cu,len=0;
+        for(int y=0;y<surface->h;++y){
+            const Uint8 *row=(const Uint8 *)surface->pixels+(size_t)y*surface->pitch;
+            for(int x=0;x<surface->w;++x,row+=4){
+                Uint32 k=(Uint32)row[0]|(Uint32)row[1]<<8|(Uint32)row[2]<<16;
+                k*=0xcc9e2d51u;k=rotl(k,15);k*=0x1b873593u;
+                h1^=k;h1=rotl(h1,13);h1=h1*5+0xe6546b64u;
+                h2^=k;h2=rotl(h2,13);h2=h2*5+0xe6546b64u;
+                len+=4;
+            }
+        }
+        SDL_DestroySurface(surface);
+        char out[17];snprintf(out,sizeof out,"%08x%08x",fmix(h1^len),fmix(h2^len));
+        return out;
     }
     void verify_test_pixels() {
         SDL_Surface *surface=SDL_RenderReadPixels(renderer_,nullptr);
