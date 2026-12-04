@@ -61,9 +61,13 @@ class ProbeGL {
     GL_FN(void,PixelStorei,(GLenum,GLint))
     GL_FN(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
     GL_FN(void,TexImage2D,(GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*))
+#ifndef __EMSCRIPTEN__
+    GL_FN(void*,MapBufferRange,(GLenum,GLintptr,GLsizeiptr,GLbitfield)) GL_FN(GLboolean,UnmapBuffer,(GLenum))
+#endif
 #undef GL_FN
     SDL_Renderer *renderer_;SDL_GLContext context_;
     GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0,default_mip_sampler_=0;
+    GLuint pack_[2]={};int pack_frame_[2]={-1,-1},pack_w_[2]={},pack_h_[2]={};
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     struct State {
         ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
@@ -269,6 +273,9 @@ public:
         LOAD(TexImage2D) LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
         LOAD(GenSamplers) LOAD(SamplerParameteri) LOAD(BindSampler) LOAD(DeleteSamplers) LOAD(ActiveTexture) LOAD(BindTexture) LOAD(GetIntegeri_v)
         LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
+#ifndef __EMSCRIPTEN__
+        LOAD(MapBufferRange) LOAD(UnmapBuffer)
+#endif
 #undef LOAD
         GLint major=0,minor=0;GetIntegerv(GL_MAJOR_VERSION,&major);GetIntegerv(GL_MINOR_VERSION,&minor);
 #ifdef TH175_GLES
@@ -293,18 +300,69 @@ public:
         SamplerParameteri(default_mip_sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(default_mip_sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         printf("GL shader backend version=%s\n",GetString(GL_VERSION));
     }
-    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(default_mip_sampler_)DeleteSamplers(1,&default_mip_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);}
+    ~ProbeGL(){if(zero_)SDL_DestroyTexture(zero_);if(sampler_)DeleteSamplers(1,&sampler_);if(default_sampler_)DeleteSamplers(1,&default_sampler_);if(default_mip_sampler_)DeleteSamplers(1,&default_mip_sampler_);if(fbo_)DeleteFramebuffers(1,&fbo_);if(ubo_)DeleteBuffers(1,&ubo_);if(vbo_)DeleteBuffers(1,&vbo_);if(vao_)DeleteVertexArrays(1,&vao_);if(pack_[0])DeleteBuffers(2,pack_);}
+    // The picture hash of frame_capture.h (MurmurHash3 x86_32, seeds 0 and 0x9747b28c, one
+    // u32 R | G << 8 | B << 16 per pixel, rows top to bottom) over RGBA rows.
+    static std::string picture_hash(const unsigned char *pixels,int width,int height,size_t stride,bool bottom_up){
+        auto rotl=[](uint32_t x,int r){return (x<<r)|(x>>(32-r));};
+        auto fmix=[](uint32_t h){h^=h>>16;h*=0x85ebca6bu;h^=h>>13;h*=0xc2b2ae35u;h^=h>>16;return h;};
+        uint32_t h1=0,h2=0x9747b28cu,len=0;
+        for(int y=0;y<height;++y){
+            const unsigned char *row=pixels+(size_t)(bottom_up?height-1-y:y)*stride;
+            for(int x=0;x<width;++x,row+=4){
+                uint32_t k=(uint32_t)row[0]|(uint32_t)row[1]<<8|(uint32_t)row[2]<<16;
+                k*=0xcc9e2d51u;k=rotl(k,15);k*=0x1b873593u;
+                h1^=k;h1=rotl(h1,13);h1=h1*5+0xe6546b64u;
+                h2^=k;h2=rotl(h2,13);h2=h2*5+0xe6546b64u;
+                len+=4;
+            }
+        }
+        char out[17];snprintf(out,sizeof out,"%08x%08x",fmix(h1^len),fmix(h2^len));
+        return out;
+    }
+#ifndef __EMSCRIPTEN__
+    // The window's picture (the frame just drawn), hashed without waiting for the GPU: this
+    // frame is read into one of two pixel pack buffers and the other one, holding the frame
+    // before, is mapped and hashed. frame < 0 only collects the last one. Returns true with
+    // done/hash set when a frame was hashed.
+    bool hash_window_async(int frame,int width,int height,int &done,std::string &hash){
+        activate();State state(*this);
+        if(!pack_[0])GenBuffers(2,pack_);
+        int mine=frame>=0?(frame&1):-1;
+        BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        PixelStorei(GL_PACK_ALIGNMENT,1);PixelStorei(GL_PACK_ROW_LENGTH,0);PixelStorei(GL_PACK_SKIP_ROWS,0);PixelStorei(GL_PACK_SKIP_PIXELS,0);
+        if(mine>=0){
+            BindBuffer(GL_PIXEL_PACK_BUFFER,pack_[mine]);
+            if(pack_w_[mine]!=width||pack_h_[mine]!=height){BufferData(GL_PIXEL_PACK_BUFFER,(GLsizeiptr)width*height*4,nullptr,GL_STREAM_READ);pack_w_[mine]=width;pack_h_[mine]=height;}
+            ReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+            pack_frame_[mine]=frame;
+        }
+        bool got=false;
+        for(int i=0;i<2;++i){
+            if(i==mine || pack_frame_[i]<0 || (mine>=0 && pack_frame_[i]>frame))continue;
+            BindBuffer(GL_PIXEL_PACK_BUFFER,pack_[i]);
+            const auto *pixels=(const unsigned char*)MapBufferRange(GL_PIXEL_PACK_BUFFER,0,(GLsizeiptr)pack_w_[i]*pack_h_[i]*4,GL_MAP_READ_BIT);
+            if(!pixels)throw std::runtime_error("cannot map the frame readback buffer");
+            hash=picture_hash(pixels,pack_w_[i],pack_h_[i],(size_t)pack_w_[i]*4,true);
+            UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            done=pack_frame_[i];pack_frame_[i]=-1;got=true;
+        }
+        GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("frame readback error "+std::to_string(error));
+        return got;
+    }
+#endif
     // Point sampling near a texel boundary: the original's sampler (D3D11 through DXVK
-    // on this GPU) rounds the texel coordinate u * size to the nearest 1/256 of a
-    // texel before taking its floor, so a sample less than 1/512 of a texel below a
-    // boundary takes the next texel (a sprite at a half pixel, a 0.5x scale, the liquid
-    // canvas at x + 0.5, the edges of rotated sprites). The sampler here truncates.
-    // Every lookup on texture unit 0 (the only point-sampled one) therefore rounds the
-    // coordinate the same way and reads that texel at its centre when th175_tie holds
-    // the texture size (the canvas filter is point); it is 0 otherwise. Only the lookup
-    // moves: shaders that compute with the coordinate itself (fades, the fireballs'
-    // polar mapping) are unchanged (notes/28 rounds 7, 9 and 11). TH175_NO_TIE_BIAS
-    // turns it off for comparison.
+    // on this GPU) truncates the normalized coordinate to 22 fractional bits, scales it
+    // by the texture size and rounds that to the nearest 1/256 of a texel before taking
+    // its floor, so a sample a little less than 1/512 of a texel below a boundary takes
+    // the next texel (a sprite at a half pixel, a 0.5x scale, the liquid canvas at
+    // x + 0.5, the edges of rotated sprites). The sampler here truncates. Every lookup on
+    // texture unit 0 (the only point-sampled one) therefore picks the texel the same way,
+    // in integers (a float product is too coarse near a tie), and reads it at its centre
+    // when th175_tie holds the texture size (the canvas filter is point); it is 0
+    // otherwise. Only the lookup moves: shaders that compute with the coordinate itself
+    // (fades, the fireballs' polar mapping) are unchanged (notes/28 rounds 7, 9, 11 and
+    // 16). TH175_NO_TIE_BIAS turns it off for comparison.
     static std::string tie_lookups(const std::string &fragment){
         std::vector<std::string> unit0;
         for(size_t at=fragment.find("uniform sampler2D ");at!=std::string::npos;at=fragment.find("uniform sampler2D ",at+1)){
@@ -318,7 +376,14 @@ public:
         std::string out=fragment.substr(0,main_at)+
             // highp: ESSL shaders may default to mediump, too coarse for 1/256 of a texel.
             "uniform highp vec2 th175_tie;\n"
-            "highp vec2 th175_point(highp vec2 c){if(th175_tie.x<=0.0)return c;return (floor(floor(c*th175_tie*256.0+0.5)/256.0)+0.5)/th175_tie;}\n"
+            // round(trunc(c * 2^22) * size / 2^14) in 1/256 texels, split so no product passes 32 bits;
+            // coordinates outside [0, 1) (left to the sampler's addressing) keep the plain rounding.
+            "highp float th175_point1(highp float c,highp float w){\n"
+            " if(c<0.0||c>=1.0)return (floor(floor(c*w*256.0+0.5)/256.0)+0.5)/w;\n"
+            " highp uint t=uint(c*4194304.0),n=uint(w),a=(t>>12u)*n,b=(t&4095u)*n+8192u;\n"
+            " highp uint q=(a>>2u)+((((a&3u)<<12u)+b)>>14u);\n"
+            " return (float(q>>8u)+0.5)/w;}\n"
+            "highp vec2 th175_point(highp vec2 c){if(th175_tie.x<=0.0)return c;return vec2(th175_point1(c.x,th175_tie.x),th175_point1(c.y,th175_tie.y));}\n"
             "highp vec4 th175_texture(highp sampler2D s,highp vec2 c){return texture(s,th175_point(c));}\n"
             "highp vec4 th175_textureLod(highp sampler2D s,highp vec2 c,highp float l){return textureLod(s,th175_point(c),l);}\n"+fragment.substr(main_at);
         for(auto &name:unit0)for(const char *fn:{"texture(","textureLod("}){

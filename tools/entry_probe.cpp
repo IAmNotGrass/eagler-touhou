@@ -2658,7 +2658,14 @@ int main(int argc,char **argv) {
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
-                if(frame_hashes && rendered_frames>1)fprintf(frame_hashes,"%u %s\n",rendered_frames-1,h.sdl->frame_hash().c_str());
+                if(frame_hashes){
+#ifdef __EMSCRIPTEN__
+                    if(rendered_frames>1)fprintf(frame_hashes,"%u %s\n",rendered_frames-1,h.sdl->frame_hash().c_str());
+#else
+                    int done=-1;std::string hash;
+                    if(h.sdl->frame_hash_async((int)rendered_frames-1,done,hash) && done>=1)fprintf(frame_hashes,"%d %s\n",done,hash.c_str());
+#endif
+                }
                 if(!capture_dir.empty() && capture_wanted(rendered_frames)){
                     char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered_frames);h.sdl->capture(capture_dir+leaf);
                 }
@@ -2677,6 +2684,9 @@ int main(int argc,char **argv) {
                 if(show_window){Uint64 elapsed=SDL_GetTicksNS()-begin;if(elapsed<16666667)SDL_DelayNS(16666667-elapsed);}
                 if(rendered_frames<frame_limit)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             }
+#ifndef __EMSCRIPTEN__
+            if(frame_hashes){int done=-1;std::string hash;if(h.sdl->frame_hash_async(-1,done,hash) && done>=1)fprintf(frame_hashes,"%d %s\n",done,hash.c_str());}
+#endif
             printf("FRAME_PUMP frames=%u vmstate=%d\n",rendered_frames,(int)sq_getvmstate(v));
         }catch(const std::exception &e){result=sq_throwerror(v,e.what());}
     }

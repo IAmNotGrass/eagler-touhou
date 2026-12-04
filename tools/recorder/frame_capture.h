@@ -45,7 +45,7 @@ typedef struct {
 typedef struct { void *pData; UINT RowPitch, DepthPitch; } capture_mapped;
 typedef long (WINAPI *capture_present_fn)(void *, UINT, UINT);
 
-enum { CAPTURE_RANGES = 32 };
+enum { CAPTURE_RANGES = 256 };
 static struct { unsigned from, to, step; } capture_ranges[CAPTURE_RANGES];
 static unsigned capture_count, capture_written, capture_failed, capture_last;
 static capture_present_fn capture_present_real;
@@ -509,13 +509,17 @@ static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
         draw_state = 2;
         while (draw_frame_next + 1 < draw_frame_count && draw_frames[draw_frame_next + 1] <= draw_pass_frame) ++draw_frame_next;
         if (draw_frame_next + 1 < draw_frame_count) { draw_capture_frame = draw_frames[++draw_frame_next]; draw_state = 0; }
-    } else if (draw_state == 0 && draw_capture_frame && frame >= draw_capture_frame) {
-        draw_state = 1; draw_index = 0; draw_pass_frame = frame;
+    } else if (draw_state == 0 && draw_capture_frame && (render_sync && pass ? pass + 1 >= draw_capture_frame : frame >= draw_capture_frame)) {
+        /* The next pass is captured; under the render sync it draws frame pass + 1. */
+        draw_state = 1; draw_index = 0; draw_pass_frame = render_sync && pass ? pass + 1 : frame;
     }
-    /* One capture per frame: the first Present of a wanted frame. */
-    if (capture_last != frame && capture_wanted(frame)) {
-        capture_last = frame;
-        capture_back_buffer(chain, frame);
+    /* One capture per frame: the first Present of a wanted frame. Under the render
+     * sync the frame is the one this pass drew (the logic thread can be past it at
+     * startup, while the loading frames run back to back). */
+    unsigned shown = render_sync && pass ? pass : frame;
+    if (capture_last != shown && capture_wanted(shown)) {
+        capture_last = shown;
+        capture_back_buffer(chain, shown);
     }
     long r = capture_present_real(chain, sync, flags);
     thread_log("Present-returned", (unsigned)r);

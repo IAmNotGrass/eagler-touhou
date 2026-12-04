@@ -2159,7 +2159,7 @@ static void init(void) {
     }
     vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
     {
-        char spec[512];
+        static char spec[4096];
         DWORD n = GetEnvironmentVariableA("TH175REC_CAPTURE", spec, sizeof spec);
         if (n && n < sizeof spec) capture_parse(spec);
         n = GetEnvironmentVariableA("TH175REC_CAPTURE_DRAWS", spec, sizeof spec);

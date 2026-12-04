@@ -249,6 +249,13 @@ public:
         bool ok=bmp?SDL_SaveBMP(surface,path.c_str()):SDL_SavePNG(surface,path.c_str());SDL_DestroySurface(surface);
         if(!ok)throw std::runtime_error(error("SDL_SavePNG"));
     }
+#ifndef __EMSCRIPTEN__
+    // As frame_hash, read back one frame late so the GPU is never waited on (ProbeGL).
+    bool frame_hash_async(int frame,int &done,std::string &hash){
+        int w=0,h=0;if(!SDL_GetRenderOutputSize(renderer_,&w,&h))throw std::runtime_error(error("SDL_GetRenderOutputSize"));
+        return gl().hash_window_async(frame,w,h,done,hash);
+    }
+#endif
     // The picture as the recorder's frame-hashes.txt hashes it (frame_capture.h):
     // MurmurHash3 x86_32 with seeds 0 and 0x9747b28c over one u32 R | G << 8 | B << 16
     // per pixel, rows top to bottom; 16 hex digits.
