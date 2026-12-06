@@ -74,6 +74,8 @@
 #define RF_STEAM     0x02u   /* steam_api.avs was live: Steam Input is not recorded */
 #define RF_SCRIPTED  0x04u   /* input came from a script or another replay */
 #define RF_PARTIAL   0x08u   /* checkpoint written while the game was still running */
+#define RF_LIQUID_SYNC 0x10u /* recorded with the liquid frame sync: the liquid is reproducible, so its
+                              * results are not captured and playback runs the frame sync too */
 
 #define SAVE_ABSENT 0xFFFFFFFFu
 

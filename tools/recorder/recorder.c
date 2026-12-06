@@ -329,6 +329,11 @@ static const struct { const char *name; char type; unsigned pinned; int pin; } s
     /* The original PLang VM does not initialize its event bytes on allocation. */
     {"getevent", 'b', 0, 0},
 };
+static int liquid_frame_sync;
+static int stream_is_liquid(unsigned k) {
+    const char *n = stream_natives[k].name;
+    return n[0] == '_' && n[1] == 'l' && n[2] == 'i' && n[3] == 'q' && n[4] == 'u' && n[5] == 'i' && n[6] == 'd' && n[7] == '_';
+}
 #define NSTREAMS (sizeof stream_natives / sizeof stream_natives[0])
 /* types: 'i' 'f' 'b' 's' (bits = offset of u16 length + bytes in pool), 'n' null,
  * 'k' keep the game's result. */
@@ -485,7 +490,9 @@ static void stream_result(const native_entry *e, HSQUIRRELVM v) {
         push_value(v, st, (unsigned)stream_natives[k].type, stream_natives[k].pinned);
         ++st->pinned;
     }
-    if (capturing) capture_value(&captured[k], v);
+    /* Under the liquid frame sync the liquid is reproducible: its results are left out
+     * of the replay (RF_LIQUID_SYNC), and its playback re-runs the liquid the same way. */
+    if (capturing && !(liquid_frame_sync && stream_is_liquid(k))) capture_value(&captured[k], v);
 }
 
 /* ---------------------------------------------------------------- natives */
@@ -1174,7 +1181,8 @@ static int write_replay(int partial, int take_lock) {
     b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, vspace_hooked ? REPLAY_FORMAT : 1u);
 
     unsigned at = b_chunk(&b, T_INFO);
-    unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0);
+    unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0)
+                   | (liquid_frame_sync ? RF_LIQUID_SYNC : 0);
     b_u32(&b, RECORDER_VERSION); b_u32(&b, pins); b_u32(&b, frame); b_u32(&b, flags);
     b_u16(&b, start_time.wYear); b_u16(&b, start_time.wMonth); b_u16(&b, start_time.wDay);
     b_u16(&b, start_time.wHour); b_u16(&b, start_time.wMinute); b_u16(&b, start_time.wSecond);
@@ -2190,6 +2198,10 @@ static void init(void) {
     if (env_path(L"TH175REC_REPLAY", path, 600)) {
         if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
+        if (replay_flags & RF_LIQUID_SYNC) {
+            if (!liquid_frame_sync) logm("replay: recorded with the liquid frame sync, playing with it\n", 0, 0, 0, 0);
+            liquid_frame_sync = 1;
+        }
     } else if (env_path(L"TH175REC_INPUT", path, 600)) {
         /* Input scripts carry no DirectInput: controllers stay hidden unless the
          * pins are given explicitly (then real ones play and are recorded). */

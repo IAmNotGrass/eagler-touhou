@@ -61,7 +61,7 @@ python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
 | `DINP` | DirectInput 游戏控制器（2026-12-01）。u32 版本 1、u32 设备数，每台 u32 长度 + `DIDEVICEINSTANCEA`（580 字节）；u32 条数，每条 u8 设备、u8 方法（`IDirectInputDevice8` 虚表序号）、var 调用序号与同一设备同一方法上一条之差、u32 HRESULT、var 长度、返回的字节。只记与同一方法上一次不同的结果。见下面"DirectInput 手柄" |
 | `END ` | u32 CRC-32 |
 
-标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）。
+标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）、`0x10` 在液体固定调度下录的（2026-12-06：液体结果不录，回放时自动打开固定调度）。
 
 游戏版本用 `game.exe`、`data.cga`、`data.cgb` 的 SHA-256 表示。22 个 `.avs` 插件不在磁盘上，它们在 `game.exe` 的内嵌包里，`game.exe` 的哈希已经覆盖；脚本字节码在 `data.cga`。启动器每次启动都计算这三个哈希（共 3.6 亿字节，这台机器在 Wine 下约 2.4 秒）。
 

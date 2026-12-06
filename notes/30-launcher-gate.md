@@ -9,7 +9,7 @@
 | 正常入口直接播放原始 Replay | 宿主 `run_entry_probe.py --play`、原版 `th175rec.exe` 都直接读 `.th175r`（下面"直接播放"）；网页版的页面还不能选录像文件 |
 | 逻辑逐帧一致 | 现有 28 份录像全部逐条一致（第 22 篇）；`--play` 直接播放 11 份 Windows 原版录像也逐条一致 |
 | 画面逐帧一致 | 工具已有（下面"逐帧画面"）；饕餮第 8 关 22,932 帧里 21,935 帧相同（第 28 篇第十六轮），还没有做到每帧相同 |
-| 每项 5 份未见 Replay | 没有：现有录像都已用于对照和修复，只能做回归样本；缺 Hard、第四难度、芙兰和饕餮 Normal 以上、挑战模式的原版录像 |
+| 每项 5 份未见 Replay | 已录 35 份新样本并登记（下面"样本"），封存未用；正式验收要等回归样本逐帧全部相同再跑（一轮不通过就要换一批新样本） |
 
 ## 底层登记
 
@@ -36,12 +36,12 @@ eagler-touhou `build.md` 里的 BUILD-01…06 是它自己仓库的工具链（`
 | 类别 | 项 | 原版条件 |
 | --- | --- | --- |
 | 机体（7） | 灵梦、魔理沙、神奈子、村纱、依神姐妹、芙兰、饕餮 | 故事模式选人（`story_select.nut` 的 `charname_tbl`）；饕餮要先打出芙兰的 C 结局（`is_toutetsu_selectable = "flandreC" in ending_count`） |
-| 难度（4） | Easy、Normal、Hard、第四难度 | 标题菜单（`title/difficulty.png` 四格，第四格未解锁时显示为"??????"） |
+| 难度（3） | Easy、Normal、Hard | 标题菜单选完 STORY MODE 后（`title.nut` 的 `update_menu1`：左右键让 `difficulty` 在 −1、0、1 之间循环，没有解锁条件）；`title/difficulty.png` 第四格的"??????"在这个版本里选不到 |
 | 模式（3） | 故事、关卡练习、「強欲な挑戦」 | 练习在故事选关里；挑战要先用饕餮通关（第 22 篇第二十轮） |
 
 标题菜单另有 MANUAL、MUSIC ROOM、CONFIG，不影响对局，不单列；它们的流程已在菜单截图组和 musicroom 录像里对照。`lib.screen.select_liquid_type` 是绘制用的液体样式，不是玩家选项（PLAN 原来把它列为选项，已更正）。
 
-现有原版录像（全部已用过，只能做回归样本）覆盖：灵梦、魔理沙、神奈子、村纱、依神姐妹的 Easy 和 Normal，芙兰 Easy，饕餮故事（到第 8 关）和第 8 关练习。没有 Hard、第四难度、芙兰和饕餮的 Normal 以上、挑战模式（只有宿主录的 `ap-challenge-1`）。
+现有原版录像（全部已用过，只能做回归样本）覆盖：灵梦、魔理沙、神奈子、村纱、依神姐妹的 Easy 和 Normal，芙兰 Easy，饕餮故事（到第 8 关）和第 8 关练习。Hard 和挑战模式只有下面新录的样本。
 
 **原版 Replay 是什么**：th175 原版不能存录像。这里的"原版 Replay"是录像 mod（第 25 篇）在原版上录的 `.th175r`：按键、手柄、窗口焦点、环境结果流、起始存档、vspace 实体边界，加每 60 帧一个同步哈希。这个定义已与 eagler-touhou 维护方说明。
 
@@ -91,6 +91,60 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 第一份全程逐帧结果（`work/autoplay-in/frame_compare.sh`，饕餮第 8 关练习 22,948 帧）：原版画了第 11 帧和第 17–22,947 帧，共 22,932 帧，没有超时，同步检查 382/382；宿主 11,289 帧相同、11,643 帧不同，第一处不同是第 11 帧（第一帧画面）。不同的帧分成 1,593 段，多是短段，与以前截图统计里大量"零散 ±1"的那几类相符（第 28 篇末），要逐帧截图分类。比较工具把原版启动时没有画面的第 12–16 帧列为"原版缺"，这几帧原版任何一次运行都不画。
 
 点采样的坐标截断改对之后（第 28 篇第十六轮），同一份录像 21,935 帧相同、997 帧不同，没有一帧变差；剩下的抽查全是 ±1 的零散像素，另有关卡标题的线段圆和第 14,614 帧的光柱两类。灵梦 Normal 全程（73,351 帧）：原版画了 73,329 帧（启动的 5 帧之外，有 6 帧因为同时在跑别的任务超时没画），宿主 71,903 帧相同（98.1%）、1,426 帧不同；神奈子 Normal 全程（81,819 帧）：原版画了 81,798 帧，宿主 80,044 帧相同（97.9%）、1,754 帧不同。
+
+## 样本
+
+**怎么录**（与 autoplay 分支交来的 Windows 原版录像同一条路）：`tools/gate_record.py` 对每份计划中的样本，先在宿主上跑 `tools/autoplay/gate_route.nut`（标题 → STORY MODE → 指定难度 → 指定角色 → 故事开头、某一关练习或挑战，之后沿用 `story_route.nut` 的打法，按样本种子改节奏；只读游戏状态，不调 `rand`）得到按键脚本和起始存档（`run_entry_probe.py --autoplay --record`，起始存档是全解锁的 `work/play-saves`），再让原版按这份按键跑一遍，由录制器写出原版录像（`run_recorder.py --input --liquid-frame-sync --speed 8`）。录的过程不做任何比较，样本保持未见。
+
+**录像里不再带液体结果**：录制器在 `--liquid-frame-sync` 下不再记录液体查询的结果（液体在固定调度下本来就可复现），并在录像 INFO 里设 `RF_LIQUID_SYNC`（0x10）；回放带这个标志的录像时自动打开固定调度。于是原版的正常入口就是 `th175rec.exe 录像.th175r`，不用再加参数，也不用 `replay_without_liquid.py` 去掉结果流。验证（一份不登记的试录，6,000 帧）：原版不加参数回放时自动打开固定调度，100/100 个同步检查通过；宿主 `--play` 与它 5,624,165 条逐条一致。
+
+**计划**（35 份，每份覆盖一个机体、一个难度、一个模式）：每个机体 3 份故事（Easy、Normal、Hard）、1 份关卡练习、1 份挑战；芙兰在这份存档里没有开放的练习关，换成第 4 份故事。合计：每个机体 5 份；Easy 12、Normal 13、Hard 10；故事 22、练习 6、挑战 7。故事样本 12,000 帧，练习和挑战 9,000 帧。登记表 `work/gate/registry.json`（每份的文件、SHA-256、帧数、覆盖的项、录制时间、此前使用：无），录像本身在 `work/gate/samples/`。
+
+2026-12-06 录完 35 份（每份约 90 秒），都到了计划中的难度、角色和关卡（宿主上 agent 的记录，没有一份被挡住），录像都带 `RF_LIQUID_SYNC`、不带液体结果、带 vspace 边界。登记顺序即验收顺序：
+
+| # | 样本 | 机体 | 难度 | 模式 | 帧数 | 字节 | SHA-256 |
+| ---: | --- | --- | --- | --- | ---: | ---: | --- |
+| 1 | `reimu-story-easy` | reimu | Easy | 故事 | 12,000 | 10,090 | `cab898d8a18632de5f1d04662f2af5d46fc51afcf2e56965fb42e62d1704c960` |
+| 2 | `reimu-story-normal` | reimu | Normal | 故事 | 12,000 | 10,527 | `42a056f97885b6f7c4b63904a2c87a2c6e898e5eaee9b9d6d6345f3164c8f3d7` |
+| 3 | `reimu-story-hard` | reimu | Hard | 故事 | 12,000 | 10,437 | `d6a06a9b94033a2da4d5f2760d5a5bae9329bfecd8eab54a3b81f15be9d4fdec` |
+| 4 | `reimu-practice` | reimu | Easy | 练习 | 9,000 | 25,789 | `78f88e7ee91555aebc6444364a28a88eaa7f2a3507a267e948c744a1cb85e595` |
+| 5 | `reimu-challenge` | reimu | Normal | 挑战 | 9,000 | 25,351 | `0341fb002530bcf5799a5f6ffa9515eba3c0c65da71c950af333281c1295e2e4` |
+| 6 | `marisa-story-easy` | marisa | Easy | 故事 | 12,000 | 16,370 | `d88c7fa889aeca192fa154dfedc6b3626efd16ab837d1eb981dce6855be0a806` |
+| 7 | `marisa-story-normal` | marisa | Normal | 故事 | 12,000 | 16,137 | `fa5c8848b68d2ad553eec4474ba80fc40b3367482fc855c3a014a8e1510e03f2` |
+| 8 | `marisa-story-hard` | marisa | Hard | 故事 | 12,000 | 15,678 | `2b32340511ae91bd7ca703cd8ca6e9c0547204be8ad2aa57b27c1d8b93f2bf0e` |
+| 9 | `marisa-practice` | marisa | Normal | 练习 | 9,000 | 47,739 | `944e065b63b9b97126aedfe2280ce6feb90f00f8f40d11d02495df63d5cb9a57` |
+| 10 | `marisa-challenge` | marisa | Hard | 挑战 | 9,000 | 31,261 | `d95fdb44a7a3d09be4e33ddf0e9a9d70c9b3622337922477b8b857e43e576a5f` |
+| 11 | `kanako-story-easy` | kanako | Easy | 故事 | 12,000 | 14,315 | `26f79c6a9583157ca46ce0448580fc97f5eb9310fb7156d96ea664af066c1779` |
+| 12 | `kanako-story-normal` | kanako | Normal | 故事 | 12,000 | 14,401 | `7d4a6f9cd2ad9433f34c86c8bf24a54c8b0077bb08f8f4cae56dc7f0a454fd34` |
+| 13 | `kanako-story-hard` | kanako | Hard | 故事 | 12,000 | 14,542 | `9c1a0667005071e962157cbcf85d7cce2e8ee1dfcc0fbad7d91a32bbf5caabb2` |
+| 14 | `kanako-practice` | kanako | Hard | 练习 | 9,000 | 22,061 | `2ed57d3537b35873c7056e4c7a1051ad9ad4a334e2953b3df7774f83b66b6cb2` |
+| 15 | `kanako-challenge` | kanako | Easy | 挑战 | 9,000 | 10,586 | `cfad0b2bcb3711c328365a5f0bcbb5b47cb633b1813acd95c23eee819f08f160` |
+| 16 | `murasa-story-easy` | murasa | Easy | 故事 | 12,000 | 11,323 | `81f44ed4a5cfce1fef9370c8b7725de2e6273f4070af596abc8f43d91d9a75ea` |
+| 17 | `murasa-story-normal` | murasa | Normal | 故事 | 12,000 | 11,360 | `971506e3b998a26b7fec77750bc89a992b8126dd490fa877cf978bbb97f0f3d2` |
+| 18 | `murasa-story-hard` | murasa | Hard | 故事 | 12,000 | 11,470 | `8c41f27baedf7713f2412680be011c658e02acb9454616a40ce5549c5fd6d914` |
+| 19 | `murasa-practice` | murasa | Easy | 练习 | 9,000 | 13,548 | `6e03a7e8cf0b80b5fc2363de8ac53aa6c3084ed73d14e5f592cf61e002995a6b` |
+| 20 | `murasa-challenge` | murasa | Normal | 挑战 | 9,000 | 20,059 | `866f7c2dabc877fbfb39b49fd5e176443bbf4e892cf81a82781a0bd29fcb6d63` |
+| 21 | `yorigami_js-story-easy` | yorigami_js | Easy | 故事 | 12,000 | 9,689 | `31b2b5d2d800e8487e7bcf8ca134d54f04ae63361969dde84cec28acf671291e` |
+| 22 | `yorigami_js-story-normal` | yorigami_js | Normal | 故事 | 12,000 | 9,806 | `c4edc096bd8b95fb9e9d0e11dc35e84de8063111ebe169a71e4a919a3bbdb839` |
+| 23 | `yorigami_js-story-hard` | yorigami_js | Hard | 故事 | 12,000 | 9,522 | `8976bc2dd480ba60585915d06bff53b4cf1dc7b93a9e7fab944f905334ffb7f9` |
+| 24 | `yorigami_js-practice` | yorigami_js | Normal | 练习 | 9,000 | 20,548 | `b206a04d8c0c7b06a8e3314bcd8ebbc007e839d1c212d7c8399ac7858908d25d` |
+| 25 | `yorigami_js-challenge` | yorigami_js | Hard | 挑战 | 9,000 | 18,631 | `a3fa5309c73591fa98c319160c2de2502b69752203c5726939b54f0606e89029` |
+| 26 | `flandre-story-easy` | flandre | Easy | 故事 | 12,000 | 21,279 | `16ff19e7c6795bcc6d8e77a97a7d971f64ced3dfe0cf4689505be614c17cf30d` |
+| 27 | `flandre-story-normal` | flandre | Normal | 故事 | 12,000 | 23,220 | `c160f3f54700f419a80245743939684fa9f76389f2c61fe6154f241b40256c65` |
+| 28 | `flandre-story-hard` | flandre | Hard | 故事 | 12,000 | 22,648 | `d66a6509e93798ab22d928e9a099886620e0d1531df8e7572485d52ac48be605` |
+| 29 | `flandre-story-normal-2` | flandre | Normal | 故事 | 12,000 | 22,870 | `77c9bcc9dbf91066ea6950ee954769aea73a1eeb5cf688813d5281d4d718a618` |
+| 30 | `flandre-challenge` | flandre | Easy | 挑战 | 9,000 | 25,163 | `ab89bcbd98331caabd57d0a3751c1f688db15300c710f60d5bbcc6c05b77fe43` |
+| 31 | `toutetu-story-easy` | toutetu | Easy | 故事 | 12,000 | 9,671 | `fa511df172a28e79e1ba9fff2e461a772102ed478d8d07bd6e9ed734d59b9ec3` |
+| 32 | `toutetu-story-normal` | toutetu | Normal | 故事 | 12,000 | 9,755 | `35fa0adfd3ab5f021e3df474e5b41ef2ba35414b68e6a9c6ab0913e95371ffa8` |
+| 33 | `toutetu-story-hard` | toutetu | Hard | 故事 | 12,000 | 9,832 | `e0cdc930356d7968843a341c7532fdf74cac41453671435551d71fdceccbec73` |
+| 34 | `toutetu-practice` | toutetu | Easy | 练习 | 9,000 | 21,906 | `87e55d339c43a065938d2d299e9bb9ba17c5c32a30b57ea6f7ed80170e1a9f31` |
+| 35 | `toutetu-challenge` | toutetu | Normal | 挑战 | 9,000 | 18,847 | `151a97f960905cfc1fe7000486b29023128089a9f4c5a8834bf66cc142be9022` |
+
+**验收怎么跑**：`tools/gate_run.py 登记表 输出目录`。先冻结候选（提交 SHA，未提交的改动就拒绝；宿主二进制、录制器的 SHA-256），再按登记顺序逐份：核对样本哈希；原版 `--play --render-sync --frame-hashes`（带完整 trace）；宿主 `--play --trace --frame-hashes`；trace 逐条比较、画面逐帧比较；每份写一份报告（比较的条数和帧数、逻辑和画面的结论、第一处偏离），最后写 summary.json（是否全部通过、每项是否够 5 份）。原版启动时不画的帧（第 1–10、12–16 帧）列出不判失败；之后原版漏画的帧（渲染同步超时）判失败。
+
+`gate_run.py` 在一份不登记的试录上试跑过（6,000 帧，约 4 分钟）：逻辑 5,624,165 条一致、同步 100/100；画面 5,983 帧里 5,532 帧相同，第一处是第 11 帧，所以这一份不通过——和回归样本的情况一样。
+
+现在不跑这批样本：画面还有 ±1 的帧（第 28 篇第十六轮），按 reconstruction.md，一轮里任一份不通过，这批样本就转为回归样本，要重新录一批。先用回归样本（autoplay 的 11 份 Windows 原版录像和以前的录像）把画面修到逐帧相同，再冻结候选、跑这一批。
 
 ## 下一步
 
