@@ -35,7 +35,7 @@ def main():
     objects=[host_work/(name+'.o') for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray')]
     command=['g++','-std=c++11','-m32','-O2','-I',str(args.giflib.resolve()),str(Path(__file__).with_name('test_shader_runtime.cpp')),*map(str,objects),'-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-o',str(binary)]
     subprocess.run(command,check=True)
-    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     pixels=work/'pixels';pixels.mkdir(exist_ok=True)
     commands=[('pixels',[str(binary),str(work/'shaders/data/shader/input_guide_text.gl330.frag'),str(work/'shaders/data/shader/font_border.gl330.frag'),str(pixels),str(work/'shaders/data/shader/wavelet.gl330.frag'),str(work/'fixture-shaders/mixed.gl330.frag'),str(work/'shaders/data/shader/retro_crt.gl330.frag'),str(cache)]),
               ('api',[sys.executable,'-I',str(Path(__file__).with_name('test_shader_api.py')),str(host),'--cache',str(cache),'--sdl-root',str(args.sdl_root.resolve())])]

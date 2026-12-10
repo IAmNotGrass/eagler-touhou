@@ -19,8 +19,11 @@ namespace probe_text {
 inline void ft_check(FT_Error error,const char *operation){if(error)throw std::runtime_error(std::string(operation)+": FreeType error "+std::to_string(error));}
 // Text with its \X[...] commands removed (run builder 0f375460). tints[i],
 // sizes[i] and weights[i] are the style in effect at byte i of `text` (-1 size
-// or weight: the textbox's own); a command before the first visible character
-// sets the initial colour.
+// or weight: the textbox's own; tint -1: no \C, the textbox's own colour); a
+// command before the first visible character sets the initial colour. A \C colour
+// replaces the textbox colour (the canvas colour, plang TextColor) instead of
+// multiplying it: the textbox draw 0f374440 gives each glyph the run colour unless
+// a component is negative, then the textbox's (probe_canvas run_color).
 // - \C[r,g,b] colour, \S[n] font size, \W[n] weight (atoi of the first
 //   parameter); the style copy they change lasts to the end of the text.
 // - \R[base|ruby] (',' also separates): the base stays in `text`, bytes
@@ -30,7 +33,7 @@ inline void ft_check(FT_Error error,const char *operation){if(error)throw std::r
 //   stay in `text` for decode(). A '\' with no ']' after "\X[" is dropped and
 //   the rest is text.
 struct RubySpan {size_t first,last;std::string text;};
-struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::vector<int> sizes,weights;std::array<float,3> tint={{1,1,1}};std::vector<RubySpan> rubies;};
+struct ColoredText {std::string text;std::vector<std::array<float,3>> tints;std::vector<int> sizes,weights;std::array<float,3> tint={{-1,-1,-1}};std::vector<RubySpan> rubies;};
 inline int text_atoi(const std::string &s){
     size_t i=0;while(i<s.size() && (s[i]==' '||s[i]=='\t'||s[i]=='\n'||s[i]=='\r'||s[i]=='\v'||s[i]=='\f'))++i;
     bool negative=false;if(i<s.size() && (s[i]=='+'||s[i]=='-'))negative=s[i++]=='-';
@@ -40,7 +43,7 @@ inline int text_atoi(const std::string &s){
 }
 inline ColoredText colored_text(const std::string &text){
     if(text.size()>65536)throw std::runtime_error("textbox text exceeds prototype limit");
-    ColoredText out;std::array<float,3> current={{1,1,1}};int size=-1,weight=-1;
+    ColoredText out;std::array<float,3> current={{-1,-1,-1}};int size=-1,weight=-1;
     auto put=[&](char c){out.text.push_back(c);out.tints.push_back(current);out.sizes.push_back(size);out.weights.push_back(weight);};
     for(size_t i=0;i<text.size();){
         if(text[i]=='\\' && i+1<text.size() && (text[i+1]=='n'||text[i+1]=='t'||text[i+1]=='r')){put(text[i]);put(text[i+1]);i+=2;continue;}
@@ -133,7 +136,7 @@ struct Glyph {
 };
 struct LayoutGlyph {uint32_t codepoint;float x,y;int width,height;};
 struct Bitmap {
-    std::array<float,3> tint={{1,1,1}};
+    std::array<float,3> tint={{-1,-1,-1}};   // -1: no \C, the textbox's own colour
     // More than one colour: the same atlas split per colour, drawn once each.
     struct Layer {std::array<float,3> tint;std::vector<unsigned char> rgba;};
     std::vector<Layer> layers;
@@ -148,11 +151,21 @@ struct Bitmap {
     // relative to the texture origin; ax, ay where the cell sits in `atlas` (RGBA like
     // `rgba`, cells kept apart by blank texels, so a border shader reading past a cell
     // reads nothing, as it reads the next cell's margin in the native atlas).
-    struct Cell {int x,y,w,h,ax,ay;std::array<float,3> tint;};
+    // `key`: composition's glyph cache key for the run (0f37b7a0, "%s:%d:%d:%d:%s": face,
+    // size, weight, margin, the character's UTF-8).
+    struct Cell {int x,y,w,h,ax,ay;std::array<float,3> tint;std::string key;};
     std::vector<Cell> cells;
     int atlas_width=0,atlas_height=0;
     std::vector<unsigned char> atlas;
 };
+inline std::string glyph_key(const std::string &face,int size,int weight,int margin,uint32_t codepoint){
+    std::string utf8;
+    if(codepoint<0x80)utf8+=(char)codepoint;
+    else if(codepoint<0x800){utf8+=(char)(0xc0|codepoint>>6);utf8+=(char)(0x80|(codepoint&0x3f));}
+    else if(codepoint<0x10000){utf8+=(char)(0xe0|codepoint>>12);utf8+=(char)(0x80|((codepoint>>6)&0x3f));utf8+=(char)(0x80|(codepoint&0x3f));}
+    else{utf8+=(char)(0xf0|codepoint>>18);utf8+=(char)(0x80|((codepoint>>12)&0x3f));utf8+=(char)(0x80|((codepoint>>6)&0x3f));utf8+=(char)(0x80|(codepoint&0x3f));}
+    return face+":"+std::to_string(size)+":"+std::to_string(weight)+":"+std::to_string(margin)+":"+utf8;
+}
 template<class P> void build_cells(Bitmap &out,const std::vector<const P*> &order,int margin){
     const int gap=8;
     std::vector<const P*> inked;for(auto *p:order)if(p->glyph.width && p->glyph.height)inked.push_back(p);
@@ -163,7 +176,7 @@ template<class P> void build_cells(Bitmap &out,const std::vector<const P*> &orde
     std::vector<Bitmap::Cell> cells;int x=gap,y=gap,row=0;
     for(auto *p:inked){int w=p->glyph.advance+2*margin,h=p->glyph.cell_height+2*margin;
         if(x+w+gap>width){x=gap;y+=row+gap;row=0;}
-        cells.push_back({p->x-margin-out.origin_x,p->y-margin-out.origin_y,w,h,x,y,p->tint});
+        cells.push_back({p->x-margin-out.origin_x,p->y-margin-out.origin_y,w,h,x,y,p->tint,p->key});
         x+=w+gap;row=std::max(row,h);}
     int height=1;while(height<y+row+gap)height*=2;
     if(width>8192 || height>8192)return; // drawn from the composed texture instead
@@ -245,7 +258,7 @@ public:
         if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
         if(o.wordwrap!=0)throw std::runtime_error("textbox automatic wordwrap is not implemented");
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
-        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;};std::vector<Placement> placed;
+        struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;std::string key;};std::vector<Placement> placed;
         // Ruby (0f375460, layout 0f375b10, drawing 0f374440): the ruby runs use their
         // own style (constructor 0f373b30, textbox +0x24), size 8, weight 0 and face
         // "ＭＳ ゴシック", none changed by a setter (fontface 0f374ec0 writes only the
@@ -253,7 +266,7 @@ public:
         // (default.fnt), not the base face. Weight 0: font_ft thins the outline by
         // (0-400)/100 = -4 (FT_Outline_Embolden, 26.6 units). Only the first base run
         // carries the ruby; its line gets (int)ruby height + run height + 1.
-        struct RubyLayout{size_t first_cp,last_cp,first_glyph=0,last_glyph=0;std::vector<Glyph> glyphs;std::array<float,3> tint;bool placed=false;};
+        struct RubyLayout{size_t first_cp,last_cp,first_glyph=0,last_glyph=0;std::vector<Glyph> glyphs;std::vector<uint32_t> codepoints;std::array<float,3> tint;bool placed=false;};
         std::vector<RubyLayout> rubies;
         {std::vector<size_t> cp_byte;size_t byte=0;const std::string &t=formatted.text;
             for(auto cp:codepoints){cp_byte.push_back(byte);bool escaped=byte+1<t.size() && t[byte]=='\\' && (t[byte+1]=='n'||t[byte+1]=='r'||t[byte+1]=='t');byte+=escaped?2:cp.bytes;}
@@ -261,7 +274,7 @@ public:
                 for(size_t ci=0;ci<cp_byte.size();++ci)if(cp_byte[ci]>=r.first && cp_byte[ci]<r.last){if(l.first_cp==SIZE_MAX)l.first_cp=ci;l.last_cp=ci;}
                 if(l.first_cp==SIZE_MAX)throw std::runtime_error("textbox ruby without base text");
                 Options ro=o;ro.face=Options().face;ro.size=8;ro.weight=0;
-                for(auto rc:decode(r.text))l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));
+                for(auto rc:decode(r.text)){l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));l.codepoints.push_back(rc.value);}
                 if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
                 l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
@@ -279,7 +292,7 @@ public:
             int run_height=g.cell_height;
             for(auto &r:rubies){if(r.first_cp==ci){run_height=r.glyphs[0].cell_height+g.cell_height+1;r.first_glyph=placed.size();r.placed=true;}if(r.last_cp==ci)r.last_glyph=placed.size();}
             line_height=std::max(line_height,run_height);
-            placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci]});x+=placed.back().glyph.advance+o.char_spacing;
+            placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci],0,0,glyph_key(o.face,glyph_sizes[ci],glyph_weights[ci],o.margin,cp.value)});x+=placed.back().glyph.advance+o.char_spacing;
             if(std::abs(x)>32768 || std::abs(y)>32768)throw std::runtime_error("textbox layout exceeds prototype limit");
         }
         if(codepoints.back().value!='\n')finish(false);
@@ -309,7 +322,7 @@ public:
             float rx=a.lx-offset;
             int ry=ink_position((a.ly-(float)r.glyphs[0].cell_height)-1.0f,0.0f,0,base_y);
             for(auto &g:r.glyphs){
-                Placement p{g,ink_position(rx,0.0f,g.left,base_x),ry+g.offset_y,0,r.tint};
+                Placement p{g,ink_position(rx,0.0f,g.left,base_x),ry+g.offset_y,0,r.tint,0,0,glyph_key(Options().face,8,0,o.margin,r.codepoints[&g-&r.glyphs[0]])};
                 if(p.glyph.width && p.glyph.height){min_x=std::min(min_x,p.x);min_y=std::min(min_y,p.y);max_x=std::max(max_x,p.x+p.glyph.width);max_y=std::max(max_y,p.y+p.glyph.height);}
                 ruby_placed.push_back(std::move(p));rx=rx+step;}
         }

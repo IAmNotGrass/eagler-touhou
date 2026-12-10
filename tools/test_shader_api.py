@@ -20,7 +20,7 @@ def main():
     parser.add_argument('--sdl-root',type=Path,default=Path(__file__).resolve().parent.parent/'work/vendor/sdl3-32')
     args=parser.parse_args();count=0
     make='_composition_create_pixelshader("data/shader/input_guide_text.fx","main","ps_4_0")'
-    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy')
+    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy')
     env['LD_LIBRARY_PATH']=str(args.sdl_root.resolve()/'usr/lib32')+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     with tempfile.TemporaryDirectory(prefix='th175-shader-api-') as directory:
         root=Path(directory);script=root/'test.nut';mounts=root/'mount.tsv';mounts.write_text(f'{fnv("test.nut")}\t{script}\n')
@@ -41,7 +41,7 @@ def main():
         run('local p='+make+';p.pushconst("bad");',1,'pushconst detect invalid parameter type')
         run('local p='+make+';p.clearconst(1);',1,'pixelshader.clearconst()')
         run('local p='+make+';p.push_const(1,2);',1,'USAGE: pixelshader.pushconst(_val);')
-        run(make+';',1,'desktop OpenGL renderer',dummy=True)
+        run(make+';',1,'pixel shaders require the GLES renderer',dummy=True)
         run('local p='+make+';for(local stage=0;stage<3;stage++)_composition_set_shader(stage,p);p.pushconst(0.5);p=null;collectgarbage();_composition_set_shader(0,null);',message='default bound stage=2')
         run('_composition_set_shader(0);',1,'_composition_set_shader(stage, shader)')
         run('_composition_set_shader(0,{});',1,'requires a pixelshader instance')

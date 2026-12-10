@@ -1330,11 +1330,12 @@ static volatile int pass_seen;              /* a render pass has started: the re
 static DWORD frame_start_virtual;           /* the logic clock when the current frame started */
 
 static DWORD render_sync_now(void);
+static DWORD render_sync_start(void);
 static void thread_log(const char *what, unsigned idx);
 static void frame_tick(void) {
     if (!vm_thread) vm_thread = GetCurrentThreadId();
     playback_controls();
-    if (render_sync) frame_start_virtual = render_sync_now();
+    if (render_sync) frame_start_virtual = render_sync_start();
     speed = speed_want > 1 && capture_near(frame + 1) ? 1 : speed_want;
     ++frame;
     if (tracing) {
@@ -1364,13 +1365,38 @@ static unsigned nexports;
  * chain's Present in frames FROM..TO, in order (recorder.log "tl" lines). */
 static unsigned thread_log_from, thread_log_to;
 static volatile LONG thread_log_seq;
+/* Under the render sync the same events always go to a ring in memory, written to
+ * recorder.log ("tr" lines) when a pass's frame skips one (thread_log_dump): the
+ * rare passes labelled one frame late (fh-kanako-easy 38,896) are then on record. */
+#define TL_RING 2048u
+static struct { unsigned seq, frame, tid, idx, ms, logic, pass; const char *what; } tl_ring[TL_RING];
 static void thread_log(const char *what, unsigned idx) {
+    unsigned seq = (unsigned)__atomic_add_fetch(&thread_log_seq, 1, __ATOMIC_SEQ_CST);
+    unsigned ms = GetTickCount();   /* the DLL's own import: not the wrapped one */
+    if (render_sync) {
+        unsigned i = seq % TL_RING;
+        tl_ring[i].seq = seq; tl_ring[i].frame = frame; tl_ring[i].tid = (unsigned)GetCurrentThreadId();
+        tl_ring[i].idx = idx; tl_ring[i].ms = ms; tl_ring[i].logic = logic_ended; tl_ring[i].pass = pass_frame; tl_ring[i].what = what;
+    }
     if (!thread_log_from || frame < thread_log_from || frame > thread_log_to) return;
     char line[200]; DWORD w;
-    unsigned ms = GetTickCount();   /* the DLL's own import: not the wrapped one */
-    unsigned n = fmt(line, sizeof line, "tl %u f%u t%u %s %u @%u\n", (unsigned)__atomic_add_fetch(&thread_log_seq, 1, __ATOMIC_SEQ_CST), frame,
-                     (unsigned)GetCurrentThreadId(), what, idx, ms);
+    unsigned n = fmt(line, sizeof line, "tl %u f%u t%u %s %u @%u\n", seq, frame, (unsigned)GetCurrentThreadId(), what, idx, ms);
     if (log_h != INVALID_HANDLE_VALUE) WriteFile(log_h, line, n, &w, NULL);
+}
+static unsigned thread_log_dumps;
+static void thread_log_dump(const char *why, unsigned a, unsigned b) {
+    if (log_h == INVALID_HANDLE_VALUE || thread_log_dumps++ >= 4) return;
+    char line[240]; DWORD w;
+    unsigned n = fmt(line, sizeof line, "render sync: %s: pass labelled %u after %u (tr: seq frame thread event idx @ms logic_ended pass_frame)\n", why, a, b);
+    WriteFile(log_h, line, n, &w, NULL);
+    unsigned last = (unsigned)thread_log_seq;
+    for (unsigned k = last > TL_RING - 1 ? last - (TL_RING - 1) : 1; k <= last; ++k) {
+        unsigned i = k % TL_RING;
+        if (tl_ring[i].seq != k || !tl_ring[i].what) continue;
+        n = fmt(line, sizeof line, "tr %u f%u t%u %s %u @%u l%u p%u\n", tl_ring[i].seq, tl_ring[i].frame, tl_ring[i].tid,
+                tl_ring[i].what, tl_ring[i].idx, tl_ring[i].ms, tl_ring[i].logic, tl_ring[i].pass);
+        WriteFile(log_h, line, n, &w, NULL);
+    }
 }
 
 __attribute__((used)) void __cdecl export_pre(export_hook *e) {
@@ -1542,30 +1568,69 @@ static DWORD virtual_time(DWORD now) {
 }
 /* The logic thread's clock under the render sync. It advances only by the real time
  * between two reads (times --speed) from the last value it gave, so a hold (it does
- * not advance) never makes it jump afterwards. While a frame's logic runs it stays
- * within 17 ms of the frame's start, so a slow frame (loading) leaves no later frame
- * overdue. Between frames it moves at most 12 ms per read: the frame timer polls it,
- * and a step shorter than a frame (16.7 ms) can pass a due time but never two, even
- * when a wake-up comes late (at --speed 8 two real milliseconds are a whole frame) or
- * the timer waits several frames (after its catch-up limit, 00419910). */
-#define RENDER_SYNC_TICK_CAP_MS 17u
+ * not advance) never makes it jump afterwards. Between frames it moves at most 12 ms
+ * per read: the frame timer polls it, and a step shorter than a frame (16.7 ms) can
+ * pass a due time but never two, even when a wake-up comes late (at --speed 8 two real
+ * milliseconds are a whole frame) or the timer waits several frames (after its
+ * catch-up limit, 00419910). So a frame starts less than 12 ms after it fell due; its
+ * start is read without moving the clock, and while its logic runs the clock stays
+ * within 4 ms of that, short of the next frame's due time, until the hold after
+ * avs_post_interactive. With 17 ms here the next frame could fall due while a slow
+ * frame's logic ran (a loaded machine, draw captures): the timer then ran it during
+ * the pass of the held one, the engine wakes the renderer only when it is idle, so
+ * that frame got no pass and the hold waited out its timeout (notes/30).
+ * Between frames only the timer's own read (AVS::Time 00417ad0 called from 00419910)
+ * moves the clock: the timer reads the clock once and runs every frame due by then,
+ * and the poll loop around it (00417e30) reads the clock again before its Sleep(1).
+ * When that read also moved the clock, two steps (24 ms) lay between two reads of
+ * the timer, it found two frames due and ran them back to back; the pass of the
+ * first then carried the second's number (about 3 in a million frames, notes/30).
+ * The real time between other reads is kept for the timer's next read.
+ * Even so a frame was once run back to back with the one before (fh3 toutetu-furthest
+ * 47,606, which the step bounds above should rule out), so after the startup frames
+ * the timer's read is also bounded by the timer's own schedule: the timer object
+ * (esi in 00419910) has the base time (+0x08), the scheduled time (+0x10), a
+ * nanosecond remainder (+0x18) and the interval (+0x50, 16 ms + 666,666,667 ns at
+ * +0x58); the next frame falls due when now + remainder / 10^9 - base - scheduled
+ * reaches the interval. The read gives at most 4 ms past that, so the timer finds one
+ * frame due, and with the frame's own 4 ms the hold stays 8 ms past it, short of the
+ * next (16 or 17 ms on). */
+#define RENDER_SYNC_TICK_CAP_MS 4u
 #define RENDER_SYNC_STEP_MS 12u
-#define RENDER_SYNC_TIMEOUT_MS 1000u
+#define RENDER_SYNC_TIMEOUT_MS 5000u
 #define RENDER_SYNC_STARTUP_MS 100u
+#define RENDER_SYNC_PASS_TIMEOUT_MS 30000u
 static DWORD lc_value, lc_real;   /* last value given, and the real time of that read */
 static int lc_started;
 static unsigned render_sync_startup;   /* frames held before the first pass, not presented */
 static unsigned held_frame;       /* frame the logic clock stands still after (0: running) */
 static unsigned released_frame;   /* last frame held (not held again after a timeout) */
 static DWORD held_since;
+static int lc_timer_read;         /* this read is the frame timer's (hk_TGT) */
+static unsigned char *timer_obj;  /* game.exe's frame timer, from its first read */
+#define RENDER_SYNC_STARTUP_FRAMES 20u   /* the loading frames keep the timer's own catch-up */
+#define RENDER_SYNC_DUE_LATE_MS 4u
+/* The clock value at which the timer's next frame falls due (00419910). */
+static int timer_due(DWORD *due) {
+    if (!timer_obj) return 0;
+    unsigned long long base = *(unsigned long long *)(timer_obj + 0x08), sched = *(unsigned long long *)(timer_obj + 0x10);
+    unsigned long long ns = *(unsigned long long *)(timer_obj + 0x18), interval = *(unsigned long long *)(timer_obj + 0x50);
+    if (ns >> 32) return 0;
+    *due = (DWORD)(base + sched + interval - (unsigned)ns / 1000000000u);
+    return 1;
+}
 static DWORD logic_clock(DWORD now, int advance) {
     if (!lc_started) { lc_value = virtual_time(now); lc_real = now; lc_started = 1; return lc_value; }
+    if (advance && frame && logic_ended == frame && !lc_timer_read) return lc_value;
     DWORD elapsed = now - lc_real;
     lc_real = now;
     if (advance && (int)elapsed > 0) {
-        DWORD step = elapsed * (speed ? speed : 1), v;
-        if (frame && logic_ended == frame) v = lc_value + (step > RENDER_SYNC_STEP_MS ? RENDER_SYNC_STEP_MS : step);
-        else {
+        DWORD step = elapsed * (speed ? speed : 1), v, due;
+        if (frame && logic_ended == frame) {
+            v = lc_value + (step > RENDER_SYNC_STEP_MS ? RENDER_SYNC_STEP_MS : step);
+            if (frame > RENDER_SYNC_STARTUP_FRAMES && timer_due(&due) && (int)(v - due) > (int)RENDER_SYNC_DUE_LATE_MS)
+                v = due + RENDER_SYNC_DUE_LATE_MS;
+        } else {
             v = lc_value + step;
             if (frame_start_virtual && (int)(v - frame_start_virtual) > (int)RENDER_SYNC_TICK_CAP_MS)
                 v = frame_start_virtual + RENDER_SYNC_TICK_CAP_MS;
@@ -1580,16 +1645,22 @@ static DWORD render_sync_clock(DWORD now) {
      * which the frame timer runs back to back): hold the latest one instead. */
     if (held_frame && logic_ended == frame && frame > held_frame) {
         thread_log("overtaken", held_frame);
+        if (frame > RENDER_SYNC_STARTUP_FRAMES) thread_log_dump("frame overtaken", frame, held_frame);
         held_frame = 0;
     }
     if (held_frame) {
         /* Before the renderer has started a pass (loading) nothing will be presented;
          * the short hold only keeps the clock from running ahead of the frames. */
-        int timed_out = now - held_since > (pass_seen ? RENDER_SYNC_TIMEOUT_MS : RENDER_SYNC_STARTUP_MS);
+        /* Once the pass of the held frame has begun it is waited for (up to 30 s): draw
+         * captures read back during it, and a covered window can block Present for many
+         * seconds (DXGI_STATUS_OCCLUDED). Releasing then would let the next frame run
+         * during that pass, and the next frame would get no pass of its own. */
+        DWORD limit = !pass_seen ? RENDER_SYNC_STARTUP_MS : pass_frame >= held_frame ? RENDER_SYNC_PASS_TIMEOUT_MS : RENDER_SYNC_TIMEOUT_MS;
+        int timed_out = now - held_since > limit;
         if (presented_frame < held_frame && !timed_out) return logic_clock(now, 0);
         if (presented_frame < held_frame && !pass_seen) ++render_sync_startup;
         else if (presented_frame < held_frame && render_sync_missed++ < 20)
-            logm("render sync: frame %u not presented within %u ms (last presented %u)\n", held_frame, RENDER_SYNC_TIMEOUT_MS, presented_frame, 0);
+            logm("render sync: frame %u not presented within %u ms (last presented %u)\n", held_frame, limit, presented_frame, 0);
         thread_log("release", presented_frame);
         logic_clock(now, 0);   /* the held time does not count */
         released_frame = held_frame; held_frame = 0;
@@ -1607,12 +1678,43 @@ static DWORD render_sync_clock(DWORD now) {
 static DWORD render_sync_now(void) {
     return real[F_TGT] ? logic_clock(((DWORD (WINAPI *)(void))real[F_TGT])(), !held_frame) : 0;
 }
+/* A frame's start: read without moving the clock (see logic_clock). */
+static DWORD render_sync_start(void) {
+    return real[F_TGT] ? logic_clock(((DWORD (WINAPI *)(void))real[F_TGT])(), 0) : 0;
+}
+
+/* The frame timer 00419910 reads the clock through AVS::Time 00417ad0 (push ebp; mov
+ * ebp,esp; call [timeGetTime]; xor edx,edx; pop ebp; ret): when this call returns into
+ * 00417ad0, its frame holds the address it returns to. */
+static int timer_read(void *ra, void **frame_ptr, unsigned esi) {
+    if ((unsigned)ra != game_base + 0x17ad9) return 0;
+    void **time_frame = (void **)frame_ptr[0];   /* 00417ad0's ebp, saved by our prologue */
+    unsigned caller = (unsigned)time_frame[1] - game_base;
+    if (caller < 0x19910 || caller >= 0x19c10) return 0;
+    /* The schedule read at 00419994 (esi = the timer, its +0x24 the AVS::Time object). */
+    if (!timer_obj && caller == 0x19997) {
+        unsigned **time_obj = *(unsigned ***)(esi + 0x24);
+        if (time_obj && (*time_obj)[3] == game_base + 0x17ad0) {
+            timer_obj = (unsigned char *)esi;
+            logm("render sync: frame timer at %x, interval %u ms %u ns\n", esi, *(unsigned *)(esi + 0x50), *(unsigned *)(esi + 0x58), 0);
+        }
+    }
+    return 1;
+}
 
 static DWORD WINAPI hk_TGT(void) {
+    unsigned esi;   /* the caller's esi, untouched by our prologue and 00417ad0 */
+    __asm__ volatile("movl %%esi, %0" : "=m"(esi) : : "memory");
     DWORD now = ((DWORD (WINAPI *)(void))real[F_TGT])(), r = now;
     if (synthetic && vm_thread && GetCurrentThreadId() == vm_thread) {
         if (render_sync) {
+            lc_timer_read = timer_read(__builtin_return_address(0), (void **)__builtin_frame_address(0), esi);
             r = render_sync_clock(now);
+            if (lc_timer_read) {   /* the timer's view, for thread_log_dump */
+                static DWORD last_timer_value; DWORD due;
+                if (r != last_timer_value) { last_timer_value = r; thread_log("timer", r); if (timer_due(&due)) thread_log("due", due); }
+            }
+            lc_timer_read = 0;
         } else r = virtual_time(now);
     }
     t_time(F_TGT, __builtin_return_address(0), r);

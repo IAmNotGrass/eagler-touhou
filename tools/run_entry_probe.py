@@ -183,6 +183,8 @@ def main():
         help="play a replay of the original (.th175r from the replay mod, notes/25) as th175rec.exe does: its keys, "
              "controllers, recorded results, starting saves and vspace bounds; the game version must match the replay's")
     parser.add_argument('--batch',action='store_true',help='with --play: no window pacing, the window stays hidden')
+    parser.add_argument('--no-dxvk-shaders',action='store_true',
+        help="use the host's own translation of every shader even when work/dxvk-shaders holds the original's (tools/dxvk_shaders.py)")
     parser.add_argument('--game-dir',type=Path,default=Path.home()/'.local/share/Steam/steamapps/common/th175',
         help='the game folder whose game.exe/data.cga/data.cgb a replay is checked against (only read)')
     parser.add_argument('--record',nargs='?',type=Path,const=Path(''),metavar='DIR',
@@ -252,6 +254,15 @@ def main():
                 fcntl.flock(lock,fcntl.LOCK_EX)
                 shader_map,reports=prepare(args.extract,work/'shaders',args.cross)
             if any(not r['success'] for r in reports):raise ValueError('entry shader translation failed; see shader cache report')
+            # The original's own shader arithmetic, where DXVK's SPIR-V of it is at hand
+            # (desktop GLES 3.2 only: it needs precise and fma; notes/28 round 17).
+            dxvk=project/'work/dxvk-shaders'
+            if not args.no_dxvk_shaders and (dxvk/'map.json').exists():
+                from dxvk_shaders import build as dxvk_build
+                with open(work/'shaders.lock','w') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                    shader_map,made,replaced,missing=dxvk_build(dxvk,shader_map)
+                print(f'DXVK_SHADERS {made} from the original, {replaced} replaced',flush=True)
         if shader_map:command+=['--shader-map',str(shader_map.resolve())]
         if args.show_window:command.append('--show-window')
         if args.frames:command += ['--frames',str(args.frames)]

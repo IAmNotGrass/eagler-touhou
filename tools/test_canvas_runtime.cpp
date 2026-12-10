@@ -120,8 +120,9 @@ static size_t plot_checks(ProbeSDL &sdl){
     c->clear();auto &font=c->append(probe_canvas::Canvas::Draw);font.text=glyph;font.blend=0;font.color={{0.9f,0.6f,0.1f,0.8f}};engine.publish(c);engine.flush(sdl);expected.assign(32*24*4,0);
     for(int x=0;x<5;x++){expected[x*4]=230;expected[x*4+1]=153;expected[x*4+2]=26;float a=std::min(1.0f,(mask[x*4]/255.0f-0.5f)*3.5f+0.5f)*0.8f;expected[x*4+3]=(unsigned char)std::lround(std::max(0.0f,a)*255);}compare(read_pixels(sdl,output),expected,1);
     c->clear();auto &colored_font=c->append(probe_canvas::Canvas::Draw);colored_font.text=glyph;colored_font.blend=0;colored_font.color={{0.9f,0.6f,0.1f,0.8f}};engine.publish(c);
+    // A run colour (\C) with no negative component replaces the box colour; alpha stays the box's (0f374440, notes/07).
     glyph->tint={{0.5f,0,1}};engine.flush(sdl);expected.assign(32*24*4,0);
-    for(int x=0;x<5;x++){expected[x*4]=115;expected[x*4+1]=0;expected[x*4+2]=26;float a=std::min(1.0f,(mask[x*4]/255.0f-0.5f)*3.5f+0.5f)*0.8f;expected[x*4+3]=(unsigned char)std::lround(std::max(0.0f,a)*255);}compare(read_pixels(sdl,output),expected,1);
+    for(int x=0;x<5;x++){expected[x*4]=128;expected[x*4+1]=0;expected[x*4+2]=255;float a=std::min(1.0f,(mask[x*4]/255.0f-0.5f)*3.5f+0.5f)*0.8f;expected[x*4+3]=(unsigned char)std::lround(std::max(0.0f,a)*255);}compare(read_pixels(sdl,output),expected,1);
     // Presentation scales the complete logical scene into a resized window;
     // unlike offscreen targets, its viewport follows the real output buffer.
 #ifdef __EMSCRIPTEN__
@@ -138,6 +139,16 @@ static size_t plot_checks(ProbeSDL &sdl){
     // and implement the native layer-specific culling/scale/color behavior.
     auto map=std::make_shared<probe_tilemap::State>();map->cols=3;map->rows=2;map->grid=4;map->layers={{0,1,65535,1,0,1}};
     for(int i=0;i<2;++i){probe_tilemap::Chip chip;chip.sprite.rect={{0,0,4,4,0,0}};map->chips.emplace(i,chip);}
+    // A chip Sprite's first draw has no area: Layer.Draw prepares each cell's chip, then
+    // draws it, and prepare copies the geometry of the chip's previous prepare. So the
+    // first cell that uses a chip paints nothing and later cells, even in the same pass,
+    // are whole: here only row 1 (chips 1, 0, 1).
+    {auto first=std::make_shared<probe_canvas::TileLayer>();first->map=map;first->images=std::make_shared<probe_canvas::TileImages>();
+     (*first->images)[0]=sdl.rgba(1,1,Pixels{255,0,0,255});(*first->images)[1]=sdl.rgba(1,1,Pixels{0,255,0,255});first->index=0;
+     c->clear();c->append(probe_canvas::Canvas::Draw).tiles=first;engine.publish(c);engine.flush(sdl);expected.assign(32*24*4,0);
+     for(int y=4;y<8;++y)for(int x=0;x<12;++x){int id=map->layers[0][3+x/4];size_t at=(y*32+x)*4;expected[at+id]=255;expected[at+3]=255;}
+     compare(read_pixels(sdl,output),expected,0);
+     for(auto &chip:map->chips)if(!*chip.second.sprite.prepared)throw std::runtime_error("layer draw did not prepare its chips");}
     auto tile_images=std::make_shared<probe_canvas::TileImages>();(*tile_images)[0]=sdl.rgba(1,1,Pixels{255,0,0,255});(*tile_images)[1]=sdl.rgba(1,1,Pixels{0,255,0,255});
     auto tile_layer=std::make_shared<probe_canvas::TileLayer>();tile_layer->map=map;tile_layer->images=tile_images;tile_layer->index=0;
     c->clear();auto &tiles=c->append(probe_canvas::Canvas::Draw);tiles.tiles=tile_layer;tiles.transform.clipped=true;tiles.transform.clip={{2,1,9,7}};

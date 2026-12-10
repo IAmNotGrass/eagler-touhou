@@ -10,6 +10,7 @@ struct Transform {
     bool clipped=false,centered=false,scaled_before=false,rotated=false,scaled_after=false;
     std::array<float,4> clip={{0,0,-1,-1}}; // x,y,width,height
     std::array<float,2> center={{0,0}},before={{1,1}},after={{1,1}},translate={{0,0}};
+    std::array<float,2> origin={{0,0}};   // the canvas origin at draw time (ints in the original)
     float angle=0;
     void scale(float x,float y){if(rotated){after={{x,y}};scaled_after=true;}else{before={{x,y}};scaled_before=true;}}
     void rotate(float z){angle=z;rotated=true;}
@@ -18,8 +19,13 @@ using Quad=std::array<std::array<float,4>,4>;
 inline Quad transform_quad(Quad quad,const Transform &t,int screen_width,int screen_height){
     if(screen_width<=0 || screen_height<=0)throw std::runtime_error("invalid screen geometry dimensions");
     const double cosine=std::cos((double)t.angle),sine=std::sin((double)t.angle);
+    // Image/Sprite keep the position as (-w/2 + x, h/2 - y) (prepare, then translate
+    // 0f380100/0f381640); draw (0f380150/0f381690) takes away the canvas origin there:
+    // (b0 - ox) and (oy + b4), each rounded to single. Subtracting the origin from the
+    // translation first rounds differently (a vertex 2 ulps off moved a 1/256 snap).
     float bx=f32(screen_width*-0.5),by=f32(screen_height*0.5);
     bx=f32(bx+(double)t.translate[0]);by=f32(by-(double)t.translate[1]);
+    bx=f32(bx-(double)t.origin[0]);by=f32((double)t.origin[1]+by);
     for(auto &point:quad){
         if(t.centered){point[0]=f32(point[0]-(double)t.center[0]);point[1]=f32(point[1]+(double)t.center[1]);}
         if(t.scaled_before){point[0]=f32(point[0]*(double)t.before[0]);point[1]=f32(point[1]*(double)t.before[1]);}

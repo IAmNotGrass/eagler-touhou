@@ -51,7 +51,8 @@ def main():
  case('undefined_chip',prefix,'undefined chip',m=map[:-2]+struct.pack('<H',5))
  bad=bytearray(definition);struct.pack_into('<I',bad,20+110,0xffffffff);case('bad_blob_size',prefix,'resource length',d=bytes(bad))
  bad=bytearray(definition);bad[20+110+24]=0;case('unknown_child_type',prefix,'unknown tile resource type',d=bytes(bad))
- for name,suffix in [('active_area','local c=_composition_create_canvas(16);c.clear();_tilemap_set_activearea(m,4,0,0,0);m.layer[0].plot(c);c.publish();'),('canvas_tiles','local c=_composition_create_canvas(16);c.clear();c.plot(m.layer[0]).clipping(2,1,0,9,7,0);c.publish();m=null;collectgarbage();'),('immediate_layer','local c=_composition_create_canvas(16);c.clear();m.layer[0].plot(c);c.publish();m=null;collectgarbage();')]:case(name,'_system_set_clientrect(32,24);'+prefix+suffix,gpu=True)
+ # Each chip is a composition Sprite whose first draw has no area (notes/28 round 20), so every case draws the layer twice.
+ for name,suffix in [('active_area','local c=_composition_create_canvas(16);c.clear();_tilemap_set_activearea(m,4,0,0,0);m.layer[0].plot(c);m.layer[0].plot(c);c.publish();'),('canvas_tiles','local c=_composition_create_canvas(16);c.clear();c.plot(m.layer[0]).clipping(2,1,0,9,7,0);c.plot(m.layer[0]).clipping(2,1,0,9,7,0);c.publish();m=null;collectgarbage();'),('immediate_layer','local c=_composition_create_canvas(16);c.clear();m.layer[0].plot(c);m.layer[0].plot(c);c.publish();m=null;collectgarbage();')]:case(name,'_system_set_clientrect(32,24);'+prefix+suffix,gpu=True)
  results=[]
  with tempfile.TemporaryDirectory(prefix='th175-tile-') as directory:
   root=Path(directory);(root/'atlas.png').write_bytes(png())
@@ -60,7 +61,7 @@ def main():
    mount=root/'mount.tsv';mount.write_text(''.join(f'{fnv(n):08x}\t{root/f}\n' for n,f in [('test.nut','test.nut'),('data/test.tiledef','def'),('data/test.tilemap','map'),('data/atlas.png','atlas.png')]))
    env=os.environ.copy();env.update(SDL_AUDIO_DRIVER='dummy');flags=['--sdl']
    # The client rectangle only sizes the window; the 32x24 screen is the resolution (composition 0f372500).
-   if gpu:env.update(SDL_RENDER_DRIVER='opengl');env.pop('SDL_VIDEO_DRIVER',None);flags+=['--resolution','32x24','--canvas-capture',str(a.work/(name+'.bmp'))]
+   if gpu:env.update(SDL_RENDER_DRIVER='opengles2');env.pop('SDL_VIDEO_DRIVER',None);flags+=['--resolution','32x24','--canvas-capture',str(a.work/(name+'.bmp'))]
    else:env.update(SDL_VIDEO_DRIVER='dummy',SDL_RENDER_DRIVER='software')
    r=subprocess.run([str(a.binary.resolve()),str(mount),'test.nut',*flags],capture_output=True,text=True,env=env,timeout=30);(a.work/(name+'.log')).write_text(r.stdout+r.stderr)
    assert r.returncode==(1 if error else 0) and (not error or error in r.stdout+r.stderr),(name,r.returncode,r.stdout,r.stderr)

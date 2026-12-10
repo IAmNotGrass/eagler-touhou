@@ -146,7 +146,7 @@ struct RenderMetadata {
     probe_animation::Pointer pointer;int gif_width=0,gif_height=0;   // kind "framepointer"
 #ifdef TH175_SDL
     std::shared_ptr<ProbeSDL::Image> image,target;
-    std::array<float,6> sprite_rect={{0,0,0,0,0,0}};
+    std::array<float,6> sprite_rect={{0,0,0,0,0,0}};std::shared_ptr<bool> sprite_prepared;   // kind "sprite"
     std::shared_ptr<probe_canvas::Canvas> canvas;
     std::shared_ptr<probe_canvas::TileLayer> tile_layer;
     std::shared_ptr<probe_tilemap::State> tile_state;
@@ -225,6 +225,8 @@ static bool apply_framepointer(HSQUIRRELVM v,SQInteger index,probe_canvas::Canva
     if(frame<0 || frame>=(int)command.image->frames.size())throw std::runtime_error("framepointer keyframe has no GIF frame");
     command.frame=(size_t)frame;command.sprite=true;
     command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+    // The keyframe was prepared when the pointer moved to it (framepointer_prepare_key).
+    command.sprite_prepared.reset();
     if(auto *params=timeline.params_at(key)){
         command.frame_offset={{params->offset_x,params->offset_y}};
         command.transform.centered=true;command.transform.center={{-params->offset_x,-params->offset_y}};
@@ -245,8 +247,11 @@ static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value,bool finite
 static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Canvas::Command &command){
     SQUserPointer pointer=nullptr;
     if(SQ_SUCCEEDED(sq_getinstanceup(v,index,&pointer,&render_type_tag)) && pointer){auto &object=*(RenderMetadata*)pointer;
-        if(object.kind=="sprite"){command.sprite=true;command.sprite_rect=object.sprite_rect;}
-        else if(object.kind=="tile_chip" && object.tile_state){command.sprite=true;auto &r=object.tile_state->chips.at(object.tile_index).sprite.rect;for(size_t i=0;i<6;++i)command.sprite_rect[i]=r[i];}
+        if(object.kind=="sprite"){command.sprite=true;command.sprite_rect=object.sprite_rect;command.sprite_prepared=object.sprite_prepared;}
+        else if(object.kind=="tile_chip" && object.tile_state){command.sprite=true;auto &chip=object.tile_state->chips.at(object.tile_index).sprite;for(size_t i=0;i<6;++i)command.sprite_rect[i]=chip.rect[i];
+            // The chip's own Sprite, shared with layer.plot and Layer.Draw: its first draw
+            // anywhere has no area (mapparts/step_rect*, toutetu-furthest 84,208).
+            if(!chip.animated)command.sprite_prepared=chip.prepared;}
         // A GIF resource (AnimationSet_GIF, vtable 0f3aaa5c) forwards clipping,
         // center, rotate, scale, translate and draw to its keyframe 0 drawable, a
         // Sprite of that whole frame (0f37e430..0f37e750). Sprite geometry differs
@@ -257,6 +262,7 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
             if(frame<0 || frame>=(int)command.image->frames.size())frame=0;
             command.frame=(size_t)frame;command.sprite=true;
             command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+            command.sprite_prepared=object.timeline->prepared_flag(0);
         }
     }
 }
@@ -308,7 +314,7 @@ template<class T> static void text_cells(ProbeSDL *sdl,const probe_text::Bitmap 
     out.atlas.reset();out.cells.clear();
     if(b.atlas.empty())return;
     out.atlas=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.atlas_width,b.atlas_height,b.atlas).release());
-    for(auto &c:b.cells)out.cells.push_back({(float)c.x,(float)c.y,(float)c.w,(float)c.h,(float)c.ax,(float)c.ay,c.tint});
+    for(auto &c:b.cells)out.cells.push_back({(float)c.x,(float)c.y,(float)c.w,(float)c.h,(float)c.ax,(float)c.ay,c.tint,c.key});
 }
 static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &name){
     std::string path=normalize(name);if(path.empty())return nullptr;
@@ -436,12 +442,26 @@ static void plang_plot(HSQUIRRELVM v,probe_canvas::Canvas &canvas,probe_plang::I
 // Canvas state setters (composition 0f388530 / 0f3886b0 / 0f3887f0 / 0f3888e0):
 // set_clippingarea(l, t, r, b) and default_clipping(i, 6 floats) / default_color(i,
 // r, g, b) / default_blend(i, mode, alpha) return nothing and end the modifier
-// chain. Their effect on drawing is not implemented yet (it is not visible to scripts).
+// chain. set_clippingarea queues the canvas scissor (probe_canvas.hpp ClipArea);
+// the other three have no drawing effect here yet (no script relies on one).
 static SQInteger canvas_state(HSQUIRRELVM v,int arguments,const char *usage){
     if(sq_gettop(v)!=arguments+1)return sq_throwerror(v,usage);
     host(v).composition.chain.reset();return 0;
 }
-static SQInteger canvas_clippingarea(HSQUIRRELVM v){return canvas_state(v,4,"invalid arguments. (USAGE: canvas.set_clippingarea(_left, _top, _right, _bottom);)");}
+// 0f388530 reads each edge with sq_getinteger into a -1 default (a float truncates;
+// anything else leaves -1) and calls Canvas +0x60 (0f378200), which queues command
+// type 9 and returns E_FAIL, ignored, when the ring is full.
+static SQInteger canvas_clippingarea(HSQUIRRELVM v){
+    if(sq_gettop(v)!=5)return sq_throwerror(v,"invalid arguments. (USAGE: canvas.set_clippingarea(_left, _top, _right, _bottom);)");
+    std::array<int32_t,4> rect={{-1,-1,-1,-1}};
+    for(int i=0;i<4;++i){SQInteger value;if(SQ_SUCCEEDED(sq_getinteger(v,2+i,&value)))rect[i]=(int32_t)value;}
+    host(v).composition.chain.reset();
+    SQUserPointer p=nullptr;   // a non-canvas receiver does nothing (no error), as in native
+    if(SQ_FAILED(sq_getinstanceup(v,1,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->canvas)return 0;
+    auto &self=((RenderMetadata*)p)->canvas;
+    if((self->write+1)%self->capacity!=self->read)self->append(probe_canvas::Canvas::ClipArea).clip_area=rect;
+    return 0;
+}
 static SQInteger canvas_default_clipping(HSQUIRRELVM v){return canvas_state(v,7,"invalid arguments. (USAGE: canvas.Clipping(_x, _y, _z, _w, _h, _t);)");}
 static SQInteger canvas_default_color(HSQUIRRELVM v){return canvas_state(v,4,"invalid arguments. (USAGE: canvas.Color(_r, _g, _b);)");}
 static SQInteger canvas_default_blend(HSQUIRRELVM v){return canvas_state(v,3,"invalid arguments. (USAGE: canvas.Blend(_mode, _alpha);)");}
@@ -564,14 +584,21 @@ static RenderMetadata *framepointer_self(HSQUIRRELVM v){
     if(SQ_FAILED(sq_getinstanceup(v,1,&p,&render_type_tag)) || !p)return nullptr;
     auto *object=(RenderMetadata*)p;return object->kind=="framepointer" && object->timeline?object:nullptr;
 }
+// A FramePointer that moves to another keyframe prepares that keyframe's drawable
+// unless it is ready (constructor 0f37c740: +0x18 becomes the keyframe's drawable,
+// whose +0x10 runs when +0x4c says no), so neither its own draws nor the GIF's
+// keyframe-0 draws start with the empty first prepare.
+static void framepointer_prepare_key(RenderMetadata &object){
+    if(auto flag=object.timeline->prepared_flag(object.timeline->frame_at(object.pointer.tick)))*flag=true;
+}
 static SQInteger framepointer_step(HSQUIRRELVM v){
     auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
-    self->pointer.step(*self->timeline);return 0;
+    self->pointer.step(*self->timeline);framepointer_prepare_key(*self);return 0;
 }
 static SQInteger framepointer_seek(HSQUIRRELVM v){
     auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
-    SQInteger to=-1;sq_getinteger(v,2,&to);self->pointer.seek(*self->timeline,(int)to);return 0;
+    SQInteger to=-1;sq_getinteger(v,2,&to);self->pointer.seek(*self->timeline,(int)to);framepointer_prepare_key(*self);return 0;
 }
 static SQInteger framepointer_get(HSQUIRRELVM v){
     const SQChar *key=nullptr;sq_getstring(v,2,&key);std::string name=key?key:"";
@@ -826,7 +853,7 @@ static SQInteger create_canvas(HSQUIRRELVM v) {
     RenderMetadata *obj=new RenderMetadata;obj->kind="canvas";obj->capacity=capacity;
 #ifdef TH175_SDL
     if(host(v).sdl){
-        try{obj->canvas=std::make_shared<probe_canvas::Canvas>((size_t)capacity);}
+        try{obj->canvas=std::make_shared<probe_canvas::Canvas>((size_t)capacity);obj->canvas->scissor={{0,0,host(v).composition.screen_width,host(v).composition.screen_height}};}
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif
@@ -837,7 +864,7 @@ static SQInteger create_canvas(HSQUIRRELVM v) {
 static SQInteger create_sprite(HSQUIRRELVM v){
     if(sq_gettop(v)!=8)return sq_throwerror(v,"_composition_create_sprite(resource,left,top,width,height,center_x,center_y)");
     SQUserPointer source=nullptr;if(SQ_FAILED(sq_getinstanceup(v,2,&source,&render_type_tag)) || !source || !((RenderMetadata*)source)->image)return sq_throwerror(v,"sprite requires an image resource");
-    std::unique_ptr<RenderMetadata> object(new RenderMetadata);object->kind="sprite";object->image=((RenderMetadata*)source)->image;
+    std::unique_ptr<RenderMetadata> object(new RenderMetadata);object->kind="sprite";object->image=((RenderMetadata*)source)->image;object->sprite_prepared=std::make_shared<bool>(false);
     for(int i=0;i<6;i++)if(!canvas_number(v,i+3,object->sprite_rect[i]))return SQ_ERROR;
     push_metadata(v,object.release());++host(v).resources;return 1;
 }
@@ -890,7 +917,7 @@ static SQInteger create_framepointer(HSQUIRRELVM v){
     if(SQ_FAILED(sq_getinstanceup(v,2,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->timeline)return 0;
     auto &source=*(RenderMetadata*)p;
     RenderMetadata *object=new RenderMetadata;object->kind="framepointer";object->timeline=source.timeline;
-    object->gif_width=source.gif_width;object->gif_height=source.gif_height;
+    object->gif_width=source.gif_width;object->gif_height=source.gif_height;framepointer_prepare_key(*object);
 #ifdef TH175_SDL
     object->image=source.image;
 #endif
@@ -924,6 +951,12 @@ static SQInteger create_resource(HSQUIRRELVM v) {
             parameters.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());found_parameters=true;break;
         }
         obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(probe_animation::gif_delays(obj->bytes),found_parameters?&parameters:nullptr));
+        // The native resource cache returns the live AnimationSet of the same path, so
+        // its keyframe drawables (and whether they were prepared) are shared until the
+        // last reference goes (notes/21; 0f385db0).
+        static std::map<std::string,std::weak_ptr<probe_animation::TimeLine::Prepared>> prepared_by_path;
+        auto &cached=prepared_by_path[path];obj->timeline->prepared=cached.lock();
+        if(!obj->timeline->prepared){obj->timeline->prepared=std::make_shared<probe_animation::TimeLine::Prepared>();cached=obj->timeline->prepared;}
         obj->gif_width=(unsigned char)obj->bytes[6]|((unsigned char)obj->bytes[7]<<8);obj->gif_height=(unsigned char)obj->bytes[8]|((unsigned char)obj->bytes[9]<<8);
     }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL

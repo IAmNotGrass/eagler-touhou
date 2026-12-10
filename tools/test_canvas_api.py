@@ -20,17 +20,17 @@ def main():
             mounts.write_text(f'{value:08x}\t{script}\n')
             selected=env
             if gpu:
-                selected=os.environ.copy();selected.pop('SDL_VIDEO_DRIVER',None);selected.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy')
+                selected=os.environ.copy();selected.pop('SDL_VIDEO_DRIVER',None);selected.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy')
             result=subprocess.run([str(args.binary.resolve()),str(mounts),'test.nut',*flags],env=selected,capture_output=True,text=True,timeout=10)
             assert result.returncode==expected,(result.returncode,result.stdout,result.stderr)
             if message:assert message in result.stdout,(message,result.stdout,result.stderr)
             count+=1
-        run('local c=_composition_create_canvas(8);c.clear();c.publish();c.clear();c.publish();c=null;collectgarbage();',message='CANVAS rendered submissions=2',flags=('--sdl','--canvas-flush'))
+        run('local c=_composition_create_canvas(8);c.clear();c.publish();c.clear();c.publish();c=null;collectgarbage();',message='CANVAS rendered submissions=2',flags=('--sdl','--canvas-flush'),gpu=True)
         run('local c=_composition_create_canvas(2);c.clear();c.clear();',1,'canvas command queue is full')
         for n in (0,1,1048577,2147483647):run(f'_composition_create_canvas({n});',1,'queue size must be between')
         run('_composition_create_canvas(4).clear(1);',1,'canvas.clear()')
         run('_composition_create_canvas(4).publish(1);',1,'canvas.publish()')
-        run('_composition_create_canvas(4).publish();',message='CANVAS rendered submissions=1',flags=('--sdl','--canvas-flush'))
+        run('_composition_create_canvas(4).publish();',message='CANVAS rendered submissions=1',flags=('--sdl','--canvas-flush'),gpu=True)
         run('_composition_create_canvas(4).clear();',1,"the index 'clear' does not exist",flags=('--metadata',))
         run('_composition_create_canvas(4).clear();',message='SUMMARY result=success')
         run('local c=_composition_create_canvas(4);for(local i=0;i<4096;i++)c.publish();',1,'composition publish queue is full')
@@ -40,7 +40,7 @@ def main():
         run(prefix+'c.blit(1,2,3,4,d,0,0,0,1);c.publish();')
         run(prefix+'local s=_composition_create_sprite(d,0,0,-1,-1,0,0);c.blit(1,2,3,4,s,0,0,0,1);c.publish();s=null;d=null;collectgarbage();')
         run(prefix+'c.plot(d,d);c.plot(d,d,d,d);c.origin(2,-3);')
-        run('local c=_composition_create_canvas(2);for(local i=0;i<10000;i++)c.origin(i,-i);c.publish();',flags=('--sdl','--canvas-flush'),message='CANVAS rendered submissions=1')
+        run('local c=_composition_create_canvas(2);for(local i=0;i<10000;i++)c.origin(i,-i);c.publish();',flags=('--sdl','--canvas-flush'),message='CANVAS rendered submissions=1',gpu=True)
         run(prefix+'c.plot(d,d,d,d,d);',1,'one to four resources')
         run(prefix+'c.plot(null);',1,'requires an image/dot/RenderTarget')
         run(prefix+'c.plot(_composition_create_textbox());')
@@ -66,9 +66,12 @@ def main():
                 b,g,r=data[offset+row*stride+x*(bits//8):offset+row*stride+x*(bits//8)+3]
                 expected=(255,0,0) if 2<=x<7 and 3<=y<7 else (0,255,0) if 20<=x<26 and 9<=y<14 else (0,0,0)
                 assert (r,g,b)==expected,(x,y,(r,g,b),expected)
-        # Sprite binding, sentinel dimensions, queue ownership, and actual pixels.
+        # Sprite binding, sentinel dimensions, queue ownership, and actual pixels. A
+        # Sprite's first draw has no area (prepare 0f380df0 draws the previous
+        # prepare's geometry, zero after the constructor), so it is plotted twice; a
+        # frame renders only the last publish, so both plots share one.
         sprite_capture=root/'sprite.bmp'
-        run('_system_set_clientrect(32,24);local c=_composition_create_canvas(8);local d=_composition_create_dot();local s=_composition_create_sprite(d,0,0,-1,-1,0,0);if(s.width!=1 || s.height!=1)throw "sprite dimensions";c.clear();c.plot(s).scale(5,4).translate(2,3).color(1,0,0).blend(0,1);c.publish();s=null;d=null;c=null;collectgarbage();',flags=('--sdl','--resolution','32x24','--canvas-capture',str(sprite_capture)),gpu=True,message='CANVAS rendered submissions=1')
+        run('_system_set_clientrect(32,24);local c=_composition_create_canvas(8);local d=_composition_create_dot();local s=_composition_create_sprite(d,0,0,-1,-1,0,0);if(s.width!=1 || s.height!=1)throw "sprite dimensions";c.clear();for(local i=0;i<2;i++)c.plot(s).scale(5,4).translate(2,3).color(1,0,0).blend(0,1);c.publish();s=null;d=null;c=null;collectgarbage();',flags=('--sdl','--resolution','32x24','--canvas-capture',str(sprite_capture)),gpu=True,message='CANVAS rendered submissions=1')
         data=sprite_capture.read_bytes();offset=struct.unpack_from('<I',data,10)[0];width,height=struct.unpack_from('<ii',data,18);bits=struct.unpack_from('<H',data,28)[0];stride=((width*bits+31)//32)*4
         assert (width,abs(height))==(32,24) and bits in (24,32)
         for y in range(24):

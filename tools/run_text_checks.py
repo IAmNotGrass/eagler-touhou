@@ -45,7 +45,7 @@ def main():
     native=work/'test_text_offsets_native'
     native_command=['g++','-std=c++17','-m32','-O2','-fno-strict-aliasing','-I',str(freetype/'include'),str(tools/'test_text_offsets_native.cpp'),'-o',str(native)]
     subprocess.run(native_command,check=True)
-    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     results=[]
     for name,argv in [('offset_native',[str(native),str(module)]),('pixels',[str(binary),str(work/'fonts.tsv'),str(work/'snapshot'),str(work),str(work/'shaders/data/shader/font_border.gl330.frag')]),('api',[sys.executable,'-I',str(tools/'test_text_api.py'),str(host),'--extract',str(args.extract.resolve())])]:
         result=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=90)

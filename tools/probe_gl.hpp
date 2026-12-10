@@ -55,7 +55,7 @@ class ProbeGL {
     GL_FN(void,GenFramebuffers,(GLsizei,GLuint*)) GL_FN(void,BindFramebuffer,(GLenum,GLuint)) GL_FN(void,FramebufferTexture2D,(GLenum,GLenum,GLenum,GLuint,GLint)) GL_FN(GLenum,CheckFramebufferStatus,(GLenum)) GL_FN(void,DeleteFramebuffers,(GLsizei,const GLuint*))
     GL_FN(void,GenSamplers,(GLsizei,GLuint*)) GL_FN(void,SamplerParameteri,(GLuint,GLenum,GLint)) GL_FN(void,BindSampler,(GLuint,GLuint)) GL_FN(void,DeleteSamplers,(GLsizei,const GLuint*))
     GL_FN(void,ActiveTexture,(GLenum)) GL_FN(void,BindTexture,(GLenum,GLuint)) GL_FN(void,GetIntegeri_v,(GLenum,GLuint,GLint*))
-    GL_FN(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) GL_FN(void,DrawArrays,(GLenum,GLint,GLsizei))
+    GL_FN(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) GL_FN(void,Scissor,(GLint,GLint,GLsizei,GLsizei)) GL_FN(void,DrawArrays,(GLenum,GLint,GLsizei))
     GL_FN(void,ClearColor,(GLfloat,GLfloat,GLfloat,GLfloat)) GL_FN(void,Clear,(GLbitfield))
     GL_FN(void,ClearBufferfv,(GLenum,GLint,const GLfloat*))
     GL_FN(void,PixelStorei,(GLenum,GLint))
@@ -69,8 +69,9 @@ class ProbeGL {
     GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0,default_mip_sampler_=0;
     GLuint pack_[2]={};int pack_frame_[2]={-1,-1},pack_w_[2]={},pack_h_[2]={};
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
+    std::array<int32_t,4> scissor_={{0,0,0,0}};std::array<int,2> scissor_screen_={{1,1}};bool scissor_on_=false;
     struct State {
-        ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];
+        ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];GLint scissor[4];
 #ifdef TH175_GLES
         const GLenum caps[4]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE};
 #else
@@ -79,7 +80,7 @@ class ProbeGL {
         GLboolean enabled[sizeof(caps)/sizeof(*caps)];
         State(ProbeGL &gl):g(gl) {
             g.GetIntegerv(GL_CURRENT_PROGRAM,&program);g.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);g.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
-            g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
+            g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_SCISSOR_BOX,scissor);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
             g.GetIntegerv(GL_PACK_ALIGNMENT,&packalignment);g.GetIntegerv(GL_PACK_ROW_LENGTH,&packrow);g.GetIntegerv(GL_PACK_SKIP_ROWS,&packrows);g.GetIntegerv(GL_PACK_SKIP_PIXELS,&packpixels);g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
             for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.GetIntegerv(GL_TEXTURE_BINDING_2D,&texture[i]);
 #ifdef TH175_GLES
@@ -97,7 +98,7 @@ class ProbeGL {
             for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i)enabled[i]=g.IsEnabled(caps[i]);
         }
         ~State() {
-            g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+            g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);g.Scissor(scissor[0],scissor[1],scissor[2],scissor[3]);
             g.BindVertexArray(vao);g.BindBuffer(GL_ARRAY_BUFFER,array);g.BindBuffer(GL_PIXEL_PACK_BUFFER,packbuffer);g.PixelStorei(GL_PACK_ALIGNMENT,packalignment);g.PixelStorei(GL_PACK_ROW_LENGTH,packrow);g.PixelStorei(GL_PACK_SKIP_ROWS,packrows);g.PixelStorei(GL_PACK_SKIP_PIXELS,packpixels);
             if(uniformslot && uniformsize>0)g.BindBufferRange(GL_UNIFORM_BUFFER,0,uniformslot,(GLintptr)uniformstart,(GLsizeiptr)uniformsize);else g.BindBufferBase(GL_UNIFORM_BUFFER,0,uniformslot);g.BindBuffer(GL_UNIFORM_BUFFER,uniformbuffer);
             for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.BindTexture(GL_TEXTURE_2D,texture[i]);g.BindSampler(i,sampler[i]);}g.ActiveTexture(active);
@@ -259,7 +260,7 @@ public:
     };
     explicit ProbeGL(SDL_Renderer *renderer):renderer_(renderer),context_(SDL_GL_GetCurrentContext()) {
 #ifdef TH175_GLES
-        if(std::string(SDL_GetRendererName(renderer))!="opengles2" || !context_)throw std::runtime_error("pixel shaders require WebGL2");
+        if(std::string(SDL_GetRendererName(renderer))!="opengles2" || !context_)throw std::runtime_error("pixel shaders require the GLES renderer (WebGL2 in a browser)");
 #else
         if(std::string(SDL_GetRendererName(renderer))!="opengl" || !context_)throw std::runtime_error("pixel shaders require the desktop OpenGL renderer");
 #endif
@@ -272,7 +273,7 @@ public:
         LOAD(GenVertexArrays) LOAD(BindVertexArray) LOAD(DeleteVertexArrays) LOAD(GenBuffers) LOAD(BindBuffer) LOAD(BufferData) LOAD(DeleteBuffers) LOAD(EnableVertexAttribArray) LOAD(VertexAttribPointer)
         LOAD(TexImage2D) LOAD(GenFramebuffers) LOAD(BindFramebuffer) LOAD(FramebufferTexture2D) LOAD(CheckFramebufferStatus) LOAD(DeleteFramebuffers)
         LOAD(GenSamplers) LOAD(SamplerParameteri) LOAD(BindSampler) LOAD(DeleteSamplers) LOAD(ActiveTexture) LOAD(BindTexture) LOAD(GetIntegeri_v)
-        LOAD(Viewport) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
+        LOAD(Viewport) LOAD(Scissor) LOAD(DrawArrays) LOAD(ClearColor) LOAD(Clear) LOAD(ClearBufferfv) LOAD(PixelStorei) LOAD(ReadPixels)
 #ifndef __EMSCRIPTEN__
         LOAD(MapBufferRange) LOAD(UnmapBuffer)
 #endif
@@ -471,7 +472,7 @@ public:
                 edits.push_back({at,{3,name[0]=='s'?"th175_sin":"th175_cos"}});trig=true;
             }
         if(edits.empty())return fragment;
-        std::sort(edits.begin(),edits.end(),[](const auto &a,const auto &b){return a.first>b.first;});
+        typedef std::pair<size_t,std::pair<size_t,const char*>> Edit;std::sort(edits.begin(),edits.end(),[](const Edit &a,const Edit &b){return a.first>b.first;});
         std::string out=fragment;
         for(auto &e:edits)out.replace(e.first,e.second.first,e.second.second);
         std::string definitions;
@@ -565,6 +566,14 @@ public:
     // Non-destructive quad drawing. Coordinates/UVs are supplied in native order
     // TL, TR, BR, BL; the caller has selected the SDL render target.
     using Quad=std::array<std::array<float,4>,4>;
+    // The canvas clipping area (probe_canvas.hpp Canvas::scissor) for the next draws.
+    // graphics_dx11 state 0x10000 turns the scissor off for all -1 and for the whole
+    // screen (0, 0, width, height); any other rect is a D3D11 scissor in target pixels.
+    void set_scissor(const std::array<int32_t,4> &rect,int screen_width,int screen_height){
+        scissor_=rect;scissor_screen_={{screen_width,screen_height}};
+        scissor_on_=!(rect[0]==-1 && rect[1]==-1 && rect[2]==-1 && rect[3]==-1)
+                 && !(rect[0]==0 && rect[1]==0 && rect[2]==screen_width && rect[3]==screen_height);
+    }
     void draw(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
               const Quad &quad,const std::array<float,4> &color,int blend,int filter,DrawBatch *batch=nullptr) {
         if(sources.empty())throw std::runtime_error("unsupported canvas output/sampler count");
@@ -573,10 +582,52 @@ public:
     }
     // canvas.line (composition 0f376ff0 kind 2): a two-vertex line list in NDC,
     // the vertex colour only (the built-in pixel shader is `mov o0, v1`).
+    // GL_LINES rasterises by the diamond-exit rule, which also lights the pixel a
+    // segment starts in; the original's lines (DXVK on Vulkan) light the pixels of
+    // the major-axis parallelogram instead. So the pixels are chosen here and drawn
+    // as small quads around their centres. Each endpoint's window coordinate is the
+    // exact ndc*size/2 + size/2 cut to binary32 toward zero, then snapped to 1/256
+    // pixel with ties to even; a column (x-major, |dx| >= |dy|) or row whose centre
+    // lies in [min, max) of the snapped endpoints lights the one pixel whose centre
+    // is in [line - 1/2, line + 1/2) across it. This matched every pixel of the 38
+    // stage-title line draws captured from 19 frames; rounding to nearest, or
+    // separate multiply and add roundings, each missed some (notes/28 round 18).
     void draw_line(Shader &shader,SDL_Texture *target,int width,int height,
                    float x0,float y0,float x1,float y1,const std::array<float,4> &color,int blend,DrawBatch *batch=nullptr) {
-        std::vector<std::array<float,4>> points={{{x0,y0,0,0}},{{x1,y1,0,0}}};
-        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_LINES,batch);
+        auto snap=[](float ndc,int size,bool flip)->int64_t {
+            // a*half is exact in double; TwoSum gives the sum's rounding error, so
+            // value+error is the exact window coordinate (y down for D3D).
+            const double half=size*0.5,a=(flip?-(double)ndc:(double)ndc)*half;
+            const double value=a+half,bb=value-a,error=(a-(value-bb))+(half-bb);
+            float window=(float)value;const double w=window;
+            if((w>0 && (w>value || (w==value && error<0))) || (w<0 && (w<value || (w==value && error>0))))
+                window=std::nextafter(window,0.0f);
+            const double t=(double)window*256.0,low=std::floor(t),fraction=t-low;
+            return (int64_t)low+(fraction>0.5 || (fraction==0.5 && std::fmod(low,2.0)!=0)?1:0);
+        };
+        int64_t ax=snap(x0,width,false),ay=snap(y0,height,true),bx=snap(x1,width,false),by=snap(y1,height,true);
+        std::vector<std::array<float,4>> points;
+        auto pixel=[&](int64_t column,int64_t row){
+            if(column<0 || row<0 || column>=width || row>=height)return;
+            float l=(float)((column+0.25)*2.0/width-1.0),r=(float)((column+0.75)*2.0/width-1.0);
+            float t=(float)(1.0-(row+0.25)*2.0/height),b=(float)(1.0-(row+0.75)*2.0/height);
+            for(auto &p:{std::array<float,2>{{l,t}},{{r,t}},{{r,b}},{{l,t}},{{r,b}},{{l,b}}})points.push_back({{p[0],p[1],0,0}});
+        };
+        // Walk the major axis u; v is the minor axis. ceil(v/256)-1 is the pixel whose
+        // centre lies in [v-1/2, v+1/2).
+        auto walk=[&](int64_t u0,int64_t v0,int64_t u1,int64_t v1,bool x_major){
+            if(u1<u0){std::swap(u0,u1);std::swap(v0,v1);}
+            int64_t du=u1-u0,dv=v1-v0;
+            for(int64_t c=(u0-128+255)>>8;c*256+128<u1;++c){
+                int64_t num=v0*du+dv*(c*256+128-u0),den=du*256; // v/256 = num/den, den > 0
+                int64_t q=num>=0?(num+den-1)/den:-((-num)/den);  // ceil
+                if(x_major)pixel(c,q-1);else pixel(q-1,c);
+            }
+        };
+        if(ax==bx && ay==by)return;
+        if(std::llabs(bx-ax)>=std::llabs(by-ay))walk(ax,ay,bx,by,true);else walk(ay,ax,by,bx,false);
+        if(points.empty())return;
+        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_TRIANGLES,batch);
     }
 private:
     void draw_primitive(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
@@ -596,6 +647,15 @@ private:
             inputs.push_back(input);
         }
         Viewport(0,0,width,height);for(GLenum cap:batch->state_.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        if(scissor_on_){
+            // Target pixels, top row first: SDL target textures keep their top row at low
+            // GL Y. The window framebuffer counts from the bottom and may be a scaled
+            // copy of the screen.
+            int64_t l=scissor_[0],t=scissor_[1],r=scissor_[2],b=scissor_[3];
+            if(!target){l=l*width/scissor_screen_[0];r=r*width/scissor_screen_[0];
+                const int64_t top=t*height/scissor_screen_[1],bottom=b*height/scissor_screen_[1];t=height-bottom;b=height-top;}
+            Enable(GL_SCISSOR_TEST);Scissor((GLint)l,(GLint)t,(GLsizei)std::max<int64_t>(0,r-l),(GLsizei)std::max<int64_t>(0,b-t));
+        }
         // Native DX11 alpha descriptor stays ONE + ONE for all composition modes.
         const GLenum src[6]={GL_ONE,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_ZERO,GL_DST_COLOR};
         const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};

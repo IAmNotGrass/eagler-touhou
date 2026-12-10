@@ -99,7 +99,7 @@ int main(int argc,char **argv){
         o.char_spacing=0;auto trailing=fonts.render("A\n",o);require(trailing.height==a.height,"trailing newline adds an extra empty line");
         auto colored=fonts.render("\\C[255,0,0]A\\C[255,0,0]",o),plain=fonts.render("A",o);
         require(colored.rgba==plain.rgba && colored.width==plain.width && colored.height==plain.height,"color command changes glyph layout");
-        require(colored.tint==std::array<float,3>{{1,0,0}} && plain.tint==std::array<float,3>{{1,1,1}},"uniform text color/reset mismatch");
+        require(colored.tint==std::array<float,3>{{1,0,0}} && plain.tint==std::array<float,3>{{-1,-1,-1}},"uniform text color/reset mismatch");   // -1: no \C, the textbox colour
         auto empty=fonts.render("",o);require(empty.rgba.empty() && empty.glyphs.empty(),"empty text placeholder texture");
         std::cout<<"TEXT_RUNTIME fonts="<<faces<<" native_lut=256 native_layouts="<<layouts<<" gpu_bitmaps="<<bitmaps<<" gpu_pixels="<<pixels<<" offset_cases="<<offset_cases<<" offset_gpu_pixels="<<offset_pixels<<" font_shader_visible="<<visible<<"\n";
         return 0;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -19,7 +20,10 @@ inline uint16_t u16(const Bytes &b,size_t p){require(p<=b.size()&&b.size()-p>=2,
 inline float f32(const Bytes &b,size_t p){uint32_t bits=u32(b,p);float f;memcpy(&f,&bits,4);require(std::isfinite(f),"nonfinite tile sprite parameter");return f;}
 // animated: the Sprite wraps a Frameset (composition 0f37e0e0), which reloads
 // every frame from the named GIF; the serialized pattern after the name is unused.
-struct Sprite {std::string path;std::array<float,6> rect={{0,0,0,0,0,0}};bool animated=false;};
+// prepared: the chip's composition Sprite has drawn once (notes/28 round 20). A
+// Sprite draws the geometry its previous draw prepared (0f380df0), so the first
+// draw of a chip after the map is loaded is empty, unless the canvas clips it.
+struct Sprite {std::string path;std::array<float,6> rect={{0,0,0,0,0,0}};bool animated=false;std::shared_ptr<bool> prepared=std::make_shared<bool>(false);};
 struct Chip {std::array<int32_t,27> fields={{}};Sprite sprite;};
 struct State {
     int cols=0,rows=0,grid=0;bool destroyed=false;

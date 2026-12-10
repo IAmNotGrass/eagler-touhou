@@ -495,6 +495,11 @@ static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
     thread_log("Present", pass_frame);
     unsigned pass = pass_frame;
     if (render_sync) {
+        /* Every logic frame gets one pass, in order: a label that skips one past the
+         * loading frames means this pass was labelled late; keep the events behind it. */
+        static unsigned last_label;
+        if (pass > last_label + 1 && last_label > 200) thread_log_dump("frame skipped", pass, last_label);
+        if (pass > last_label) last_label = pass;
         if (frame_hashes && pass) hash_back_buffer(chain, pass);
         /* Faster playback presents without waiting for the display. */
         if (speed > 1) sync = 0;
@@ -508,7 +513,12 @@ static long WINAPI capture_present_hook(void *chain, UINT sync, UINT flags) {
         logm("draws: frame %u pass captured, %u draws\n", draw_pass_frame, draw_index, 0, 0);
         draw_state = 2;
         while (draw_frame_next + 1 < draw_frame_count && draw_frames[draw_frame_next + 1] <= draw_pass_frame) ++draw_frame_next;
-        if (draw_frame_next + 1 < draw_frame_count) { draw_capture_frame = draw_frames[++draw_frame_next]; draw_state = 0; }
+        if (draw_frame_next + 1 < draw_frame_count) {
+            draw_capture_frame = draw_frames[++draw_frame_next]; draw_state = 0;
+            /* The next pass draws draw_pass_frame + 1: arm it now if that is wanted, or
+             * consecutive frames would skip one (arming happens at the Present before). */
+            if (render_sync && pass && pass + 1 >= draw_capture_frame) { draw_state = 1; draw_index = 0; draw_pass_frame = pass + 1; }
+        }
     } else if (draw_state == 0 && draw_capture_frame && (render_sync && pass ? pass + 1 >= draw_capture_frame : frame >= draw_capture_frame)) {
         /* The next pass is captured; under the render sync it draws frame pass + 1. */
         draw_state = 1; draw_index = 0; draw_pass_frame = render_sync && pass ? pass + 1 : frame;

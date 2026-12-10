@@ -368,7 +368,10 @@ struct Engine {
             bottom = bottom + bottom;
             top = top * 1.4f;
             bottom = bottom * 1.5f;
-            p->frozen = 1.96f > density;
+            // The limit at 0f438278 is 0x3ffae147, 1.4f * 1.4f in binary32, one ulp
+            // below 1.96f; a density of exactly that value is not frozen
+            // (yorigami-easy 55,696 particle 45, notes/28 round 20).
+            p->frozen = 0x1.f5c28ep+0f > density;
             p->rhs = top / bottom;
             if (p->frozen) p->pressure = 0.0f;
         }

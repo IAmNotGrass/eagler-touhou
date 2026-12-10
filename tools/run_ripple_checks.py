@@ -28,7 +28,7 @@ def main():
     objects=[host_work/(name+'.o') for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray')]
     commands.append(['g++','-std=c++11','-m32','-O2','-I',str(gif),str(source/'test_ripple_runtime.cpp'),*map(str,objects),'-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-o',str(gpu)])
     for command in commands:subprocess.run(command,check=True)
-    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     reference=work/'native-warm128.r8';checks=[]
     for name,argv in [('native',[str(native),str(args.module.resolve()),str(work/'snapshot'),str(reference)]),
                       ('gpu',[str(gpu),str(reference),str(work/'ripple-warm128.png')]),

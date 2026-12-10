@@ -22,6 +22,7 @@ import zlib
 
 DXGI_RGBA = (28, 29)    # R8G8B8A8_UNORM(_SRGB)
 DXGI_BGRA = (87, 91)    # B8G8R8A8_UNORM(_SRGB)
+DXGI_R8 = 61            # R8_UNORM
 
 
 def read_cap(path):
@@ -30,6 +31,13 @@ def read_cap(path):
         sys.exit(f'{path}: not a frame capture')
     frame, width, height, fmt, row = struct.unpack_from('<5I', data, 8)
     pixels = bytearray(data[28:28 + row * height])
+    if fmt == DXGI_R8:
+        # Glyph atlases: coverage in red, as the host stores them.
+        out = bytearray(width * height * 4)
+        for y in range(height):
+            out[y * width * 4:(y + 1) * width * 4:4] = pixels[y * row:y * row + width]
+        out[3::4] = b'\xff' * (width * height)
+        return width, height, bytes(out)
     if fmt in DXGI_BGRA:
         pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
     elif fmt not in DXGI_RGBA:
