@@ -72,17 +72,30 @@ def main():
     p.add_argument('--work',type=Path,default=project/'work/web-probe')
     p.add_argument('--assets',choices=('title','all','none'),default='title')
     p.add_argument('--trace-log',type=Path,default=project/'work/entry-probe/title-window-final.log')
+    p.add_argument('--game-dir',type=Path,default=Path.home()/'.local/share/Steam/steamapps/common/th175',
+        help='with prepared assets: the game the extraction came from; the page checks replays against its files')
     args=p.parse_args();sdk=args.sdk.resolve();output=args.work.resolve();output.mkdir(parents=True,exist_ok=True)
     compiler=sdk/'upstream/emscripten/em++.py';config=sdk/'.emscripten'
     if not compiler.is_file() or not config.is_file():p.error('Install and activate Emscripten in --sdk first')
     env=os.environ.copy();env.update(EMSDK=str(sdk),EM_CONFIG=str(config),EMCC_CORES='4')
-    vendor=project/'work/vendor/squirrel-3.1';gif=project/'work/vendor/giflib-6.1.3'
+    # TH175_VENDOR: where the pinned dependency sources are (default work/vendor), e.g. for
+    # the launcher's build of ports/th175 (tools/build-eagler.mjs).
+    vendors=Path(os.environ.get('TH175_VENDOR') or project/'work/vendor').resolve()
+    vendor=vendors/'squirrel-3.1';gif=vendors/'giflib-6.1.3'
+    # Dependency sources are named from the vendor directory, wherever it is.
+    source_name=lambda path:('vendor/'+path.relative_to(vendors).as_posix()) if path.is_relative_to(vendors) else path.relative_to(project).as_posix()
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+    from run_entry_probe import squirrel_as_original
+    squirrel_as_original(vendor)
     sources=[project/'tools/entry_probe.cpp',project/'tools/probe_squtil.cpp',*sorted((vendor/'squirrel').glob('*.cpp')),*[vendor/'sqstdlib'/(name+'.cpp') for name in ('sqstdaux','sqstdmath','sqstdstring','sqstdrex')]]
     # -mno-nontrapping-fptoint: out-of-range and NaN float->int conversions give
     # INT_MIN like x86 cvttss2si (the original), not wasm's saturating result
     # (+inf -> INT_MAX, NaN -> 0); reimu-2 frame 73,557 depends on it (notes/22).
-    common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=freetype','--use-port=vorbis']
-    objects=[]
+    # FreeType 2.10.4 from source, as the original font_ft (tools/prepare_freetype.py), not Emscripten's port.
+    from prepare_freetype import prepare as prepare_freetype, objects as freetype_objects
+    freetype=prepare_freetype(vendors)
+    common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=vorbis','-I',str(freetype/'include')]
+    objects=freetype_objects(freetype,output/'freetype',[sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-fwasm-exceptions'],env=env,jobs=4)
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
         source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
         subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
@@ -104,13 +117,23 @@ def main():
     shader_check_command[shader_check_command.index('-sEXPORTED_RUNTIME_METHODS=callMain,requestFullscreen')]='-sEXPORTED_RUNTIME_METHODS=FS,callMain,requestFullscreen'
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
-    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs'):shutil.copyfile(project/'web'/name,output/name)
-    (output/'runtime-config.json').write_text(json.dumps(dict(localAssets=args.assets!='none'))+'\n')
+    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs','th175.html','eagler-shell.mjs'):shutil.copyfile(project/'web'/name,output/name)
+    config=dict(localAssets=args.assets!='none')
+    if config['localAssets']:
+        # A replay names the game files it was recorded with (size, SHA-256); with prepared
+        # assets the page has no package files to hash, so it checks against these.
+        config['game']=[]
+        for name in ('game.exe','data.cga','data.cgb'):
+            digest=hashlib.sha256()
+            with open(args.game_dir/name,'rb') as f:
+                for block in iter(lambda:f.read(1<<20),b''):digest.update(block)
+            config['game'].append(dict(name=name,size=(args.game_dir/name).stat().st_size,sha256=digest.hexdigest()))
+    (output/'runtime-config.json').write_text(json.dumps(config)+'\n')
     sys.path.insert(0,str(project/'tools'))
     from build_web_shaders import build as build_shaders
     build_shaders(project,sdk,output)
     if args.assets!='none':stage(project,output,args.assets,args.trace_log)
-    metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={str(path.relative_to(project)):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
+    metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={source_name(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
     (output/'build.json').write_text(json.dumps(metadata,indent=2)+'\n');print(json.dumps({key:metadata[key] for key in ('architecture','wasmBytes','embeddedGameAssets')}))
     return 0
 

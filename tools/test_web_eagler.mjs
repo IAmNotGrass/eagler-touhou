@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+// The launcher runtime (web/th175.html, web/eagler-shell.mjs) driven as eagler-touhou drives
+// it (protocol eagler-touhou/1): a same-origin parent page hands over game.exe, data.cga and
+// data.cgb as original-file resources, launches, forwards keys while it owns the focus, reads
+// and writes saves, and exits. Checks the order ready → configure → launch → first-frame, that
+// forwarded keys reach the game (title → story mode), that a wrong-epoch command is ignored
+// and a bad save path refused, and that exit saves and reports.
+import {mkdirSync, writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {parseArgs} from 'node:util';
+
+const {values: options} = parseArgs({options: {
+  url: {type: 'string', default: 'http://127.0.0.1:8176/'}, game: {type: 'string'},
+  playwright: {type: 'string'}, browser: {type: 'string'}, work: {type: 'string', default: 'work/web-eagler-tests'},
+}});
+if (!options.game) throw Error('--game is required');
+const site = new URL(options.url);
+if (site.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(site.hostname)) throw Error('--url must point to a local HTTP server');
+const work = resolve(options.work);
+mkdirSync(work, {recursive: true});
+
+// The parent page: what the launcher does, reduced to the protocol.
+const harness = `<!doctype html><meta charset="utf-8"><input id="files" type="file" multiple>
+<iframe id="runtime" style="width:1280px;height:720px;border:0" allow="autoplay"></iframe>
+<script>
+const protocol='eagler-touhou/1',game='th175',epoch=7,frame=document.querySelector('#runtime');
+window.events=[];window.responses=new Map();let serial=0;
+addEventListener('message',e=>{if(e.source!==frame.contentWindow)return;const m=e.data;
+  if(m.request)responses.get(m.request)?.(m);else events.push({event:m.event,time:performance.now(),...m});});
+window.send=(command,fields={},messageEpoch=epoch)=>new Promise(done=>{const request='r'+(++serial);responses.set(request,done);
+  frame.contentWindow.postMessage({protocol,game,epoch:messageEpoch,command,request,...fields},location.origin);
+  if(messageEpoch!==epoch)setTimeout(()=>done({ignored:true}),1500);});
+window.offer=()=>Array.from(document.querySelector('#files').files,f=>({path:'/'+f.name.toLowerCase(),url:URL.createObjectURL(f),bytes:f.size}));
+frame.src='./th175.html?runtimeEpoch='+epoch;
+</script>`;
+
+const {chromium} = await import(options.playwright ? pathToFileURL(resolve(options.playwright)).href : 'playwright');
+const browser = await chromium.launch({headless: true, executablePath: options.browser,
+  args: ['--autoplay-policy=no-user-gesture-required', '--enable-webgl', '--enable-gpu']});
+const results = {};
+try {
+  const context = await browser.newContext();
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== site.origin) return route.abort();
+    if (url.pathname === '/eagler-harness.html') return route.fulfill({contentType: 'text/html', body: harness});
+    return route.continue();
+  });
+  const page = await context.newPage();
+  const log = [];
+  page.on('console', message => log.push(message.text()));
+  await page.goto(new URL('/eagler-harness.html', site).href);
+  const events = () => page.evaluate(() => window.events.map(e => e.event));
+  const waitEvent = (name, timeout = 60000) => page.waitForFunction(name => window.events.some(e => e.event === name), name, {timeout});
+  const send = (command, fields = {}, epoch) => page.evaluate(([command, fields, epoch]) => window.send(command, fields, epoch), [command, fields, epoch]);
+  await waitEvent('ready');
+  results.ready = (await page.evaluate(() => window.events.find(e => e.event === 'ready'))).saveRoot;
+
+  results.wrongEpoch = await send('list', {}, 8);
+  results.badPath = await send('read', {path: '../game.exe'});
+  await page.locator('#files').setInputFiles(['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
+  results.configure = await send('configure', {music: 'ogg', resources: await page.evaluate(() => window.offer())});
+  const launchStarted = Date.now();
+  results.launch = await send('launch');
+  results.launchSeconds = (Date.now() - launchStarted) / 1000;
+  await waitEvent('first-frame', 120000);
+  results.order = await events();
+
+  // Through the title with forwarded keys only: Z on PUSH START, then Z on the menu.
+  const status = () => page.evaluate(() => document.querySelector('#runtime').contentWindow.th175Module.th175Status);
+  // The opening plays until about frame 1,800 (as test_web_probe.mjs waits).
+  await page.waitForFunction(() => document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames >= 1800, undefined, {timeout: 240000});
+  const titleFrames = (await status()).frames;
+  for (let i = 0; i < 3 && (await status()).scene === 'title'; i++) {
+    const before = (await status()).frames;
+    await send('keyboard', {code: 'KeyZ', down: true, launcherOwnsFocus: true});
+    await page.waitForTimeout(90);
+    await send('keyboard', {code: 'KeyZ', down: false, launcherOwnsFocus: true});
+    await page.waitForFunction(before => document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames >= before + 120, before, {timeout: 60000});
+  }
+  results.afterKeys = await status();
+  results.titleFrames = titleFrames;
+  await page.locator('#runtime').screenshot({path: resolve(work, 'after-keys.png')});
+
+  await waitEvent('frame-health');
+  results.health = await page.evaluate(() => ({frame: window.events.find(e => e.event === 'frame-health'), audio: window.events.find(e => e.event === 'audio-health'), info: window.events.find(e => e.event === 'runtime-info')}));
+  results.list = await send('list');
+  results.writeWhileRunning = await send('write', {path: 'save.dat', bytes: [1, 2, 3]});
+  results.exit = await send('exit');
+  await waitEvent('exit');
+  results.exitEvent = await page.evaluate(() => window.events.find(e => e.event === 'exit'));
+  results.events = await events();
+  results.errors = log.filter(line => /WEB_FRAME_ERROR|WEB_SHADER_ERROR|TH175 runtime failure/.test(line));
+
+  const problems = [];
+  if (results.ready !== '/savesth175') problems.push('ready.saveRoot');
+  if (!results.wrongEpoch.ignored) problems.push('a command of another epoch was answered');
+  if (results.badPath.ok !== false) problems.push('a save path outside saves was read');
+  if (!results.configure.ok || !results.launch.ok) problems.push('configure/launch failed: ' + JSON.stringify([results.configure, results.launch]));
+  const order = ['ready', 'runtime-info', 'first-frame'].map(name => results.order.indexOf(name));
+  if (order.some(i => i < 0) || order[0] > order[1] || order[1] > order[2]) problems.push('event order ' + results.order.join(','));
+  if (results.afterKeys.scene === 'title' || results.afterKeys.phase !== 'running') problems.push('forwarded keys did not leave the title: ' + JSON.stringify(results.afterKeys));
+  if (!results.health.frame || !results.health.audio) problems.push('no health events');
+  if (results.writeWhileRunning.ok !== false) problems.push('a save was overwritten while running');
+  if (!results.exit.ok || results.exitEvent?.status !== 'success') problems.push('exit');
+  if (results.errors.length) problems.push('errors: ' + results.errors.join(' | '));
+  writeFileSync(resolve(work, 'result.json'), JSON.stringify({success: !problems.length, problems, ...results}, null, 1) + '\n');
+  if (problems.length) throw Error(problems.join('; '));
+  console.log(`WEB_EAGLER ready→configure→launch→first-frame launch=${results.launchSeconds.toFixed(1)}s keys=${results.afterKeys.scene} saves=${results.list.files.map(f => f.path).join('+') || 'none'} exit=${results.exitEvent.status}`);
+} finally {
+  await browser.close();
+}

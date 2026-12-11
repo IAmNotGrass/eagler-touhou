@@ -92,7 +92,7 @@ def main():
     trace_options.add_argument('--trace', action='store_true', help='also write the full trace.bin')
     trace_options.add_argument('--no-trace', dest='trace', action='store_false', help='write only the replay and logs')
     ap.set_defaults(trace=True)
-    ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
+    ap.add_argument('--pins', help='determinism pins for a recording, hex (default bf: everything but nodinput; input scripts add nodinput unless --pins is given)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME', help='sample the original liquid state from this frame')
     ap.add_argument('--liquid-frame-sync', action='store_true', help='wait for one original liquid worker batch after each wake (recording or playback; notes/27)')

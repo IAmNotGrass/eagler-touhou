@@ -102,6 +102,12 @@ private:
     // cells start at offset[k]; an unwritten offset stays 0 like the native.
     int32_t world_=1024,margin_=0,depth_=0,unit_x_=1,unit_y_=1;uint64_t total_=1;std::array<uint64_t,24> offset_{};
     std::map<uint64_t,std::list<Node*>> cells_;
+    // 01323f40: a cell whose walk yields more than 48 entities keeps that list and
+    // later walks copy it instead of the live list. Unlinking a node from the cell
+    // and placing a node into it (01323800) clear it; moving a node into the root
+    // (setters, off-world entities with offscreen) does not, so the root can miss
+    // entities moved there after the walk (kanako-easy frame 60,030).
+    std::map<uint64_t,std::vector<Node*>> snapshots_;
     static uint64_t morton(uint32_t x,uint32_t y){uint64_t r=0;for(int i=0;i<32;++i){r|=(uint64_t)((x>>i)&1u)<<(2*i);r|=(uint64_t)((y>>i)&1u)<<(2*i+1);}return r;}
     void build_tree(int32_t w,int32_t h,int32_t d,int32_t margin){
         int32_t s=std::max(w,h);
@@ -114,10 +120,14 @@ private:
             if((int64_t)world_/(int64_t)p2*2<100)break;
             ++levels;
         }
-        if(lv>=d+2)p2=1ull<<lv;
+        // p2 doubles at the top of each pass (01323350), so a loop that runs out
+        // without the size break leaves it at its last pass, 2^(d+1), not 2^(d+2):
+        // the unit is then world / 2^d (Murasa's 1600x384, depth 4: 116, not 58).
         int64_t half=(int64_t)(p2/2);if(half<=0)half=1;
         depth_=levels;unit_x_=(int32_t)(world_/half);unit_y_=(int32_t)(world_/half);
         if(unit_x_<=0)unit_x_=unit_y_=1;
+        if(debug_frame()>=0){fprintf(stderr,"VSDEBUG build_tree w=%d h=%d d=%d margin=%d -> world=%d depth=%d unit=%d total=%llu offsets",w,h,d,margin,world_,depth_,unit_x_,(unsigned long long)total_);
+            for(int i=0;i<=depth_+1&&i<24;++i)fprintf(stderr," %llu",(unsigned long long)offset_[i]);fprintf(stderr,"\n");}
     }
 
     static void property(HSQUIRRELVM v,const Ref &object,const char *key){
@@ -141,15 +151,28 @@ private:
         if(SQ_FAILED(sq_newslot(v,-3,SQFalse)))throw std::runtime_error("VSpace restore requires writable object fields");
     }
     Node *find(uint32_t id){auto i=nodes_.find(id);return i==nodes_.end()||!i->second->alive?nullptr:i->second.get();}
+    // TH175_VSPACE_DEBUG=<frame>: print every lookup of that frame with its
+    // candidates; TH175_VSPACE_WATCH=<id>,...: print those nodes' cell changes.
+    // Diagnostics only (stderr), no effect on behaviour.
+    // TH175_VSPACE_DEBUG=<frame> or <from>-<to>.
+    static long debug_frame(){static long f=[]{const char *e=getenv("TH175_VSPACE_DEBUG");return e?atol(e):-1L;}();return f;}
+    static long debug_last(){static long f=[]{const char *e=getenv("TH175_VSPACE_DEBUG");const char *d=e?strchr(e,'-'):nullptr;return d?atol(d+1):debug_frame();}();return f;}
+    bool debugging()const{if(debug_frame()<0||!current_frame)return false;long f=(long)current_frame();return f>=debug_frame()&&f<=debug_last();}
+    static bool watched(uint32_t id){static std::vector<uint32_t> w=[]{std::vector<uint32_t> r;const char *e=getenv("TH175_VSPACE_WATCH");
+        for(const char *p=e;p&&*p;){char *end;unsigned long v=strtoul(p,&end,0);if(end==p)break;r.push_back((uint32_t)v);p=*end?end+1:end;}return r;}();
+        return std::find(w.begin(),w.end(),id)!=w.end();}
+    void watch_event(const char *what,const Node &n){if(watched(n.id))fprintf(stderr,"VSWATCH frame=%u %s id=%#x level=%d code=%llu rev=%llu\n",current_frame?current_frame():0,what,n.id,n.level,(unsigned long long)n.code,(unsigned long long)revision_);}
 
     // ---- quadtree membership (01323800 insert, 01323aa0 unlink, setters' relink)
     void unlink(Node &n){
         if(n.level==-1)return;
+        snapshots_.erase(offset_[std::min(n.level,23)]+n.code);
         if(n.listed){auto c=cells_.find(offset_[std::min(n.level,23)]+n.code);if(c!=cells_.end())c->second.erase(n.where);n.listed=false;}
-        n.level=-1;n.code=~0ull;++revision_;
+        watch_event("unlink",n);n.level=-1;n.code=~0ull;++revision_;
     }
-    void link(Node &n,int level,uint64_t code){
-        auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;
+    void link(Node &n,int level,uint64_t code,bool placed=false){
+        if(placed)snapshots_.erase(offset_[std::min(level,23)]+code);
+        auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;watch_event("link",n);
     }
     void to_root(Node &n){if(n.level!=0){unlink(n);link(n,0,0);}}
     // A changed shape-relevant field: unshaped entities leave the tree; shaped
@@ -164,7 +187,7 @@ private:
         while(c1!=c2){--level;c1>>=2;c2>>=2;if(level<1){level=0;c1=0;break;}}
         if(c1<total_){
             if(n.level==level&&n.code==c1)return;
-            unlink(n);link(n,level,c1);return;
+            unlink(n);link(n,level,c1,true);return;
         }
         if(n.level!=0)to_root(n);
     }
@@ -179,7 +202,10 @@ private:
         auto take=[&](int level,uint64_t code){
             uint64_t base=level<0?(uint64_t)(uint32_t)(total_>>32):(uint64_t)(int64_t)(int32_t)offset_[std::min(level,23)];
             uint64_t index=base+code;if((int64_t)index<0||index>=total_)return;
-            auto c=cells_.find(index);if(c!=cells_.end())for(Node *e:c->second)out.push_back(e);
+            auto snap=snapshots_.find(index);if(snap!=snapshots_.end()){out.insert(out.end(),snap->second.begin(),snap->second.end());return;}
+            auto c=cells_.find(index);if(c==cells_.end())return;
+            size_t start=out.size();for(Node *e:c->second)out.push_back(e);
+            if(out.size()-start>48)snapshots_[index].assign(out.begin()+start,out.end());
         };
         int level=q.level;uint64_t code=q.code;size_t stored=0;
         for(int l=level-1;l>=0;--l){if(stored>=total_)break;take(l,code>>(2*(level-l)));++stored;}
@@ -392,7 +418,7 @@ public:
 
     Space(){build_tree(0x400,0x400,6,0);}
     void initialize(HSQUIRRELVM v){owner_=v;}
-    void close(){order_.clear();cells_.clear();destroyed_.clear();nodes_.clear();}
+    void close(){order_.clear();cells_.clear();snapshots_.clear();destroyed_.clear();nodes_.clear();}
     size_t size()const{size_t n=0;for(auto &e:nodes_)if(e.second->alive&&!e.second->parent)++n;return n;}
     size_t node_count()const{return nodes_.size();}   // incl. destroyed ones (memory report)
     unsigned commits()const{return commits_;}
@@ -420,7 +446,7 @@ public:
     void world(int32_t w,int32_t h,int32_t depth,int32_t margin){
         if(w<0||h<0)return;
         for(auto &c:cells_)for(Node *n:c.second){n->listed=false;n->level=0;n->code=0;}
-        cells_.clear();++revision_;build_tree(w,h,depth,margin);
+        cells_.clear();snapshots_.clear();++revision_;build_tree(w,h,depth,margin);
     }
     void viewport(int32_t x,int32_t y,int32_t w,int32_t h){view_x_=(x+(int32_t)((uint32_t)(x>>31)&63u))&~63;view_y_=(y+(int32_t)((uint32_t)(y>>31)&63u))&~63;view_w_=w;view_h_=h;}
     void enable_offscreen(uint32_t id,bool on){if(Node *n=find(id))n->offscreen=on;}
@@ -498,6 +524,9 @@ public:
             std::vector<Node*> candidates;
             if(cached)candidates=n.cache;
             else if(in_view(n)){collect(n,candidates);n.cache=candidates;}
+            if(debugging()){
+                fprintf(stderr,"VSDEBUG lookup frame=%u id=%#x parent=%#x level=%d code=%llu mask=%#x cached=%d rev=%llu cands=%zu:",current_frame?current_frame():0,n.id,n.parent?n.parent->id:0,n.level,(unsigned long long)n.code,mask,(int)cached,(unsigned long long)revision_,candidates.size());
+                for(Node *e:candidates)fprintf(stderr," %#x@%d/%llu",e->id,e->level,(unsigned long long)e->code);fprintf(stderr,"\n");}
             for(Node *e:candidates){
                 if(!(e->mask&mask)||e==&n)continue;
                 bool pass=e->barrier==15;
@@ -532,6 +561,9 @@ public:
             lookup(*s,mask,0xffffffffu);
             for(Node *c:s->contacts)if(std::find(n.contacts.begin(),n.contacts.end(),c)==n.contacts.end())n.contacts.push_back(c);
         }
+        if(debugging()){
+            fprintf(stderr,"VSDEBUG contacts id=%#x mask=%#x:",n.id,mask);
+            for(Node *c:n.contacts)fprintf(stderr," %#x@%d/%llu(m%#x b%u p%#x)",c->id,c->level,(unsigned long long)c->code,c->mask,c->barrier,c->parent?c->parent->id:0);fprintf(stderr,"\n");}
     }
     bool lookup_collisions(uint32_t id,uint32_t mask,uint32_t submask){Node *n=find(id);if(!n)return false;lookup(*n,mask,submask);return !n->contacts.empty();}
     // 01324f00: contacts removed this frame read as empty; filter keeps root

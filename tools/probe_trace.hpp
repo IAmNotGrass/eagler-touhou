@@ -10,6 +10,7 @@
 // are separate translation units and stay untraced, like lang_squirrel.
 #pragma once
 #include <squirrel.h>
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -92,7 +93,22 @@ struct KeyQueries {
 struct State {
     bool on = false, replay = false;
     bool use_liquid_streams = true;
+    // --record-input: the music room spectrum keeps the host's own value instead of the
+    // pinned -100, and the host writes each value into the key script as an S line, so
+    // the original replays the same values (otherwise a recorded session shows no bars).
+    bool live_spectrum = false;
     bool pads_recorded = false;             // the replay script has controller states (PAD lines)
+    // XInput states by slot (PAD, PAD1-PAD3 lines), one per frame the controller
+    // is connected, in frame order; a frame without a line reads as not connected.
+    struct PadFrame { unsigned frame; unsigned char state[16]; };
+    std::vector<PadFrame> pad_frames[4];
+    // DirectInput controllers of the replay (DIDEV, DI lines): each controller's
+    // DIDEVICEINSTANCEA and, per controller and IDirectInputDevice8 method, the
+    // results that changed, by call number (tools/recorder/dinput_replay.h).
+    struct DiResult { unsigned call; uint32_t hr; std::vector<unsigned char> data; };
+    std::vector<std::vector<unsigned char>> di_devices;
+    std::map<std::pair<unsigned, unsigned>, std::vector<DiResult>> di_results;
+    std::map<std::pair<unsigned, unsigned>, unsigned> di_calls;
     FILE *out = nullptr;
     std::vector<unsigned char> buf;
     unsigned frame = 0;
@@ -204,8 +220,12 @@ inline const std::array<SQFUNCTION, 2048> &trampolines() {
     return table;
 }
 
+// A recorded value replaces the native's result; 'k' (a replay's "keep the
+// game's own result") leaves it, 'n' is null.
 inline void push_override(HSQUIRRELVM v, char type, unsigned bits) {
+    if (type == 'k') return;
     sq_pop(v, 1);
+    if (type == 'n') { sq_pushnull(v); return; }
     if (type == 'f') { SQFloat f; memcpy(&f, &bits, 4); sq_pushfloat(v, f); }
     else if (type == 'b') sq_pushbool(v, bits != 0);
     else sq_pushinteger(v, (SQInteger)bits);
@@ -235,7 +255,7 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
         auto found = s.streams.find(rule.name);
         if (found != s.streams.end() && found->second.cursor < found->second.bits.size()) {
             Stream &st = found->second;
-            if (rule.type == 'b' || rule.type == 'i') {
+            if ((rule.type == 'b' || rule.type == 'i') && st.types[st.cursor] != 'k' && st.types[st.cursor] != 'n') {
                 SQInteger mine = 0; SQBool b = SQFalse;
                 if (sq_gettype(v, -1) == OT_BOOL) { sq_getbool(v, -1, &b); mine = b ? 1 : 0; } else sq_getinteger(v, -1, &mine);
                 auto &sh = s.shadow[rule.name]; ++sh.calls;
@@ -243,7 +263,7 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
             }
             push_override(v, st.types[st.cursor], st.bits[st.cursor]);
             ++st.cursor;
-        } else if (rule.pin) push_override(v, rule.type, rule.pinned);
+        } else if (rule.pin && !(s.live_spectrum && std::string(rule.name) == "_audio_get_freqamount")) push_override(v, rule.type, rule.pinned);
     }
     if (flags & NF_RESOURCE) ++s.resource_requests;
     if (flags & NF_LOADCLEAR) s.resource_requests = 0;
@@ -358,7 +378,7 @@ inline void begin_frame() {
     }
     if (!s.on) return;
     u8(TAG_FRAME); u32(s.frame);
-    if (s.frame % 600 == 0) { flush(); fflush(s.out); }
+    if (s.frame % 600 == 0) { flush(); if (s.out) fflush(s.out); }
 }
 
 inline unsigned key_code(const std::string &k) {
@@ -373,14 +393,35 @@ inline unsigned key_code(const std::string &k) {
     return 0;
 }
 
+inline std::vector<unsigned char> hex_bytes(const char *hex) {
+    std::vector<unsigned char> out;
+    if (hex[0] == '-' && !hex[1]) return out;
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) { char b[3] = {hex[i], hex[i + 1], 0}; out.push_back((unsigned char)strtoul(b, nullptr, 16)); }
+    return out;
+}
+
 inline bool load_replay(const char *path) {
     auto &s = state();
     FILE *f = fopen(path, "r");
     if (!f) return false;
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
+    char *line = nullptr; size_t room = 0;
+    struct Free { char *&p; ~Free() { free(p); } } release{line};
+    while (getline(&line, &room, f) > 0) {
         const char *start = line;
         while (isspace((unsigned char)*start)) ++start;
+        if (!strncmp(start, "DIDEV ", 6) || !strncmp(start, "DI ", 3)) {
+            std::vector<std::string> w; std::string word;
+            for (const char *c = start; ; ++c) {
+                if (!*c || isspace((unsigned char)*c)) { if (!word.empty()) w.push_back(word); word.clear(); if (!*c) break; }
+                else word += *c;
+            }
+            bool ok = w[0] == "DIDEV" ? w.size() == 3 && strtoul(w[1].c_str(), nullptr, 10) == s.di_devices.size() : w.size() == 6;
+            if (!ok) { fprintf(stderr, "invalid DirectInput line in %s: %s", path, line); fclose(f); return false; }
+            if (w[0] == "DIDEV") s.di_devices.push_back(hex_bytes(w[2].c_str()));
+            else s.di_results[{(unsigned)strtoul(w[1].c_str(), nullptr, 10), (unsigned)strtoul(w[2].c_str(), nullptr, 10)}]
+                     .push_back({(unsigned)strtoul(w[3].c_str(), nullptr, 10), (uint32_t)strtoul(w[4].c_str(), nullptr, 16), hex_bytes(w[5].c_str())});
+            continue;
+        }
         if (start[0] == 'K' && (start[1] == '\0' || isspace((unsigned char)start[1]))) {
             s.key_queries.enabled = true;
             if (!s.key_queries.parse(start + 1)) {
@@ -399,12 +440,46 @@ inline bool load_replay(const char *path) {
             st.bits.push_back(c[0] == 'f' ? (unsigned)strtoul(d, nullptr, 16) : (unsigned)strtol(d, nullptr, 10));
             continue;
         }
-        if (strcasecmp(b, "PAD") == 0) { s.pads_recorded = true; continue; }   // controller replay is not wired into the host yet
+        if (strncasecmp(b, "PAD", 3) == 0 && (b[3] == '\0' || (b[3] >= '1' && b[3] <= '3' && b[4] == '\0'))) {
+            if (n < 3 || strlen(c) != 32) { fprintf(stderr, "invalid controller line in %s: %s", path, line); fclose(f); return false; }
+            unsigned slot = b[3] ? (unsigned)(b[3] - '0') : 0;
+            State::PadFrame p{(unsigned)strtoul(a, nullptr, 10), {}};
+            for (int i = 0; i < 16; ++i) { char hex[3] = {c[i * 2], c[i * 2 + 1], 0}; p.state[i] = (unsigned char)strtoul(hex, nullptr, 16); }
+            s.pad_frames[slot].push_back(p);
+            s.pads_recorded = true;
+            continue;
+        }
         unsigned vk = key_code(b);
         if (vk) s.keys.push_back({(unsigned)strtoul(a, nullptr, 10), vk, n >= 3 ? (unsigned)strtoul(c, nullptr, 10) : 2u});
     }
     fclose(f);
+    for (auto &frames : s.pad_frames)
+        std::stable_sort(frames.begin(), frames.end(), [](const State::PadFrame &x, const State::PadFrame &y) { return x.frame < y.frame; });
     s.replay = true;
+    return true;
+}
+
+// The next call of a DirectInput method on a replayed controller, answered as
+// the recorder plays it back: the last recorded result whose call number is not
+// past this call's; null when the recording has none (the recorder returns E_FAIL).
+inline const State::DiResult *di_answer(unsigned device, unsigned method) {
+    auto &s = state();
+    unsigned call = s.di_calls[{device, method}]++;
+    auto it = s.di_results.find({device, method});
+    if (it == s.di_results.end()) return nullptr;
+    const State::DiResult *found = nullptr;
+    for (const auto &r : it->second) { if (r.call > call) break; found = &r; }
+    return found;
+}
+
+// The controller state a replay gives a slot for a frame (XInputGetState as the
+// recorder plays it back): false when the slot is not connected then.
+inline bool pad_state(unsigned slot, unsigned frame, unsigned char out[16]) {
+    if (slot > 3) return false;
+    const auto &frames = state().pad_frames[slot];
+    auto it = std::lower_bound(frames.begin(), frames.end(), frame, [](const State::PadFrame &p, unsigned f) { return p.frame < f; });
+    if (it == frames.end() || it->frame != frame) return false;
+    memcpy(out, it->state, 16);
     return true;
 }
 

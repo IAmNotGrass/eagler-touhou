@@ -48,6 +48,22 @@ int main(int argc,char **argv){
             if(kind==2)require(b.glyphs[0].x< -100,"right alignment anchor");
             if(kind==3)require(b.width==base.width-6 && b.height==base.height+14,"spacing/line spacing layout");
         }
+        {   // Run builder 0f375460: \S/\W restyle the glyphs that follow, other \X[..] are
+            // consumed, a '\' with no ']' is dropped; lines start at the textbox's own size.
+            probe_text::Options big;big.face="genn_no_mincho-bold";big.size=32;
+            probe_text::Options small=big;small.size=14;small.weight=700;
+            auto sized=fonts.render("\\S[14]\\W[700]AB\\Q[1,2]",big),plain=fonts.render("AB",small);
+            require(sized.width==plain.width && sized.glyphs.size()==2 && sized.texture_width==plain.texture_width,"\\S/\\W glyph advances differ from a textbox of that size");
+            require(sized.height==32 && plain.height<32,"\\S changed the line's starting height");
+            // Same glyph masks, moved down to the bottom of the taller line.
+            int shift=sized.texture_height-plain.texture_height;require(shift==sized.height-plain.height,"\\S glyphs not bottom-aligned in the line");
+            for(int y=0;y<sized.texture_height;++y)for(int x=0;x<sized.texture_width;++x){
+                unsigned char a=sized.rgba[((size_t)y*sized.texture_width+x)*4],b=y<shift?0:plain.rgba[((size_t)(y-shift)*plain.texture_width+x)*4];
+                require(a==b,"\\S/\\W glyph masks differ from a textbox of that size");}
+            auto restyled=fonts.render("A\\S[14]B",big);require(restyled.glyphs[1].height<restyled.glyphs[0].height,"\\S applies from its position");
+            auto open=fonts.render("\\S[14",big),text=fonts.render("S[14",big);require(open.rgba==text.rgba && open.width==text.width,"unterminated command keeps its text");
+            auto newline=fonts.render("A\\n[B]",big);require(newline.glyphs.size()==4,"\\n before '[' is a newline");
+        }
         size_t offset_pixels=0;unsigned offset_cases=0;
         auto sample=[](const probe_text::Bitmap &b,int x,int y)->unsigned char{
             x-=b.origin_x;y-=b.origin_y;
@@ -83,7 +99,7 @@ int main(int argc,char **argv){
         o.char_spacing=0;auto trailing=fonts.render("A\n",o);require(trailing.height==a.height,"trailing newline adds an extra empty line");
         auto colored=fonts.render("\\C[255,0,0]A\\C[255,0,0]",o),plain=fonts.render("A",o);
         require(colored.rgba==plain.rgba && colored.width==plain.width && colored.height==plain.height,"color command changes glyph layout");
-        require(colored.tint==std::array<float,3>{{1,0,0}} && plain.tint==std::array<float,3>{{1,1,1}},"uniform text color/reset mismatch");
+        require(colored.tint==std::array<float,3>{{1,0,0}} && plain.tint==std::array<float,3>{{-1,-1,-1}},"uniform text color/reset mismatch");   // -1: no \C, the textbox colour
         auto empty=fonts.render("",o);require(empty.rgba.empty() && empty.glyphs.empty(),"empty text placeholder texture");
         std::cout<<"TEXT_RUNTIME fonts="<<faces<<" native_lut=256 native_layouts="<<layouts<<" gpu_bitmaps="<<bitmaps<<" gpu_pixels="<<pixels<<" offset_cases="<<offset_cases<<" offset_gpu_pixels="<<offset_pixels<<" font_shader_visible="<<visible<<"\n";
         return 0;

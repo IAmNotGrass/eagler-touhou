@@ -50,6 +50,7 @@ static void usage(void) {
         "  --trace DIR        developer: write the full trace and logs to DIR\n"
         "  --log-dir DIR      where launcher.log, recorder.log and status.txt go (default replays)\n"
         "  --frames N         stop after N frames (playback: default the replay's length)\n"
+        "  --speed N          playback: run N times as fast (1-16; the game plays the same)\n"
         "  --input FILE       developer: synthetic input script (tools/rectrace.py input)\n"
         "  --pins HEX         developer: determinism pins for a recording (default %x)\n"
         "  --steam            keep steam_api.avs (needs Steam running; Steam Input is not recorded)\n"
@@ -141,18 +142,74 @@ static int hash_file(const WCHAR *path, unsigned *size, unsigned char out[32]) {
     return ok;
 }
 
+/* Hashing the three files reads 360 MB (about 2.4 s). th175rec-hashes.txt in
+ * the game folder keeps each file's size, last-write time and SHA-256; a file
+ * whose size and time are unchanged is not read again. Delete the file to
+ * force a full rehash. Lines: "<name> <size> <write time, 100 ns> <sha256 hex>". */
+static int file_stamp(const WCHAR *path, unsigned long long *size, unsigned long long *time) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return 0;
+    *size = (unsigned long long)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    *time = (unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+    return 1;
+}
+static unsigned long long parse_u64(const char **q) {
+    unsigned long long v = 0;
+    while (**q == ' ') ++*q;
+    while (**q >= '0' && **q <= '9') v = v * 10 + (unsigned)(*(*q)++ - '0');
+    return v;
+}
+/* The cached hash of `name` for this size and time, if any. */
+static int cached_hash(const buf_t *cache, const char *name, unsigned long long size, unsigned long long time, unsigned char out[32]) {
+    unsigned n = str_len(name);
+    for (unsigned at = 0; at < cache->n;) {
+        const char *line = (const char *)cache->p + at;
+        unsigned len = 0;
+        while (at + len < cache->n && line[len] != '\n') ++len;
+        at += len + 1;
+        if (len <= n || memcmp(line, name, n) || line[n] != ' ') continue;
+        const char *q = line + n;
+        if (parse_u64(&q) != size || parse_u64(&q) != time) continue;
+        while (*q == ' ') ++q;
+        if (q + 64 > line + len) continue;
+        int ok = 1;
+        for (unsigned i = 0; i < 32 && ok; ++i) {
+            int hi = hex_digit(q[i * 2]), lo = hex_digit(q[i * 2 + 1]);
+            if (hi < 0 || lo < 0) ok = 0; else out[i] = (unsigned char)(hi << 4 | lo);
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
 static void hash_game(const WCHAR *game_dir, char *info, unsigned cap) {
-    unsigned k = 0, t0 = GetTickCount();
+    unsigned k = 0, t0 = GetTickCount(), reused = 0;
     info[0] = 0;
+    WCHAR cache_path[700]; join(cache_path, 700, game_dir, "th175rec-hashes.txt");
+    buf_t cache = { 0 }, fresh = { 0 };
+    if (read_file(cache_path, &cache) != 1) cache.n = 0;
     for (unsigned i = 0; i < NGAME; ++i) {
         WCHAR p[700]; join(p, 700, game_dir, game_files[i]);
-        local[i].ok = hash_file(p, &local[i].size, local[i].sha);
+        unsigned long long size = 0, time = 0;
+        int stamped = file_stamp(p, &size, &time);
+        if (stamped && size < (1ull << 32) && cached_hash(&cache, game_files[i], size, time, local[i].sha)) {
+            local[i].ok = 1; local[i].size = (unsigned)size; ++reused;
+        } else local[i].ok = hash_file(p, &local[i].size, local[i].sha);
         if (!local[i].ok) { say("th175rec: %s not found\n", game_files[i]); continue; }
+        if (stamped) {
+            char hex[65], line[200]; hex_encode(hex, local[i].sha, 32);
+            unsigned n = fmt(line, sizeof line, "%s %u%09u %u%09u %s\n", game_files[i],
+                             (unsigned)(size / 1000000000u), (unsigned)(size % 1000000000u),
+                             (unsigned)(time / 1000000000u), (unsigned)(time % 1000000000u), hex);
+            b_raw(&fresh, line, n);
+        }
         char hex[65]; hex_encode(hex, local[i].sha, 32);
         k += fmt(info + k, cap - k, "%s%s %u %s", k ? ";" : "", game_files[i], local[i].size, hex);
         say("th175rec: %s %u bytes sha256 %s\n", game_files[i], local[i].size, hex);
     }
-    say("th175rec: hashed the game in %u ms\n", GetTickCount() - t0);
+    if (fresh.n && (fresh.n != cache.n || memcmp(fresh.p, cache.p, fresh.n))) write_file(cache_path, fresh.p, fresh.n);
+    buf_free(&cache); buf_free(&fresh);
+    say("th175rec: hashed the game in %u ms (%u of 3 from th175rec-hashes.txt)\n", GetTickCount() - t0, reused);
 }
 
 /* ---------------------------------------------------------------- playback checks */
@@ -358,7 +415,7 @@ void __stdcall start(void) {
     split_args(GetCommandLineW());
     WCHAR exe_dir[600], game_dir[600], play[600], record[600], trace_dir[600], log_dir[600], input[600], pins_s[32];
     play[0] = record[0] = trace_dir[0] = log_dir[0] = input[0] = pins_s[0] = game_dir[0] = 0;
-    unsigned frames = 0; int no_record = 0, steam = 0, bad = 0;
+    unsigned frames = 0, speed = 1; int no_record = 0, steam = 0, bad = 0;
 
     DWORD n = GetModuleFileNameW(NULL, exe_dir, 560);
     while (n && exe_dir[n - 1] != '\\' && exe_dir[n - 1] != '/') --n;
@@ -392,6 +449,7 @@ void __stdcall start(void) {
         else if (warg_is(a, "--input")) dst = input;
         else if (warg_is(a, "--game-dir")) dst = game_dir;
         else if (warg_is(a, "--frames") && v) { frames = wparse(v, 10); ++i; continue; }
+        else if (warg_is(a, "--speed") && v) { speed = wparse(v, 10); ++i; continue; }
         else if (warg_is(a, "--pins") && v) { wcopy(pins_s, 32, v, NULL); ++i; continue; }
         else if (warg_is(a, "--no-record")) { no_record = 1; continue; }
         else if (warg_is(a, "--steam")) { steam = 1; continue; }
@@ -454,6 +512,7 @@ void __stdcall start(void) {
     setenv_w("TH175REC_DIR", log_dir);
     setenv_a("TH175REC_TRACE", trace_dir[0] ? "1" : "0");
     fmt(num, sizeof num, "%u", frames); setenv_a("TH175REC_FRAMES", num);
+    fmt(num, sizeof num, "%u", speed ? speed : 1); setenv_a("TH175REC_SPEED", num);
     setenv_w("TH175REC_INPUT", input[0] ? input : NULL);
     setenv_w("TH175REC_PINS", pins_s[0] ? pins_s : NULL);
     setenv_w("TH175REC_SETTLE", NULL);

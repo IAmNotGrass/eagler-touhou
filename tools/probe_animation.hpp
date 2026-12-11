@@ -13,6 +13,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace probe_animation {
@@ -32,6 +33,24 @@ inline int gif_ticks(unsigned centiseconds){
 
 struct TimeLine {
     std::vector<Entry> entries;
+    // Each keyframe's drawable is a composition Sprite; a Sprite's first draw has no
+    // area (prepare 0f380df0 draws the geometry of the previous prepare, zero at first).
+    // One flag per keyframe, shared by the resource and its FramePointers, and by every
+    // resource of the same path while one is alive (the native resource cache hands
+    // out the same AnimationSet; entry_probe.cpp create_resource). Every keyframe is
+    // empty at its first draw, however long after the GIF's creation, unless a
+    // FramePointer prepared it or the canvas clips that draw (clipping rewrites the
+    // quad after prepare, probe_canvas.hpp; notes/28 round 19).
+    struct Prepared {std::vector<std::shared_ptr<bool>> flags;};
+    std::shared_ptr<Prepared> prepared;
+    std::shared_ptr<bool> prepared_flag(int key){
+        if(key<0)return nullptr;
+        if(!prepared)prepared=std::make_shared<Prepared>();
+        auto &flags=prepared->flags;
+        if((size_t)key>=flags.size())flags.resize((size_t)key+1);
+        if(!flags[(size_t)key])flags[(size_t)key]=std::make_shared<bool>(false);
+        return flags[(size_t)key];
+    }
     std::vector<Params> params;
     int length=0;
     bool loop=false;

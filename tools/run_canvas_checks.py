@@ -25,7 +25,7 @@ def main():
         binary=work/('test_canvas_'+kind);binaries[kind]=binary
         command=['g++','-std=c++11','-m32','-O2','-fno-strict-aliasing','-I',str(gif),str(source/('test_canvas_'+kind+'.cpp')),*map(str,objects),'-L',str(library),'-Wl,-rpath,'+str(library),'-lSDL3','-o',str(binary)]
         commands.append(command);subprocess.run(command,check=True)
-    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengl',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+    env=os.environ.copy();env.update(SDL_RENDER_DRIVER='opengles2',SDL_AUDIO_DRIVER='dummy');env['LD_LIBRARY_PATH']=str(library)+(':'+env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
     checks=[]
     for name,argv in [('native',[str(binaries['native']),str(args.module.resolve())]),('gpu',[str(binaries['runtime'])]),('api',[sys.executable,'-I',str(source/'test_canvas_api.py'),str(host)])]:
         result=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=60);(work/(name+'.log')).write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='');checks.append(dict(name=name,exit=result.returncode,argv=argv))

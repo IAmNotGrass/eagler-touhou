@@ -34,6 +34,13 @@ static WCHAR record_path[600], save_dir[600];
 /* ---------------------------------------------------------------- output */
 
 static CRITICAL_SECTION lock, cap_lock;
+/* VBND (replay.h, vspace_diagnostic.h): the vspace constructor hook is in,
+ * the bounds recorded so far (VBND_WORDS words per entity, under cap_lock),
+ * and a playback's recorded bounds with the next one to restore. */
+static int vspace_hooked;
+static buf_t vbnd_rec;
+static unsigned vbnd_count;
+static unsigned *vbnd_play, vbnd_play_n, vbnd_play_at, vbnd_lost;
 static HANDLE trace_h = INVALID_HANDLE_VALUE, log_h = INVALID_HANDLE_VALUE;
 #define TBUF (4u << 20)
 static unsigned char *tbuf;
@@ -322,6 +329,11 @@ static const struct { const char *name; char type; unsigned pinned; int pin; } s
     /* The original PLang VM does not initialize its event bytes on allocation. */
     {"getevent", 'b', 0, 0},
 };
+static int liquid_frame_sync;
+static int stream_is_liquid(unsigned k) {
+    const char *n = stream_natives[k].name;
+    return n[0] == '_' && n[1] == 'l' && n[2] == 'i' && n[3] == 'q' && n[4] == 'u' && n[5] == 'i' && n[6] == 'd' && n[7] == '_';
+}
 #define NSTREAMS (sizeof stream_natives / sizeof stream_natives[0])
 /* types: 'i' 'f' 'b' 's' (bits = offset of u16 length + bytes in pool), 'n' null,
  * 'k' keep the game's result. */
@@ -478,7 +490,9 @@ static void stream_result(const native_entry *e, HSQUIRRELVM v) {
         push_value(v, st, (unsigned)stream_natives[k].type, stream_natives[k].pinned);
         ++st->pinned;
     }
-    if (capturing) capture_value(&captured[k], v);
+    /* Under the liquid frame sync the liquid is reproducible: its results are left out
+     * of the replay (RF_LIQUID_SYNC), and its playback re-runs the liquid the same way. */
+    if (capturing && !(liquid_frame_sync && stream_is_liquid(k))) capture_value(&captured[k], v);
 }
 
 /* ---------------------------------------------------------------- natives */
@@ -897,6 +911,9 @@ static void load_input_script(const WCHAR *path) {
     for (unsigned k = 0; k < NSTREAMS; ++k) if (streams[k].n) logs("input: %s %u recorded results\n", stream_natives[k].name, streams[k].n, 0);
 }
 
+static int dinput_log;
+#include "dinput_replay.h"
+
 /* Decode a replay file's body (the launcher has already checked the game
  * version and prepared the saves). The file's pins replace the defaults. */
 static int load_replay(const WCHAR *path) {
@@ -960,6 +977,14 @@ static int load_replay(const WCHAR *path) {
                 if (rep > calls - st->n) c.bad = 1;
                 for (unsigned j = 0; j < rep && !c.bad; ++j) vs_push(st, type, bits);
             }
+        } else if (tag == T_DINP) {
+            if (!dinp_get(&c)) { logm("replay: DINP chunk unreadable, recorded controllers will not play\n", 0, 0, 0, 0); di_ndev = di_nentries = 0; }
+            else logm("replay: %u DirectInput controllers, %u recorded results\n", di_ndev, di_nentries, 0, 0);
+            continue;
+        } else if (tag == T_VBND) {
+            if (vbnd_play) continue;
+            vbnd_play = vbnd_get(&c, &vbnd_play_n);
+            if (!vbnd_play) logm("replay: VBND chunk unreadable, entity bounds will not be restored\n", 0, 0, 0, 0);
         } else if (tag == T_SYNC) {
             unsigned interval = r_u32(&c), n = r_u32(&c);
             if (interval != SYNC_INTERVAL || n > c.n / 4) continue;
@@ -974,7 +999,7 @@ static int load_replay(const WCHAR *path) {
     sort_items(keys, nkeys, sizeof(key_event), cmp_key);
     sort_items(pads, npads, sizeof(pad_event), cmp_pad);
     synthetic = playback = 1;
-    logm("replay: %u key events, %u pad changes, %u sync hashes\n", nkeys, npads, nsync_expect, 0);
+    logm("replay: %u key events, %u pad changes, %u sync hashes, %u entity bounds\n", nkeys, npads, nsync_expect, vbnd_play_n);
     for (unsigned k = 0; k < NSTREAMS; ++k) if (streams[k].n) logs("replay: %s %u recorded results\n", stream_natives[k].name, streams[k].n, 0);
     return 1;
 }
@@ -1153,10 +1178,11 @@ static int write_replay(int partial, int take_lock) {
         return 0;
     }
     buf_t b = { 0 };
-    b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, REPLAY_FORMAT);
+    b_raw(&b, REPLAY_MAGIC, 8); b_u32(&b, vspace_hooked ? REPLAY_FORMAT : 1u);
 
     unsigned at = b_chunk(&b, T_INFO);
-    unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0);
+    unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0)
+                   | (liquid_frame_sync ? RF_LIQUID_SYNC : 0);
     b_u32(&b, RECORDER_VERSION); b_u32(&b, pins); b_u32(&b, frame); b_u32(&b, flags);
     b_u16(&b, start_time.wYear); b_u16(&b, start_time.wMonth); b_u16(&b, start_time.wDay);
     b_u16(&b, start_time.wHour); b_u16(&b, start_time.wMinute); b_u16(&b, start_time.wSecond);
@@ -1205,9 +1231,11 @@ static int write_replay(int partial, int take_lock) {
     }
     b_chunk_end(&b, at);
 
+    if (di_recording) dinp_put(&b);
     for (unsigned k = 0; k < NSTREAMS; ++k) if (captured[k].n) put_stream(&b, &captured[k], k);
 
     at = b_chunk(&b, T_SYNC); b_u32(&b, SYNC_INTERVAL); b_u32(&b, nsync_rec); b_raw(&b, sync_rec, nsync_rec * 4); b_chunk_end(&b, at);
+    if (vspace_hooked && !vbnd_put(&b, (const unsigned *)vbnd_rec.p, vbnd_count)) logm("record: no memory for the VBND chunk\n", 0, 0, 0, 0);
 
     unsigned crc = crc32(b.p, b.n);
     at = b_chunk(&b, T_END); b_u32(&b, crc); b_chunk_end(&b, at);
@@ -1272,8 +1300,43 @@ static void hook_thread_pool(void) {
 static void finish(void);
 #define CHECKPOINT_FRAMES 3600u   /* rewrite the replay once a minute, so a crash keeps most of it */
 
+static void playback_controls(void);
+static int capture_near(unsigned f);
+static unsigned speed, speed_want;
+
+/* Render sync (TH175REC_RENDER_SYNC, replays and input scripts): the logic thread
+ * starts frame f + 1 only after the render pass that drew frame f's commands has
+ * been presented. Without it the render thread draws whatever was published last
+ * and the logic thread may be frames ahead; textures it updates directly
+ * (dynamictexture ripples) then show a later state than the commands (notes/28).
+ *
+ * game.exe's AVS::GameLoop (00417b80) runs the logic frames from a 60 fps timer on
+ * the logic thread (00417e30) while holding the loop's mutex; after the frames that
+ * were due it wakes the render thread (00418250), which takes the same mutex for
+ * avs_pre_render, then renders and presents outside it. Blocking the logic thread
+ * anywhere in that loop would block the render pass too. Instead the logic thread's
+ * clock (timeGetTime, already virtual for replays) stands still from
+ * avs_post_interactive until the pass of that frame reaches Present: no further
+ * frame falls due, the loop keeps releasing the mutex, and the render pass runs.
+ * The clock then resumes from where it stopped, so the engine never falls behind
+ * and never skips a pass. TH175REC_FRAME_HASHES adds a hash of every presented
+ * frame (frame_capture.h). */
+static int render_sync, frame_hashes;
+static volatile unsigned logic_ended;      /* frame whose avs_post_interactive has been entered */
+static volatile unsigned pass_frame;       /* frame drawn by the current pass (set at avs_pre_render) */
+static volatile unsigned presented_frame;  /* last frame whose pass reached Present */
+static unsigned render_sync_missed, render_sync_waits;
+static volatile int pass_seen;              /* a render pass has started: the renderer runs */
+static DWORD frame_start_virtual;           /* the logic clock when the current frame started */
+
+static DWORD render_sync_now(void);
+static DWORD render_sync_start(void);
+static void thread_log(const char *what, unsigned idx);
 static void frame_tick(void) {
     if (!vm_thread) vm_thread = GetCurrentThreadId();
+    playback_controls();
+    if (render_sync) frame_start_virtual = render_sync_start();
+    speed = speed_want > 1 && capture_near(frame + 1) ? 1 : speed_want;
     ++frame;
     if (tracing) {
         EnterCriticalSection(&lock);
@@ -1293,12 +1356,54 @@ static void frame_tick(void) {
     if (liquid_from) liquid_snapshot(frame);
 }
 
-typedef struct { void *orig; unsigned idx; unsigned is_frame; } export_hook;
+typedef struct { void *orig; unsigned idx; unsigned is_frame; const char *name; unsigned kind; } export_hook;
+enum { EXPORT_LOGIC_END = 1, EXPORT_RENDER_BEGIN = 2 };
 static export_hook exports[256];
 static unsigned nexports;
 
+/* TH175REC_THREAD_LOG=FROM,TO: the thread entering each avs_* export and the swap
+ * chain's Present in frames FROM..TO, in order (recorder.log "tl" lines). */
+static unsigned thread_log_from, thread_log_to;
+static volatile LONG thread_log_seq;
+/* Under the render sync the same events always go to a ring in memory, written to
+ * recorder.log ("tr" lines) when a pass's frame skips one (thread_log_dump): the
+ * rare passes labelled one frame late (fh-kanako-easy 38,896) are then on record. */
+#define TL_RING 2048u
+static struct { unsigned seq, frame, tid, idx, ms, logic, pass; const char *what; } tl_ring[TL_RING];
+static void thread_log(const char *what, unsigned idx) {
+    unsigned seq = (unsigned)__atomic_add_fetch(&thread_log_seq, 1, __ATOMIC_SEQ_CST);
+    unsigned ms = GetTickCount();   /* the DLL's own import: not the wrapped one */
+    if (render_sync) {
+        unsigned i = seq % TL_RING;
+        tl_ring[i].seq = seq; tl_ring[i].frame = frame; tl_ring[i].tid = (unsigned)GetCurrentThreadId();
+        tl_ring[i].idx = idx; tl_ring[i].ms = ms; tl_ring[i].logic = logic_ended; tl_ring[i].pass = pass_frame; tl_ring[i].what = what;
+    }
+    if (!thread_log_from || frame < thread_log_from || frame > thread_log_to) return;
+    char line[200]; DWORD w;
+    unsigned n = fmt(line, sizeof line, "tl %u f%u t%u %s %u @%u\n", seq, frame, (unsigned)GetCurrentThreadId(), what, idx, ms);
+    if (log_h != INVALID_HANDLE_VALUE) WriteFile(log_h, line, n, &w, NULL);
+}
+static unsigned thread_log_dumps;
+static void thread_log_dump(const char *why, unsigned a, unsigned b) {
+    if (log_h == INVALID_HANDLE_VALUE || thread_log_dumps++ >= 4) return;
+    char line[240]; DWORD w;
+    unsigned n = fmt(line, sizeof line, "render sync: %s: pass labelled %u after %u (tr: seq frame thread event idx @ms logic_ended pass_frame)\n", why, a, b);
+    WriteFile(log_h, line, n, &w, NULL);
+    unsigned last = (unsigned)thread_log_seq;
+    for (unsigned k = last > TL_RING - 1 ? last - (TL_RING - 1) : 1; k <= last; ++k) {
+        unsigned i = k % TL_RING;
+        if (tl_ring[i].seq != k || !tl_ring[i].what) continue;
+        n = fmt(line, sizeof line, "tr %u f%u t%u %s %u @%u l%u p%u\n", tl_ring[i].seq, tl_ring[i].frame, tl_ring[i].tid,
+                tl_ring[i].what, tl_ring[i].idx, tl_ring[i].ms, tl_ring[i].logic, tl_ring[i].pass);
+        WriteFile(log_h, line, n, &w, NULL);
+    }
+}
+
 __attribute__((used)) void __cdecl export_pre(export_hook *e) {
     if (e->is_frame) frame_tick();
+    if (e->kind == EXPORT_LOGIC_END) logic_ended = frame;
+    else if (e->kind == EXPORT_RENDER_BEGIN) { pass_frame = logic_ended; if (logic_ended) pass_seen = 1; }
+    thread_log(e->name, e->idx);
     if (e->idx == vspace_interactive_idx) vspace_pending();
     if (!tracing) return;
     EnterCriticalSection(&lock);
@@ -1351,11 +1456,12 @@ static void hook_exports(int m) {
             sq_init_orig = orig; target = (void *)sq_init_wrap;
         } else {
             export_hook *e = &exports[nexports];
-            e->orig = orig; e->idx = nexports;
+            e->orig = orig; e->idx = nexports; e->name = name;
+            e->kind = str_eq(name, "avs_post_interactive") ? EXPORT_LOGIC_END : str_eq(name, "avs_pre_render") ? EXPORT_RENDER_BEGIN : 0;
             e->is_frame = is_sq && str_eq(name, "avs_pre_interactive");
-            if (vspace_log && str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
-                if (*slot == 0x1660 && vspace_install(base)) vspace_interactive_idx = nexports;
-                else logm("vspace diagnostics: unsupported module layout\n", 0, 0, 0, 0);
+            if (str_eq(mods[m].name, "vspace.avs") && str_eq(name, "avs_interactive")) {
+                if (*slot == 0x1660 && vspace_install(base)) { if (vspace_log) vspace_interactive_idx = nexports; }
+                else logm("vspace: unsupported module layout (no entity bounds in replays, no diagnostics)\n", 0, 0, 0, 0);
             }
             unsigned char *t = arena_take(20);
             if (!t) return;
@@ -1442,10 +1548,208 @@ static unsigned long long pack_st(const SYSTEMTIME *s) {
 }
 static void WINAPI hk_LOCALTIME(SYSTEMTIME *p) { ((void (WINAPI *)(SYSTEMTIME *))real[F_LOCALTIME])(p); t_time(F_LOCALTIME, __builtin_return_address(0), pack_st(p)); }
 static void WINAPI hk_SYSTIME(SYSTEMTIME *p) { ((void (WINAPI *)(SYSTEMTIME *))real[F_SYSTIME])(p); t_time(F_SYSTIME, __builtin_return_address(0), pack_st(p)); }
+/* Speed of scripted runs (replays and --input): game.exe paces its logic
+ * thread with timeGetTime (about 67 calls a frame, notes/21), so that thread
+ * alone reads a virtual clock running `speed` times as fast; script time is
+ * pinned separately (PIN_CLOCK), so the game plays out the same. Another
+ * game.exe thread watches the logic thread and terminates the process when
+ * the time it reads jumps, so it keeps the real clock. Changing the speed or
+ * resuming from a pause rebases the virtual clock, which never jumps. */
+static unsigned speed = 1, speed_base = 1, speed_set = 1, speed_want = 1;
+static DWORD tgt_real_base, tgt_virtual_base;
+static int tgt_based;
+static DWORD virtual_time(DWORD now) {
+    if (!tgt_based) { tgt_real_base = tgt_virtual_base = now; speed_set = speed; tgt_based = 1; }
+    if (speed != speed_set) {
+        tgt_virtual_base += (now - tgt_real_base) * speed_set;
+        tgt_real_base = now; speed_set = speed;
+    }
+    return tgt_virtual_base + (now - tgt_real_base) * speed_set;
+}
+/* The logic thread's clock under the render sync. It advances only by the real time
+ * between two reads (times --speed) from the last value it gave, so a hold (it does
+ * not advance) never makes it jump afterwards. Between frames it moves at most 12 ms
+ * per read: the frame timer polls it, and a step shorter than a frame (16.7 ms) can
+ * pass a due time but never two, even when a wake-up comes late (at --speed 8 two real
+ * milliseconds are a whole frame) or the timer waits several frames (after its
+ * catch-up limit, 00419910). So a frame starts less than 12 ms after it fell due; its
+ * start is read without moving the clock, and while its logic runs the clock stays
+ * within 4 ms of that, short of the next frame's due time, until the hold after
+ * avs_post_interactive. With 17 ms here the next frame could fall due while a slow
+ * frame's logic ran (a loaded machine, draw captures): the timer then ran it during
+ * the pass of the held one, the engine wakes the renderer only when it is idle, so
+ * that frame got no pass and the hold waited out its timeout (notes/30).
+ * Between frames only the timer's own read (AVS::Time 00417ad0 called from 00419910)
+ * moves the clock: the timer reads the clock once and runs every frame due by then,
+ * and the poll loop around it (00417e30) reads the clock again before its Sleep(1).
+ * When that read also moved the clock, two steps (24 ms) lay between two reads of
+ * the timer, it found two frames due and ran them back to back; the pass of the
+ * first then carried the second's number (about 3 in a million frames, notes/30).
+ * The real time between other reads is kept for the timer's next read.
+ * Even so a frame was once run back to back with the one before (fh3 toutetu-furthest
+ * 47,606, which the step bounds above should rule out), so after the startup frames
+ * the timer's read is also bounded by the timer's own schedule: the timer object
+ * (esi in 00419910) has the base time (+0x08), the scheduled time (+0x10), a
+ * nanosecond remainder (+0x18) and the interval (+0x50, 16 ms + 666,666,667 ns at
+ * +0x58); the next frame falls due when now + remainder / 10^9 - base - scheduled
+ * reaches the interval. The read gives at most 4 ms past that, so the timer finds one
+ * frame due, and with the frame's own 4 ms the hold stays 8 ms past it, short of the
+ * next (16 or 17 ms on). */
+#define RENDER_SYNC_TICK_CAP_MS 4u
+#define RENDER_SYNC_STEP_MS 12u
+#define RENDER_SYNC_TIMEOUT_MS 5000u
+#define RENDER_SYNC_STARTUP_MS 100u
+#define RENDER_SYNC_PASS_TIMEOUT_MS 30000u
+static DWORD lc_value, lc_real;   /* last value given, and the real time of that read */
+static int lc_started;
+static unsigned render_sync_startup;   /* frames held before the first pass, not presented */
+static unsigned held_frame;       /* frame the logic clock stands still after (0: running) */
+static unsigned released_frame;   /* last frame held (not held again after a timeout) */
+static DWORD held_since;
+static int lc_timer_read;         /* this read is the frame timer's (hk_TGT) */
+static unsigned char *timer_obj;  /* game.exe's frame timer, from its first read */
+#define RENDER_SYNC_STARTUP_FRAMES 20u   /* the loading frames keep the timer's own catch-up */
+#define RENDER_SYNC_DUE_LATE_MS 4u
+/* The clock value at which the timer's next frame falls due (00419910). */
+static int timer_due(DWORD *due) {
+    if (!timer_obj) return 0;
+    unsigned long long base = *(unsigned long long *)(timer_obj + 0x08), sched = *(unsigned long long *)(timer_obj + 0x10);
+    unsigned long long ns = *(unsigned long long *)(timer_obj + 0x18), interval = *(unsigned long long *)(timer_obj + 0x50);
+    if (ns >> 32) return 0;
+    *due = (DWORD)(base + sched + interval - (unsigned)ns / 1000000000u);
+    return 1;
+}
+static DWORD logic_clock(DWORD now, int advance) {
+    if (!lc_started) { lc_value = virtual_time(now); lc_real = now; lc_started = 1; return lc_value; }
+    if (advance && frame && logic_ended == frame && !lc_timer_read) return lc_value;
+    DWORD elapsed = now - lc_real;
+    lc_real = now;
+    if (advance && (int)elapsed > 0) {
+        DWORD step = elapsed * (speed ? speed : 1), v, due;
+        if (frame && logic_ended == frame) {
+            v = lc_value + (step > RENDER_SYNC_STEP_MS ? RENDER_SYNC_STEP_MS : step);
+            if (frame > RENDER_SYNC_STARTUP_FRAMES && timer_due(&due) && (int)(v - due) > (int)RENDER_SYNC_DUE_LATE_MS)
+                v = due + RENDER_SYNC_DUE_LATE_MS;
+        } else {
+            v = lc_value + step;
+            if (frame_start_virtual && (int)(v - frame_start_virtual) > (int)RENDER_SYNC_TICK_CAP_MS)
+                v = frame_start_virtual + RENDER_SYNC_TICK_CAP_MS;
+        }
+        if ((int)(v - lc_value) > 0) lc_value = v;
+    }
+    return lc_value;
+}
+/* Stands still after a frame's logic until its pass is presented. */
+static DWORD render_sync_clock(DWORD now) {
+    /* Frames that were already due ran past a hold (the startup's loading frames,
+     * which the frame timer runs back to back): hold the latest one instead. */
+    if (held_frame && logic_ended == frame && frame > held_frame) {
+        thread_log("overtaken", held_frame);
+        if (frame > RENDER_SYNC_STARTUP_FRAMES) thread_log_dump("frame overtaken", frame, held_frame);
+        held_frame = 0;
+    }
+    if (held_frame) {
+        /* Before the renderer has started a pass (loading) nothing will be presented;
+         * the short hold only keeps the clock from running ahead of the frames. */
+        /* Once the pass of the held frame has begun it is waited for (up to 30 s): draw
+         * captures read back during it, and a covered window can block Present for many
+         * seconds (DXGI_STATUS_OCCLUDED). Releasing then would let the next frame run
+         * during that pass, and the next frame would get no pass of its own. */
+        DWORD limit = !pass_seen ? RENDER_SYNC_STARTUP_MS : pass_frame >= held_frame ? RENDER_SYNC_PASS_TIMEOUT_MS : RENDER_SYNC_TIMEOUT_MS;
+        int timed_out = now - held_since > limit;
+        if (presented_frame < held_frame && !timed_out) return logic_clock(now, 0);
+        if (presented_frame < held_frame && !pass_seen) ++render_sync_startup;
+        else if (presented_frame < held_frame && render_sync_missed++ < 20)
+            logm("render sync: frame %u not presented within %u ms (last presented %u)\n", held_frame, limit, presented_frame, 0);
+        thread_log("release", presented_frame);
+        logic_clock(now, 0);   /* the held time does not count */
+        released_frame = held_frame; held_frame = 0;
+    }
+    if (frame && logic_ended == frame && presented_frame < frame && released_frame != frame) {
+        held_frame = frame; held_since = now;
+        ++render_sync_waits;
+        DWORD v = logic_clock(now, 0);
+        thread_log("hold", v);
+        return v;
+    }
+    return logic_clock(now, 1);
+}
+
+static DWORD render_sync_now(void) {
+    return real[F_TGT] ? logic_clock(((DWORD (WINAPI *)(void))real[F_TGT])(), !held_frame) : 0;
+}
+/* A frame's start: read without moving the clock (see logic_clock). */
+static DWORD render_sync_start(void) {
+    return real[F_TGT] ? logic_clock(((DWORD (WINAPI *)(void))real[F_TGT])(), 0) : 0;
+}
+
+/* The frame timer 00419910 reads the clock through AVS::Time 00417ad0 (push ebp; mov
+ * ebp,esp; call [timeGetTime]; xor edx,edx; pop ebp; ret): when this call returns into
+ * 00417ad0, its frame holds the address it returns to. */
+static int timer_read(void *ra, void **frame_ptr, unsigned esi) {
+    if ((unsigned)ra != game_base + 0x17ad9) return 0;
+    void **time_frame = (void **)frame_ptr[0];   /* 00417ad0's ebp, saved by our prologue */
+    unsigned caller = (unsigned)time_frame[1] - game_base;
+    if (caller < 0x19910 || caller >= 0x19c10) return 0;
+    /* The schedule read at 00419994 (esi = the timer, its +0x24 the AVS::Time object). */
+    if (!timer_obj && caller == 0x19997) {
+        unsigned **time_obj = *(unsigned ***)(esi + 0x24);
+        if (time_obj && (*time_obj)[3] == game_base + 0x17ad0) {
+            timer_obj = (unsigned char *)esi;
+            logm("render sync: frame timer at %x, interval %u ms %u ns\n", esi, *(unsigned *)(esi + 0x50), *(unsigned *)(esi + 0x58), 0);
+        }
+    }
+    return 1;
+}
+
 static DWORD WINAPI hk_TGT(void) {
-    DWORD r = ((DWORD (WINAPI *)(void))real[F_TGT])();
+    unsigned esi;   /* the caller's esi, untouched by our prologue and 00417ad0 */
+    __asm__ volatile("movl %%esi, %0" : "=m"(esi) : : "memory");
+    DWORD now = ((DWORD (WINAPI *)(void))real[F_TGT])(), r = now;
+    if (synthetic && vm_thread && GetCurrentThreadId() == vm_thread) {
+        if (render_sync) {
+            lc_timer_read = timer_read(__builtin_return_address(0), (void **)__builtin_frame_address(0), esi);
+            r = render_sync_clock(now);
+            if (lc_timer_read) {   /* the timer's view, for thread_log_dump */
+                static DWORD last_timer_value; DWORD due;
+                if (r != last_timer_value) { last_timer_value = r; thread_log("timer", r); if (timer_due(&due)) thread_log("due", due); }
+            }
+            lc_timer_read = 0;
+        } else r = virtual_time(now);
+    }
     t_time(F_TGT, __builtin_return_address(0), r);
     return r;
+}
+
+/* Player controls while a replay plays (its own keys come from the replay, so
+ * the real keyboard is free), read only with the game window in front: P
+ * pauses and resumes, Tab held plays at 4 times the --speed (at most 16). A
+ * pause holds the logic thread at the start of a frame; the window and the
+ * last picture stay up. */
+static int paused, p_was_down;
+static unsigned test_pause_at, test_pause_ms;   /* TH175REC_TEST_PAUSE=frame,ms: a pause without a keyboard (tests) */
+static void playback_controls(void) {
+    if (!playback || !main_hwnd || !real[F_GAKS] || !real[F_GFW] || !real[F_TGT]) return;
+    short (WINAPI *key)(int) = (short (WINAPI *)(int))real[F_GAKS];
+    HWND (WINAPI *front)(void) = (HWND (WINAPI *)(void))real[F_GFW];
+    DWORD (WINAPI *clock)(void) = (DWORD (WINAPI *)(void))real[F_TGT];
+    DWORD held_at = 0, test_until = 0;
+    if (test_pause_at && frame == test_pause_at) test_until = clock() + test_pause_ms;
+    for (;;) {
+        int focus = front() == main_hwnd, p = focus && key('P') < 0;
+        if (test_until) p = (paused ? clock() >= test_until : 1) && !p_was_down;
+        if (p && !p_was_down) {
+            paused = !paused;
+            if (paused) held_at = virtual_time(clock());
+            else { tgt_real_base = clock(); tgt_virtual_base = held_at; speed_set = speed; }
+            logm(paused ? "playback paused at frame %u\n" : "playback resumed at frame %u\n", frame, 0, 0, 0);
+        }
+        p_was_down = test_until ? 0 : p;
+        if (!paused) break;
+        Sleep(15);
+    }
+    unsigned fast = speed_base * 4 > 16 ? 16 : speed_base * 4;
+    speed_want = front() == main_hwnd && key(0x09) < 0 ? fast : speed_base;
 }
 
 static short WINAPI hk_GAKS(int vk) {
@@ -1578,8 +1882,20 @@ static long WINAPI hk_EnumDevices(void *self, DWORD type, void *cb, void *ref, D
     user_cb = (enum_cb)cb;
     return real_enum(self, type, (void *)filter_cb, ref, flags);
 }
+#include "dinput_diagnostic.h"
 static long WINAPI hk_DI8Create(HINSTANCE inst, DWORD ver, const void *riid, void **out, void *outer) {
     long r = ((long (WINAPI *)(HINSTANCE, DWORD, const void *, void **, void *))real[F_DI8CREATE])(inst, ver, riid, out, outer);
+    /* Without the nodinput pin: a replay plays its recorded controllers (none if it
+     * has no DINP chunk), a recording records them, anything else sees the real ones. */
+    if (r >= 0 && out && *out && !(pins & PIN_NODINPUT)) {
+        if (playback) { di_playing = 1; di8_install(*out); logm("dinput: playing %u recorded controllers\n", di_ndev, 0, 0, 0); }
+        else if (capturing) { di_recording = 1; di8_install(*out); logm("dinput: recording controllers\n", 0, 0, 0, 0); }
+        else if (dinput_log) {
+            logm("dinput: DirectInput8Create version %x -> %x\n", ver, (unsigned)r, 0, 0);
+            dinput_guid_log("dinput:   interface", riid);
+            dinput_log_install(*out);
+        }
+    }
     if (r >= 0 && out && *out && (pins & PIN_NODINPUT)) {
         void **vt = *(void ***)*out;
         if (vt[4] != (void *)hk_EnumDevices) {
@@ -1719,13 +2035,13 @@ static const struct { const char *dll, *name; unsigned f; void *hook; int need; 
     {"user32.dll", "GetCursorPos", F_GCP, (void *)hk_GCP, 0},
     {"user32.dll", "GetCursorInfo", F_GCI, (void *)hk_GCI, 0},
     {"xinput1_3.dll", (const char *)2, F_XIGS, (void *)hk_XIGS, 0},
-    {"dinput8.dll", "DirectInput8Create", F_DI8CREATE, (void *)hk_DI8Create, 2},
+    {"dinput8.dll", "DirectInput8Create", F_DI8CREATE, (void *)hk_DI8Create, 0},
     {"d3d11.dll", "D3D11CreateDeviceAndSwapChain", F_D3D11CDS, (void *)hk_D3D11CreateDeviceAndSwapChain, 3},
 };
 #define NWRAPPED (sizeof wrapped / sizeof wrapped[0])
 static int wrap_wanted(unsigned i) {
     return wrapped[i].need == 0 || (wrapped[i].need == 1 && save_dir[0]) || (wrapped[i].need == 2 && (pins & PIN_NODINPUT))
-        || (wrapped[i].need == 3 && capture_count);
+        || (wrapped[i].need == 3 && (capture_count || draw_capture_frame || thread_log_from || render_sync));
 }
 
 /* ---------------------------------------------------------------- mapper hooks */
@@ -1868,8 +2184,15 @@ static void finish_impl(int take_lock) {
     if (capturing) logm("finish: captured %u key runs, %u pad changes, %u sync hashes, replay written %u times\n", ncap_keys, ncap_pads, nsync_rec, replay_writes);
     if (playback) logm("finish: playback %u of %u frames, sync checked %u, mismatched %u\n", frame, replay_frames, sync_checked, sync_bad_count);
     if (dinput_hidden) logm("finish: hid %u DirectInput game controller enumerations\n", dinput_hidden, 0, 0, 0);
+    if (di_recording || di_playing) logs("finish: DirectInput %s %u controllers, %u results\n", di_recording ? "recorded" : "played", di_ndev, di_nentries);
+    for (unsigned d = 0; (di_recording || di_playing) && d < di_ndev; ++d)
+        logm("finish: DirectInput device %u calls: Acquire %u, Poll %u, GetDeviceState %u\n", d, di_calls[d][7], di_calls[d][25], di_calls[d][9]);
     if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
                                 liquid_frame_barriers, liquid_extra_barriers, 0, 0);
+    if (render_sync) logm("render sync: last presented frame %u, %u waits, %u timed out (%u before the first pass)\n",
+                          presented_frame, render_sync_waits, render_sync_missed, render_sync_startup);
+    if (render_sync) logm("render sync: %u frame hashes\n", hash_written, 0, 0, 0);
+    if (hash_out != INVALID_HANDLE_VALUE) CloseHandle(hash_out);
     logm("finish: %u resource loads run inline, %u save file redirects\n", sync_loads, redirects, 0, 0);
     for (int i = 0; i < nmods && i < 64; ++i) {
         if (pool_submits[i]) logs("finish: kernel pool tasks from %s: %u\n", mods[i].name, pool_submits[i], 0);
@@ -1910,15 +2233,47 @@ static void init(void) {
     pins = env_uint("TH175REC_PINS", 16, PIN_DEFAULT);
     if (env_uint("TH175REC_SETTLE", 10, 1) == 0) pins &= ~(PIN_LOADS | PIN_CLOCK | PIN_FPS | PIN_RANDOM | PIN_GLOBALS | PIN_AUDIO);
     stop_frame = env_uint("TH175REC_FRAMES", 10, 0);
+    render_sync = env_uint("TH175REC_RENDER_SYNC", 10, 0) != 0;
+    frame_hashes = render_sync && env_uint("TH175REC_FRAME_HASHES", 10, 0) != 0;
+    {
+        char spec[40]; DWORD n = GetEnvironmentVariableA("TH175REC_THREAD_LOG", spec, sizeof spec);
+        if (n && n < sizeof spec) {
+            const char *q = spec;
+            while (*q >= '0' && *q <= '9') thread_log_from = thread_log_from * 10 + (unsigned)(*q++ - '0');
+            if (*q == ',') ++q;
+            while (*q >= '0' && *q <= '9') thread_log_to = thread_log_to * 10 + (unsigned)(*q++ - '0');
+            if (thread_log_to < thread_log_from) thread_log_to = thread_log_from;
+        }
+    }
     liquid_from = env_uint("TH175REC_LIQUID_FROM", 10, 0);
     liquid_frame_sync = env_uint("TH175REC_LIQUID_FRAME_SYNC", 10, 0) != 0;
     vspace_log = env_uint("TH175REC_VSPACE_LOG", 10, 0) != 0;
+    dinput_log = env_uint("TH175REC_DINPUT_LOG", 10, 0) != 0;
+    speed = env_uint("TH175REC_SPEED", 10, 1);
+    if (speed < 1) speed = 1; else if (speed > 16) speed = 16;
+    speed_base = speed_want = speed;
+    { char v[32]; DWORD n = GetEnvironmentVariableA("TH175REC_TEST_PAUSE", v, sizeof v);
+      if (n && n < sizeof v) { unsigned a = 0, b = 0, i = 0; while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (unsigned)(v[i++] - '0'); if (v[i] == ',') { ++i; while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (unsigned)(v[i++] - '0'); } test_pause_at = a; test_pause_ms = b; } }
+    if (speed != 1) logm("speed %u\n", speed, 0, 0, 0);
     vspace_query_from = env_uint("TH175REC_VSPACE_QUERY_FROM", 10, 0);
+    {
+        char spec[128];
+        DWORD n = GetEnvironmentVariableA("TH175REC_VSPACE_WATCH", spec, sizeof spec);
+        for (const char *s = n && n < sizeof spec ? spec : ""; *s && vspace_watch_n < 4;) {
+            unsigned v = 0;
+            while (*s >= '0' && *s <= '9') v = v * 10 + (unsigned)(*s++ - '0');
+            vspace_watch_id[vspace_watch_n++] = v;
+            while (*s && *s != ',') ++s;
+            if (*s == ',') ++s;
+        }
+    }
     vspace_query_to = env_uint("TH175REC_VSPACE_QUERY_TO", 10, 0);
     {
-        char spec[512];
+        static char spec[4096];
         DWORD n = GetEnvironmentVariableA("TH175REC_CAPTURE", spec, sizeof spec);
         if (n && n < sizeof spec) capture_parse(spec);
+        n = GetEnvironmentVariableA("TH175REC_CAPTURE_DRAWS", spec, sizeof spec);
+        if (n && n < sizeof spec) draw_frames_parse(spec);
     }
     if (liquid_from) liquid_start();
     env_path(L"TH175REC_SAVEDIR", save_dir, 590);
@@ -1945,7 +2300,17 @@ static void init(void) {
     if (env_path(L"TH175REC_REPLAY", path, 600)) {
         if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
-    } else if (env_path(L"TH175REC_INPUT", path, 600)) load_input_script(path);
+        if (replay_flags & RF_LIQUID_SYNC) {
+            if (!liquid_frame_sync) logm("replay: recorded with the liquid frame sync, playing with it\n", 0, 0, 0, 0);
+            liquid_frame_sync = 1;
+        }
+    } else if (env_path(L"TH175REC_INPUT", path, 600)) {
+        /* Input scripts carry no DirectInput: controllers stay hidden unless the
+         * pins are given explicitly (then real ones play and are recorded). */
+        char given[16];
+        load_input_script(path);
+        if (!GetEnvironmentVariableA("TH175REC_PINS", given, sizeof given)) pins |= PIN_NODINPUT;
+    }
     /* While recording, frame sync makes the live liquid reproducible: the replay
      * can later be re-simulated without its liquid streams (notes/27). */
     if (liquid_frame_sync && playback) {

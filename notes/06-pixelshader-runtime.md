@@ -35,7 +35,7 @@ Ghidra 报告保存在 `work/ghidra-reports/pixelshader-api.txt`：
 
 ## OpenGL 与 SDL 互操作
 
-`tools/probe_gl.hpp` 使用 SDL 当前 OpenGL context，动态加载 GL 函数，编译并链接真实 program。最低要求桌面 OpenGL 3.3；本机实际为 X11、OpenGL 4.6 Compatibility / Mesa 26.2.3。当前绘制支持一个 GL_TEXTURE_2D、颜色和 UV 顶点输入，以及一个浮点常量块。
+`tools/probe_gl.hpp` 使用 SDL 当前 OpenGL context，动态加载 GL 函数，编译并链接真实 program。最低要求桌面 OpenGL 3.3；本机实际为 X11、OpenGL 4.6 Compatibility / Mesa 26.2.3。（2026-12-04 起桌面改为与网页相同的 SDL GLES 2 渲染器，上下文为 OpenGL ES 3.2：SDL 的桌面 OpenGL 渲染器只给旧式兼容上下文，eagler-touhou `reconstruction.md` 要求 SDL3 + GLES 3。GLSL 3.30 的 shader 换成 `#version 320 es` 并默认 highp；十三组截图和菜单组与原来的桌面 GL 逐像素相同。）当前绘制支持一个 GL_TEXTURE_2D、颜色和 UV 顶点输入，以及一个浮点常量块。
 
 - 在访问 GL 前 flush SDL 队列；使用私有 VAO/VBO/FBO/sampler。
 - 保存并恢复 program、读/写 framebuffer、viewport、VAO/buffer、纹理和 sampler、blend/scissor/depth/cull/sRGB、颜色写掩码和像素 pack 状态。

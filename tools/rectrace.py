@@ -418,7 +418,7 @@ def close(x, y, ulps, misses):
     return x == y
 
 
-def compare(a, b, until=None, context=6, port=False, ulps=0):
+def compare(a, b, until=None, context=6, port=False, ulps=0, allow_reorder=False):
     sa, sb = script_stream(a, until, port), script_stream(b, until, port)
     history = collections.deque(maxlen=context)
     n = reordered = 0
@@ -426,11 +426,13 @@ def compare(a, b, until=None, context=6, port=False, ulps=0):
     reordered_by = collections.Counter()
     ra, rb = next(sa, None), next(sb, None)
     while ra is not None and rb is not None:
-        # Port mode: a run of calls to one native that differs only in order
-        # (e.g. iterating a table whose order follows heap addresses) is accepted.
+        # With --allow-reorder, a run of calls to one native that differs only in
+        # order is accepted (counted). Off by default since the host's tables start
+        # at 32 nodes like the original's (notes/22 round 13): every recording now
+        # matches without it, so a reordering is a real difference again.
         if ra != rb and close(ra, rb, ulps, misses):
             ra = rb
-        if port and ra != rb and ra['t'] == rb['t'] == 'ncall' and ra['native'] == rb['native']:
+        if port and allow_reorder and ra != rb and ra['t'] == rb['t'] == 'ncall' and ra['native'] == rb['native']:
             run_a, next_a = take_call_run(ra, sa)
             run_b, next_b = take_call_run(rb, sb)
             if run_a == run_b:
@@ -531,7 +533,8 @@ def plang_event(native):
 
 def input_script(path):
     """Turn the environment reads of a recorded run into a synthetic input
-    script for run_recorder.py --input: keyboard runs and controller-0 states."""
+    script for run_recorder.py --input: keyboard runs and the controller states
+    (PAD for slot 0, PAD1-PAD3), the first read of each slot in each frame."""
     held = collections.defaultdict(set)   # vk -> frames held
     pads = {}
     last_xinput = None
@@ -558,12 +561,12 @@ def input_script(path):
             if rec['func'] in ('GetAsyncKeyState', 'GetKeyState') and rec['result'] & 0x8000 and rec['frame'] not in unfocused:
                 held[rec['arg'] & 0xFF].add(rec['frame'])
             last_xinput = rec if rec['func'] == 'XInputGetState' else None
-        elif rec['t'] == 'blob' and rec['func'] == 'XInputGetState' and last_xinput and last_xinput['arg'] == 0:
-            pads.setdefault(last_xinput['frame'], rec['hex'])
+        elif rec['t'] == 'blob' and rec['func'] == 'XInputGetState' and last_xinput and last_xinput['arg'] < 4:
+            pads.setdefault((last_xinput['frame'], last_xinput['arg']), rec['hex'])
     events = [(f, f'0x{vk:02x}', n) for vk, frames in held.items() for f, n in runs(frames)]
     events += [(f, 'UNFOCUS', n) for f, n in runs(unfocused)]
     lines = [f'# from {path}'] + [f'{f} {key} {n}' for f, key, n in sorted(events)]
-    lines += [f'{f} PAD {pads[f]}' for f in sorted(pads)]
+    lines += [f'{f} PAD{slot or ""} {pads[f, slot]}' for f, slot in sorted(pads)]
     lines += raw_key_lines(raw_keys.changes)
     lines += stream
     return '\n'.join(lines) + '\n'
@@ -575,12 +578,13 @@ def input_script(path):
 # result streams) plus a header: game version, starting save, determinism pins.
 
 REPLAY_MAGIC = b'TH175RPL'
-REPLAY_FORMAT = 1
+REPLAY_FORMAT = 2          # written with a VBND chunk; format 1 (no VBND) is still read
+VBND_WORDS = 6             # frame, vspace constructor argument, bounds [0x19..0x1c]
 SYNC_INTERVAL = 60
 SAVE_ABSENT = 0xFFFFFFFF
 PIN_NAMES = ['loads', 'clock', 'fps', 'random', 'globals', 'cursor', 'nodinput', 'audio']
 PIN_DEFAULT = 0xFF
-FLAG_NAMES = ['converted', 'steam', 'scripted', 'partial']
+FLAG_NAMES = ['converted', 'steam', 'scripted', 'partial', 'liquid-sync']
 GAME_FILES = ('game.exe', 'data.cga', 'data.cgb')
 SAVE_FILES = ('save.dat', 'system.dat')
 STEAM_GAME = Path.home() / '.local/share/Steam/steamapps/common/th175'
@@ -650,16 +654,125 @@ def unzigzag(z):
     return v - (1 << 32) if v >= 1 << 31 else v
 
 
+def lz4_decompress(src, size):
+    """An LZ4 block (no frame) of `size` bytes."""
+    out, i, n = bytearray(), 0, len(src)
+    while i < n:
+        t = src[i]; i += 1
+        lit = t >> 4
+        if lit == 15:
+            while True:
+                if i >= n:
+                    raise ReplayError('truncated LZ4 block')
+                c = src[i]; i += 1; lit += c
+                if c != 255:
+                    break
+        if lit > n - i or len(out) + lit > size:
+            raise ReplayError('bad LZ4 literals')
+        out += src[i:i + lit]; i += lit
+        if i == n:
+            break
+        if n - i < 2:
+            raise ReplayError('truncated LZ4 block')
+        off = src[i] | src[i + 1] << 8; i += 2
+        ml = t & 15
+        if ml == 15:
+            while True:
+                if i >= n:
+                    raise ReplayError('truncated LZ4 block')
+                c = src[i]; i += 1; ml += c
+                if c != 255:
+                    break
+        ml += 4
+        if not off or off > len(out) or len(out) + ml > size:
+            raise ReplayError('bad LZ4 match')
+        for _ in range(ml):
+            out.append(out[-off])
+    if len(out) != size:
+        raise ReplayError('LZ4 block has the wrong size')
+    return bytes(out)
+
+
+def lz4_compress(src):
+    """A valid LZ4 block for `src` (greedy, one probe per position)."""
+    n, out, table, anchor, i = len(src), bytearray(), {}, 0, 0
+
+    def length(v):
+        while v >= 255:
+            out.append(255); v -= 255
+        out.append(v)
+    if n >= 13:
+        limit, end = n - 12, n - 5
+        while i < limit:
+            word = src[i:i + 4]
+            ref = table.get(word)
+            table[word] = i
+            if ref is not None and i - ref <= 65535:
+                ln = 4
+                while i + ln < end and src[ref + ln] == src[i + ln]:
+                    ln += 1
+                lit, ml = i - anchor, ln - 4
+                out.append(min(lit, 15) << 4 | min(ml, 15))
+                if lit >= 15:
+                    length(lit - 15)
+                out += src[anchor:i]
+                out += struct.pack('<H', i - ref)
+                if ml >= 15:
+                    length(ml - 15)
+                i += ln; anchor = i
+            else:
+                i += 1
+    lit = n - anchor
+    out.append(min(lit, 15) << 4)
+    if lit >= 15:
+        length(lit - 15)
+    out += src[anchor:]
+    return bytes(out)
+
+
+def decode_vbnd(body):
+    """VBND chunk → [(frame, argument, left, right, top, bottom)] (tools/recorder/replay.h)."""
+    ver, n, raw_n, method = struct.unpack_from('<4I', body)
+    if ver != 1 or method != 1 or raw_n != n * VBND_WORDS * 4:
+        raise ReplayError('unsupported VBND chunk')
+    raw = lz4_decompress(body[16:], raw_n)
+    prev, out = [0] * VBND_WORDS, []
+    for i in range(n):
+        rec = []
+        for w in range(VBND_WORDS):
+            z = 0
+            for k in range(4):
+                z |= raw[(w * 4 + k) * n + i] << (8 * k)
+            prev[w] = (prev[w] + ((z >> 1) ^ -(z & 1))) & 0xFFFFFFFF
+            rec.append(prev[w])
+        out.append(tuple(rec))
+    return out
+
+
+def encode_vbnd(records):
+    n = len(records)
+    raw = bytearray(n * VBND_WORDS * 4)
+    prev = [0] * VBND_WORDS
+    for i, rec in enumerate(records):
+        for w in range(VBND_WORDS):
+            d = (rec[w] - prev[w]) & 0xFFFFFFFF
+            prev[w] = rec[w]
+            z = ((d << 1) ^ (0xFFFFFFFF if d >> 31 else 0)) & 0xFFFFFFFF
+            for k in range(4):
+                raw[(w * 4 + k) * n + i] = (z >> (8 * k)) & 0xFF
+    return struct.pack('<4I', 1, n, len(raw), 1) + lz4_compress(bytes(raw))
+
+
 def read_replay(path):
     """Decode and check a replay file. Raises ReplayError if it is not sound."""
     d = Path(path).read_bytes()
     if d[:8] != REPLAY_MAGIC:
         raise ReplayError('not a th175 replay file')
     fmt_ver = struct.unpack_from('<I', d, 8)[0]
-    if fmt_ver != REPLAY_FORMAT:
+    if fmt_ver not in (1, REPLAY_FORMAT):
         raise ReplayError(f'unsupported format version {fmt_ver}')
     out = {'format': fmt_ver, 'bytes': len(d), 'chunks': [], 'keys': [], 'raw_keys': None, 'pads': [], 'streams': {},
-           'sync': [], 'game': [], 'saves': [], 'info': None}
+           'sync': [], 'game': [], 'saves': [], 'info': None, 'vbnd': None, 'dinput': None}
     p, ended = 12, False
     while p < len(d):
         if p + 8 > len(d):
@@ -754,6 +867,32 @@ def read_replay(path):
             if len(vals) != calls:
                 raise ReplayError(f'stream {name}: {len(vals)} values, header says {calls}')
             out['streams'][name] = vals
+        elif tag == 'VBND':
+            if out['vbnd'] is None:
+                out['vbnd'] = decode_vbnd(body)
+        elif tag == 'DINP':
+            # DirectInput controllers (recorder dinput_replay.h): devices' DIDEVICEINSTANCEW,
+            # then results that changed, per device and method, keyed by call number.
+            if r.u('<I') != 1:
+                raise ReplayError('unknown DINP version')
+            devices, raw = [], []
+            for _ in range(r.u('<I')):
+                inst = r.take(r.u('<I'))
+                # DIDEVICEINSTANCEA is 580 bytes (input.avs uses IDirectInput8A), the W one 1,100.
+                name = inst[40:40 + 520].decode('utf-16-le', 'replace').split('\0')[0] if len(inst) >= 1100 else inst[40:300].split(b'\0')[0].decode('latin-1')
+                devices.append(name)
+                raw.append(bytes(inst))
+            results = collections.Counter()
+            entries, last = [], collections.defaultdict(int)
+            for _ in range(r.u('<I')):
+                dev, method = r.u('<BB')
+                call = last[dev, method] + r.var()
+                last[dev, method] = call
+                hr = r.u('<I')
+                data = bytes(r.take(r.var()))
+                entries.append((dev, method, call, hr, data))
+                results[method] += 1
+            out['dinput'] = {'devices': devices, 'raw': raw, 'entries': entries, 'results': dict(results)}
         elif tag == 'SYNC':
             interval, n_sync = r.u('<II')
             out['sync_interval'] = interval
@@ -766,9 +905,10 @@ def read_replay(path):
     return out
 
 
-def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None):
-    """Bytes of a replay file; same layout as recorder.c write_replay."""
-    out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT))
+def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None, vbnd=None):
+    """Bytes of a replay file; same layout as recorder.c write_replay (format 2
+    with VBND when `vbnd` holds the entity bounds, else format 1)."""
+    out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT if vbnd is not None else 1))
 
     def chunk(tag, body):
         out.extend(tag.encode() + struct.pack('<I', len(body)) + bytes(body))
@@ -845,6 +985,8 @@ def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None):
                 b += struct.pack('<H', len(v)) + v
         chunk('STRM', b)
     chunk('SYNC', struct.pack('<II', SYNC_INTERVAL, len(sync)) + b''.join(struct.pack('<I', h) for h in sync))
+    if vbnd is not None:
+        chunk('VBND', encode_vbnd(vbnd))
     chunk('END ', struct.pack('<I', crc32(bytes(out))))
     return bytes(out)
 
@@ -1006,6 +1148,7 @@ def replay_info(path, game_dir=None, as_json=False):
         js['saves'] = [{k: v for k, v in sv.items() if k != 'data'} for sv in rp['saves']]
         js['streams'] = {k: len(v) for k, v in rp['streams'].items()}
         js['keys'], js['pads'], js['sync'] = len(rp['keys']), len(rp['pads']), len(rp['sync'])
+        js['vbnd'] = None if rp['vbnd'] is None else len(rp['vbnd'])
         js['game_check'] = dict(checks)
         print(json.dumps(js, indent=1))
         return rc
@@ -1036,11 +1179,32 @@ def replay_info(path, game_dir=None, as_json=False):
         kinds = collections.Counter(t for t, _ in vals)
         print(f'  stream     {name:30s} {len(vals):>7d}  {dict(kinds)}')
     print(f'  sync       {len(rp["sync"])} hashes every {rp.get("sync_interval", SYNC_INTERVAL)} frames')
-    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'END '}
+    if rp['vbnd'] is not None:
+        frames = [r[0] for r in rp['vbnd']]
+        print(f'  vspace     {len(rp["vbnd"])} new entities with their starting bounds'
+              + (f' (frames {frames[0]}-{frames[-1]})' if frames else ''))
+    if rp['dinput'] is not None:
+        names = {3: 'caps', 6: 'setprop', 7: 'acquire', 9: 'state', 11: 'format', 13: 'coop', 15: 'info', 25: 'poll'}
+        res = {names.get(m, m): n for m, n in sorted(rp['dinput']['results'].items())}
+        print(f'  dinput     {len(rp["dinput"]["devices"])} controllers {rp["dinput"]["devices"]}, changed results {res}')
+    known = {'INFO', 'GAME', 'SAVE', 'KEYS', 'KRAW', 'PADS', 'STRM', 'SYNC', 'VBND', 'DINP', 'END '}
     extra = [t for t, _ in rp['chunks'] if t not in known]
     if extra:
         print(f'  unknown chunks: {extra}')
     return rc
+
+
+def dinput_lines(rp):
+    """A replay's DirectInput controllers for the port host: "DIDEV <n>
+    <DIDEVICEINSTANCEA hex>" per controller, then "DI <n> <method> <call> <hr>
+    <data hex or ->" per recorded result (IDirectInputDevice8 vtable index, call
+    number counted per controller and method from 0)."""
+    if not rp.get('dinput'):
+        return []
+    d = rp['dinput']
+    lines = [f'DIDEV {i} {raw.hex()}' for i, raw in enumerate(d['raw'])]
+    lines += [f'DI {dev} {method} {call} {hr:08x} {data.hex() or "-"}' for dev, method, call, hr, data in d['entries']]
+    return lines
 
 
 def replay_input(path):
@@ -1060,6 +1224,7 @@ def replay_input(path):
                 tag = 'PAD' if s_ == 0 else f'PAD{s_}'
                 per_frame += [(g, f'{g} {tag} {v}') for g in range(f, nxt)]
     lines += [t for _, t in sorted(per_frame)]
+    lines += dinput_lines(rp)
     lines += raw_key_lines(rp['raw_keys'])
     for name, vals in rp['streams'].items():
         for ty, v in vals:
@@ -1113,8 +1278,10 @@ def main():
     c.add_argument('--port', action='store_true', help='B is a port/host trace: match natives by name, start at boot')
     c.add_argument('--context', type=int, default=6)
     c.add_argument('--ulps', type=int, default=0, help='accept floats this many ulps apart (counted); libm differences')
+    c.add_argument('--allow-reorder', action='store_true', help='port mode: accept a run of calls to one native that differs only in order (counted)')
     k = sub.add_parser('input', help='write a replay input script from a recorded trace')
     k.add_argument('trace'); k.add_argument('out')
+    k.add_argument('--dinput', metavar='REPLAY', help='add the DirectInput controllers of this replay (the trace has none)')
     ri = sub.add_parser('replay-info', help='check and describe a replay file')
     ri.add_argument('replay'); ri.add_argument('--game-dir', type=Path, help='also check the game version against this folder')
     ri.add_argument('--json', action='store_true')
@@ -1129,6 +1296,8 @@ def main():
     rs.add_argument('replay'); rs.add_argument('out')
     rd = sub.add_parser('replay-diff', help='compare the bodies (inputs, streams, sync hashes) of two replays')
     rd.add_argument('a'); rd.add_argument('b')
+    rv = sub.add_parser('replay-vspace', help="write a replay's VBND entity bounds as a vspace-memory.bin for the host's --vspace-memory")
+    rv.add_argument('replay'); rv.add_argument('out')
     args = ap.parse_args()
     if args.cmd == 'replay-info':
         sys.exit(replay_info(args.replay, args.game_dir, args.json))
@@ -1144,6 +1313,17 @@ def main():
         return
     if args.cmd == 'replay-diff':
         sys.exit(replay_diff(args.a, args.b))
+    if args.cmd == 'replay-vspace':
+        vb = read_replay(args.replay)['vbnd']
+        if vb is None:
+            sys.exit(f'{args.replay}: no VBND chunk (format 1 replay)')
+        # 'A' records of tools/recorder/vspace_diagnostic.h: kind, frame, entity, bounds, x, y, a, b, c.
+        data = bytearray(b'THVSP001')
+        for frame, arg, *bounds in vb:
+            data += struct.pack('<12I', ord('A'), frame, 0, *bounds, 0, 0, 0, arg, 0)
+        Path(args.out).write_bytes(data)
+        print(f'wrote {args.out}: {len(vb)} entities')
+        return
     if args.cmd == 'summary':
         summary(args.trace)
     elif args.cmd == 'dump':
@@ -1156,10 +1336,13 @@ def main():
                 continue
             print(json.dumps(rec, ensure_ascii=False))
     elif args.cmd == 'input':
-        Path(args.out).write_text(input_script(args.trace), encoding='utf-8')
+        text = input_script(args.trace)
+        if args.dinput:
+            text += ''.join(line + '\n' for line in dinput_lines(read_replay(args.dinput)))
+        Path(args.out).write_text(text, encoding='utf-8')
         print(f'wrote {args.out}')
     else:
-        sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps))
+        sys.exit(compare(args.a, args.b, args.until, args.context, args.port, args.ulps, args.allow_reorder))
 
 
 if __name__ == '__main__':

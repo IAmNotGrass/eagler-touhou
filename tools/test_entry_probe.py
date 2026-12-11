@@ -8,6 +8,7 @@ import struct
 import os
 import io
 import wave
+import math
 
 
 def fnv(path):
@@ -113,9 +114,11 @@ def main():
         log=run({'data/test.nut':'local p=_cgs_compile("extern float a; a=a+a;"); local r=null; local weak=(function(){local t={a=3.0}; r=_cgs_create_resolver(t); return t.weakref();})(); local verify=function(w){local t=w.ref(); return t!=null && t.a==6.0;}; collectgarbage(); _cgs_wakeup_vm(p,r); if(!verify(weak)) throw "resolver lost target"; _cgs_destroy_resolver(r); collectgarbage(); if(weak.ref()!=null) throw "resolver target reference leaked";'})
         run({'data/test.nut':'local env={}; local weak=env.weakref();_gameobject_regist_classfactory("test",function(){},env);env=null;collectgarbage();if(weak.ref()==null)throw "factory lost environment";_gameobject_regist_classfactory("test",function(){},null);collectgarbage();if(weak.ref()!=null)throw "factory leaked replaced environment";'})
         if args.sdl:
-            log=run({'data/test.nut':'local t=newthread(function(){if(_system_get_time()<0)throw "clock";_input_clear();_input_assign(16,90);_input_set_hold_maxframe(30);_input_set_hold_groupmask(1);_input_enable_hold(16,true);if(_input_getstate(16)!=0 || _input_get_activedevice()!=0 || _input_get_devicename()!="Keyboard")throw "input";});t.call();print("PASS_SHARED_HOST");'},flags=('--sdl',))
+            log=run({'data/test.nut':'local t=newthread(function(){if(_system_get_time()<0)throw "clock";_input_clear();_input_assign(16,90);_input_set_hold_maxframe(30);_input_set_hold_groupmask(1);_input_enable_hold(16,true);if(_input_getstate(16)!=0 || _input_get_activedevice()!=0 || _input_get_devicename()!=null)throw "input";});t.call();print("PASS_SHARED_HOST");'},flags=('--sdl',))
             assert 'PASS_SHARED_HOST' in log
-            run({'data/test.nut':'_input_assign(32,90);'},flags=('--sdl',),expected=1)
+            # Actions are pad << 5 | field (pads 2-4 too); up to 15 keys per action, the rest refused silently.
+            run({'data/test.nut':'_input_clear();for(local i=0;i<20;i++)_input_assign(32,90);_input_assign(0x160,0x1ff);if(_input_getstate(32)!=0 || _input_getstate(0x60)!=0)throw "nothing held";'},flags=('--sdl',))
+            run({'data/test.nut':'_input_assign(32);'},flags=('--sdl',),expected=1)
             log=run({'data/test.nut':'::main<-function(){for(local i=0;i<3;i++){if(_vpad1.down!=0 || "bottom" in _vpad1 || _vpad1.button1!=0 || _vpad1.button16!=0)throw "pad";print("TICK "+i+"\\n");suspend();}throw "resumed past requested limit";};'},flags=('--sdl','--invoke-main','--frames','3'))
             assert log.count('TICK ')==3 and 'FRAME_PUMP frames=3' in log
             out=io.BytesIO()
@@ -128,6 +131,26 @@ def main():
             run({'data/test.nut':'_composition_clear_delayloadstatus();local c=_composition_create_resource("data/t.def");local s=_composition_get_delayloadstatus();if(s.total!=1 || s.finished!=1 || s.active!=0)throw "sync load status";_gameobject_clear();_gameobject_interactive();_gameobject_plot();if(_gameobject_get_root()!=null)throw "empty root";','data/t.def':'RenderTarget\nwidth=8\nheight=8\n'},flags=('--sdl',))
             log=run({'data/test.nut':'_audio_set_mastervolume(0.5); _system_set_fullscreen(false); if(_system_is_fullscreen()) throw "fullscreen mismatch"; if(_system_get_systemmetrics(0)<=0 || _system_get_systemmetrics(1)<=0) throw "display size"; _system_set_clientrect(640,360);'},flags=('--sdl',))
             assert 'verified=0.5' in log and 'SDL client_size=640x360' in log
+            # Music room, key config and restart natives (AUTOPLAY.md interface requests): the
+            # analyzer table is zero while disabled or with no BGM; device names as input.avs; no key
+            # held reads 0; hold/unhold take anything and return nothing.
+            run({'data/test.nut':'if(_audio_get_freqamount(0)!=0.0 || _audio_get_freqamount(56)!=0.0)throw "freq off";_audio_enable_analyze(true);if(_audio_get_freqamount(3)!=0.0)throw "freq without bgm";_audio_enable_analyze(false);'
+                 'if(_composition_hold_resourcecache()!=null || _composition_unhold_resourcecache(1,2)!=null)throw "hold";'
+                 'if(_input_get_devicename(0)!="Keyboard" || _input_get_devicename(4)!="XInput Device #4")throw "names";'
+                 'if(_input_get_char()!=0 || _input_get_char(0)!=0 || _input_get_char(3)!=0)throw "no key held";'},flags=('--sdl',))
+            run({'data/test.nut':'_audio_enable_analyze();'},flags=('--sdl',),expected=1)
+            # With a BGM playing, the table holds the block after the playing one: non-zero for a tone.
+            tone=io.BytesIO()
+            with wave.open(tone,'wb') as wav:
+                wav.setnchannels(2);wav.setsampwidth(2);wav.setframerate(44100)
+                wav.writeframes(b''.join(struct.pack('<hh',v,v) for v in (int(12000*math.sin(i*0.05)) for i in range(44100))))
+            log=run({'data/test.nut':'local s=_audio_create(4,"data/bgm.wav");_audio_play(s);_audio_enable_analyze(true);'
+                     '::main<-function(){suspend();suspend();local any=false;for(local i=0;i<56;i++)if(_audio_get_freqamount(i)!=0.0)any=true;'
+                     'if(!any)throw "freq with bgm";_audio_enable_analyze(false);if(_audio_get_freqamount(7)!=0.0)throw "freq disabled";print("PASS_FREQ_BGM");suspend();};',
+                     'data/bgm.wav':tone.getvalue()},flags=('--sdl','--invoke-main','--frames','3'))
+            assert 'PASS_FREQ_BGM' in log
+            run({'data/test.nut':'_input_get_char(1,2);'},flags=('--sdl',),expected=1)
+            run({'data/test.nut':'if(_input_get_devicename(5)!=null || _input_get_devicename(-1)!=null)throw "no device, no name";'},flags=('--sdl',))
             log=run({'data/test.nut':'_audio_set_mastervolume(-1);'},flags=('--sdl',),expected=1)
             assert 'finite nonnegative' in log
             log=run({'data/test.nut':'_composition_create_resource("data/target.def");',

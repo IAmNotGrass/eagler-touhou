@@ -47,9 +47,14 @@ private:
         if(insert){sq_pushstring(v,key,-1);sq_newclosure(v,noop,0);sq_newslot(v,-3,SQFalse);}
         return Ref();
     }
+    // gameobject.avs calls construct/destruct/interactive/determination/plot/message/kill
+    // and ignores the result: the VM's error handler has already printed a raised error,
+    // the object stays in the tree and the walk goes on (yorigami-easy frame 43,877:
+    // p_jyoon_a3fire.interactive fails in check.nut, _gameobject_interactive returns 0
+    // and the object runs again the next frame). Factory failures still throw (no object).
     void call(HSQUIRRELVM v,const Ref &function,const Ref &instance){
         if(function.empty())return;Stack stack(v);sq_pushobject(v,function.object);sq_pushobject(v,instance.object);
-        if(SQ_FAILED(sq_call(v,1,SQFalse,SQTrue)))throw std::runtime_error(error(v));
+        sq_call(v,1,SQFalse,SQTrue);
     }
     void unlink(uint32_t id){
         auto n=get(id);if(!n||!n->linked)return;

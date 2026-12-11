@@ -1,6 +1,10 @@
 /* Read-only snapshots for the supported liquid.avs layout, at the VM frame boundary. */
 static unsigned liquid_from, liquid_base;
 static HANDLE liquid_file = INVALID_HANDLE_VALUE;
+/* liquid-near.bin: per sampled particle "frame index density rhs count" and then
+ * count neighbours "x y type" (raw bits), the list its last density pass used
+ * (particle +0x6c data, +0x74 count, +0x4c density, +0x50 rhs; 0f423b60). */
+static HANDLE liquid_near_file = INVALID_HANDLE_VALUE;
 
 enum { LIQUID_PARTICLE_LIMIT = 1024, LIQUID_PARTICLE_WORDS = 18 };
 enum { LIQUID_STABLE, LIQUID_BUSY, LIQUID_CHANGED, LIQUID_BAD_LIST };
@@ -20,11 +24,20 @@ static int liquid_write(const void *data, DWORD size) {
     return WriteFile(liquid_file, data, size, &written, NULL) && written == size;
 }
 
+static void liquid_near_write(const void *data, DWORD size) {
+    DWORD written = 0;
+    if (!WriteFile(liquid_near_file, data, size, &written, NULL) || written != size) {
+        CloseHandle(liquid_near_file);
+        liquid_near_file = INVALID_HANDLE_VALUE;
+    }
+}
+
 static void liquid_start(void) {
     liquid_particles = VirtualAlloc(NULL, LIQUID_PARTICLE_LIMIT * sizeof(*liquid_particles),
                                     MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!liquid_particles) { logm("liquid diagnostics: cannot allocate samples\n", 0, 0, 0, 0); return; }
     liquid_file = open_out(L"liquid-state.bin");
+    liquid_near_file = open_out(L"liquid-near.bin");
     if (liquid_file == INVALID_HANDLE_VALUE || !liquid_write("THLIQ001", 8)) {
         logm("liquid diagnostics: cannot write sample file\n", 0, 0, 0, 0);
         if (liquid_file != INVALID_HANDLE_VALUE) CloseHandle(liquid_file);
@@ -58,12 +71,25 @@ static void liquid_snapshot(unsigned at) {
     else {
         unsigned node = head;
         while (node && sample.particles < LIQUID_PARTICLE_LIMIT) {
-            unsigned body[0x58 / 4];
+            unsigned body[0x78 / 4];
             SIZE_T read = 0;
             if (!ReadProcessMemory(GetCurrentProcess(), (const void *)node, body, sizeof(body), &read) ||
                 read != sizeof(body) || body[0] != liquid_base + 0x1824c) {
                 sample.status = LIQUID_BAD_LIST;
                 break;
+            }
+            if (liquid_near_file != INVALID_HANDLE_VALUE) {
+                unsigned head_words[5] = {at, sample.particles, body[0x4c / 4], body[0x50 / 4], body[0x74 / 4]}, near[64][3];
+                unsigned n = head_words[4] <= 64 ? head_words[4] : 0, k = 0;
+                for (; k < n; ++k) {
+                    unsigned ptr = 0, nb[0x48 / 4];
+                    if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(body[0x6c / 4] + 4 * k), &ptr, 4, &read) || read != 4 ||
+                        !ReadProcessMemory(GetCurrentProcess(), (const void *)ptr, nb, sizeof(nb), &read) || read != sizeof(nb)) break;
+                    near[k][0] = nb[2]; near[k][1] = nb[3]; near[k][2] = nb[0x44 / 4];
+                }
+                head_words[4] = k;
+                liquid_near_write(head_words, sizeof(head_words));
+                if (k) liquid_near_write(near, k * sizeof(near[0]));
             }
             unsigned *p = liquid_particles[sample.particles++];
             p[0] = body[1] & 255;

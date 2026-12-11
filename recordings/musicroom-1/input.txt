@@ -1,0 +1,17 @@
+# th175 host input: <frame> <key> <hold>, frames as tools/run_recorder.py --input counts them
+1450 0x5a 1
+1475 0x5a 1
+1500 0x5a 1
+1525 0x5a 1
+1550 0x5a 1
+1575 0x5a 1
+1600 0x27 1
+1625 0x27 1
+1650 0x5a 1
+1788 0x5a 1
+1868 0x28 1
+1918 0x28 1
+1968 0x58 1
+2013 0x58 1
+2058 0x58 1
+# end after frame 3599

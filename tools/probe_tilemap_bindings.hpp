@@ -77,6 +77,7 @@ static SQInteger tile_layer_plot(HSQUIRRELVM v){try{
     auto o=tile_view(v);if(sq_gettop(v)!=2)throw std::runtime_error("layer.plot(canvas)");auto canvas=canvas_instance(v,2);if(!canvas)return SQ_ERROR;auto &s=*o->tile_state;
     for(int y=0;y<s.rows;++y)for(int x=0;x<s.cols;++x){int xx=x*s.grid,yy=y*s.grid;if(xx<s.active[0]||xx>s.active[2]||yy<s.active[1]||yy>s.active[3])continue;uint16_t id=s.get(o->tile_index,x,y);auto c=s.chips.find(id);if(c==s.chips.end())continue;
         auto &command=canvas->plot(o->tile_images->at(id));command.sprite=true;command.sprite_rect=c->second.sprite.rect;command.transform.translate={{(float)xx,(float)yy}};
+        if(!c->second.sprite.animated)command.sprite_prepared=c->second.sprite.prepared;   // the chip's Sprite: first draw has no area
     }host(v).composition.chain.reset();return 0;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static probe_tilemap::Bytes tile_read(HSQUIRRELVM v,const char *name){

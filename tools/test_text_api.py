@@ -63,7 +63,10 @@ def main():
         run(prefix+'t.codepage=932;t.settext("A");',1,'only supports UTF-8')
         run(prefix+'t.wordwrap=1;t.settext("A");',1,'wordwrap is not implemented')
         run(prefix+'t.quality=1;t.settext("A");',1,'quality is not implemented')
-        run(prefix+'t.settext("\\\\c[255,0,0]A");',1,'rich text commands')
+        # Run builder 0f375460: unknown \\X[..] commands are consumed; \\S/\\W restyle the glyphs after them.
+        run(prefix+'t.settext("A");local w=t.width;t.settext("\\\\c[255,0,0]A");if(t.width!=w)throw "ignored command changed layout";')
+        run(prefix+'t.fontsize=24;t.settext("\\\\S[12]A");local w=t.width;if(t.height!=24)throw "line keeps textbox size";t.fontsize=12;t.settext("A");if(t.width!=w)throw "\\\\S glyph width";')
+        run(prefix+'t.settext("\\\\S[0]A");',1,'outside implemented range')
         run(prefix+'t.settext("\\\\C[255,0,0]A\\\\C[255,0,0]B");')
         run(prefix+'t.settext("\\\\C[256,0,0]A");',1,'outside RGB byte range')
         run(prefix+'t.settext("\\\\C[1,2]A");',1,'invalid textbox color command')

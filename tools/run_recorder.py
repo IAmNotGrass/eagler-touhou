@@ -73,7 +73,7 @@ def main():
     ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (player mode, logs still in the run folder)')
     ap.add_argument('--player', action='store_true',
                     help='launch exactly as a player would (only --batch and --play/--frames): replays go to game/replays')
-    ap.add_argument('--pins', help='determinism pins for a recording, hex (default ff)')
+    ap.add_argument('--pins', help='determinism pins for a recording, hex (default bf: everything but nodinput; input scripts add nodinput unless --pins is given)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-frame-sync', action='store_true',
                     help='wait for the liquid worker after each wake, so liquid is reproducible (notes/27); use a replay without liquid streams')
@@ -81,10 +81,24 @@ def main():
                     help='write liquid-state.bin snapshots from this frame (notes/27)')
     ap.add_argument('--vspace-log', action='store_true',
                     help='write vspace-memory.bin: bounds left in reused vspace entity memory (notes/24)')
+    ap.add_argument('--vspace-watch', metavar='N,N', help='with --vspace-queries: log the quadtree level of these entities (creation numbers from 0, up to 4) around every query')
     ap.add_argument('--vspace-queries', nargs=2, type=int, metavar=('FROM', 'TO'),
                     help='with --vspace-log: also record every collision lookup in frames FROM..TO')
+    ap.add_argument('--speed', type=int, default=1, help='playback: run N times as fast (1-16); the game plays the same')
+    ap.add_argument('--test-pause', metavar='FRAME,MS', help='playback: pause at FRAME for MS milliseconds, as the P key does (tests)')
+    ap.add_argument('--capture-draws', metavar='FRAMES',
+                    help='write the render target after every draw of the pass presented after each FRAME ("a,b,c" ascending, up to 16; draw-FFFFFF-NNNN.cap); '
+                         'with --speed the run drops to 1x near every requested capture')
+    ap.add_argument('--dinput-log', action='store_true', help='log every DirectInput call input.avs makes to recorder.log (use with --pins bf so controllers are visible)')
     ap.add_argument('--capture', metavar='FRAMES',
                     help='write the presented back buffer of these frames ("a-b/step,c"; frame-NNNNNN.cap, tools/capture_image.py)')
+    ap.add_argument('--render-sync', action='store_true',
+                    help='replays and input scripts: start each logic frame only after the previous frame was drawn and presented, '
+                         'so every frame has exactly its own picture (notes/28)')
+    ap.add_argument('--frame-hashes', action='store_true',
+                    help='with --render-sync: write frame-hashes.txt, a hash of every presented frame (tools/frame_hashes.py)')
+    ap.add_argument('--thread-log', metavar='FROM,TO',
+                    help='log the thread entering each avs_* export and Present in frames FROM..TO (recorder.log "tl" lines)')
     ap.add_argument('--no-container', action='store_true',
                     help='call proton directly instead of through the Steam Linux Runtime container '
                          '(the game then runs but never presents a frame on this machine)')
@@ -107,6 +121,8 @@ def main():
     run_dir.mkdir(parents=True)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith('TH175REC_')}
+    if args.test_pause:
+        env['TH175REC_TEST_PAUSE'] = args.test_pause
     if args.liquid_frame_sync:
         env['TH175REC_LIQUID_FRAME_SYNC'] = '1'
     if args.liquid_diagnostic_from is not None:
@@ -115,8 +131,20 @@ def main():
         env['TH175REC_VSPACE_LOG'] = '1'
     if args.vspace_queries:
         env['TH175REC_VSPACE_QUERY_FROM'], env['TH175REC_VSPACE_QUERY_TO'] = map(str, args.vspace_queries)
+    if args.vspace_watch:
+        env['TH175REC_VSPACE_WATCH'] = args.vspace_watch
+    if args.dinput_log:
+        env['TH175REC_DINPUT_LOG'] = '1'
+    if args.thread_log:
+        env['TH175REC_THREAD_LOG'] = args.thread_log
+    if args.render_sync or args.frame_hashes:
+        env['TH175REC_RENDER_SYNC'] = '1'
+    if args.frame_hashes:
+        env['TH175REC_FRAME_HASHES'] = '1'
     if args.capture:
         env['TH175REC_CAPTURE'] = args.capture
+    if args.capture_draws:
+        env['TH175REC_CAPTURE_DRAWS'] = args.capture_draws
     env.update({
         'STEAM_COMPAT_CLIENT_INSTALL_PATH': str(STEAM),
         'STEAM_COMPAT_DATA_PATH': str(STEAM / 'steamapps/compatdata' / APPID),
@@ -126,6 +154,8 @@ def main():
     opts = ['--batch']
     if args.frames:
         opts += ['--frames', str(args.frames)]
+    if args.speed != 1:
+        opts += ['--speed', str(args.speed)]
     if args.play:
         opts += ['--play', winpath(args.play)]
     if not args.player:

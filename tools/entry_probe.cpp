@@ -7,6 +7,7 @@
 // CGS updates existing slots directly in the original, outside the traced API.
 #include "probe_cgs.hpp"
 #include "probe_trace.hpp"
+#include "probe_replay.hpp"
 #include <algorithm>
 #include <random>
 #include <cerrno>
@@ -57,6 +58,7 @@ struct Host {
     bool resource_cache=false;
     unsigned canvases=0, resources=0;
     std::string user_data;
+    std::array<int,2> resolution{{0,0}};   // --resolution; 0: the default for the run
     ProbeGameObjects objects;
     probe_vspace::Space space;
     // Used by the option parser and resource loading in every build.
@@ -68,11 +70,28 @@ struct Host {
     probe_canvas::Engine composition;
     probe_audio::Mixer audio;bool frame_pumping=false;
     std::map<int,std::vector<int>> input_assignments;
-    int input_frames[32]={},input_states[32]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
+    // input.avs action = pad << 5 | field (four _vpad tables of 32 fields); 0130db50.
+    int input_frames[128]={},input_states[128]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
     int wait_release[4]={0,0,0,0};
     int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
-    int16_t hold_count[32]={},hold_timer[32]={};int hold_frames=0;   // input.avs hold state (pad 1)
+    int16_t hold_count[128]={},hold_timer[128]={};int hold_frames=0;   // input.avs hold state
     bool input_focused=false;
+    // input.avs XInput devices 1-4 (012f3720, vtable 0130a358): enabled flag
+    // (+0x150, set at start up), first reading taken (+0x151), the last state
+    // (+8 wButtons, +0xc/+0x10 triggers, +0x1c.. thumbs) and the first reading
+    // after enabling (+0x14.. triggers and thumbs), which the trigger and thumb
+    // codes are relative to.
+    struct XPad {bool enabled=true,first=false;unsigned buttons=0;int lt=0,rt=0,lx=0,ly=0,rx=0,ry=0,lt0=0,rt0=0,lx0=0,ly0=0,rx0=0,ry0=0;} xpads[4];
+    // input.avs DirectInput devices 5.. (constructor 012f21f0, vtable 0130a2b0),
+    // one per controller of the replay: created (a failed SetDataFormat or
+    // SetCooperativeLevel leaves no device), enabled flag (+0x14c), first
+    // reading taken (+0x14d), buttons 0-15 (+8), Z/Rz (+0xc/+0x10), X, Y, Rx, Ry
+    // (+0x1c..), POVs (+0x3c..), rest positions and the dead zones of X, Y, Rx,
+    // Ry (+0x154.., 500 at first).
+    struct DPad {bool created=false,enabled=true,first=false;std::string name;unsigned buttons=0;int z=0,rz=0,x=0,y=0,rx=0,ry=0,pov[4]={0,0,0,0};
+        int z0=0,rz0=0,x0=0,y0=0,rx0=0,ry0=0,dead[4]={500,500,500,500};};
+    std::vector<DPad> dpads;bool dpads_made=false;
+    int active_device=0;   // manager +0x2308: device of the last bound key seen down (012f3270, 012f3300)
     probe_liquid::Engine liquid;
     std::vector<float> vspace_metrics,vspace_viewport;
     unsigned delayload_revision=0,delayload_baseline=0;bool frameset_combine=true;
@@ -127,7 +146,7 @@ struct RenderMetadata {
     probe_animation::Pointer pointer;int gif_width=0,gif_height=0;   // kind "framepointer"
 #ifdef TH175_SDL
     std::shared_ptr<ProbeSDL::Image> image,target;
-    std::array<float,6> sprite_rect={{0,0,0,0,0,0}};
+    std::array<float,6> sprite_rect={{0,0,0,0,0,0}};std::shared_ptr<bool> sprite_prepared;   // kind "sprite"
     std::shared_ptr<probe_canvas::Canvas> canvas;
     std::shared_ptr<probe_canvas::TileLayer> tile_layer;
     std::shared_ptr<probe_tilemap::State> tile_state;
@@ -206,24 +225,33 @@ static bool apply_framepointer(HSQUIRRELVM v,SQInteger index,probe_canvas::Canva
     if(frame<0 || frame>=(int)command.image->frames.size())throw std::runtime_error("framepointer keyframe has no GIF frame");
     command.frame=(size_t)frame;command.sprite=true;
     command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+    // The keyframe was prepared when the pointer moved to it (framepointer_prepare_key).
+    command.sprite_prepared.reset();
     if(auto *params=timeline.params_at(key)){
         command.frame_offset={{params->offset_x,params->offset_y}};
         command.transform.centered=true;command.transform.center={{-params->offset_x,-params->offset_y}};
     }
     return true;
 }
-static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value){
+// Canvas and sprite parameters are read as floats without a range check (composition
+// translate etc.): Marisa Normal frame 45,714 translates an object by (NaN, NaN), and the
+// original accepts it (the object then draws nowhere). finite_only keeps the check where
+// the original's handling of NaN is not known.
+static bool canvas_number(HSQUIRRELVM v,SQInteger index,float &value,bool finite_only=false){
     SQFloat number;
-    if((sq_gettype(v,index)!=OT_INTEGER && sq_gettype(v,index)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,index,&number)) || !std::isfinite(number)){
-        sq_throwerror(v,"canvas numeric parameter must be finite");return false;
+    if((sq_gettype(v,index)!=OT_INTEGER && sq_gettype(v,index)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,index,&number)) || (finite_only && !std::isfinite(number))){
+        sq_throwerror(v,finite_only?"canvas numeric parameter must be finite":"canvas numeric parameter must be a number");return false;
     }
     value=number;return true;
 }
 static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Canvas::Command &command){
     SQUserPointer pointer=nullptr;
     if(SQ_SUCCEEDED(sq_getinstanceup(v,index,&pointer,&render_type_tag)) && pointer){auto &object=*(RenderMetadata*)pointer;
-        if(object.kind=="sprite"){command.sprite=true;command.sprite_rect=object.sprite_rect;}
-        else if(object.kind=="tile_chip" && object.tile_state){command.sprite=true;auto &r=object.tile_state->chips.at(object.tile_index).sprite.rect;for(size_t i=0;i<6;++i)command.sprite_rect[i]=r[i];}
+        if(object.kind=="sprite"){command.sprite=true;command.sprite_rect=object.sprite_rect;command.sprite_prepared=object.sprite_prepared;}
+        else if(object.kind=="tile_chip" && object.tile_state){command.sprite=true;auto &chip=object.tile_state->chips.at(object.tile_index).sprite;for(size_t i=0;i<6;++i)command.sprite_rect[i]=chip.rect[i];
+            // The chip's own Sprite, shared with layer.plot and Layer.Draw: its first draw
+            // anywhere has no area (mapparts/step_rect*, toutetu-furthest 84,208).
+            if(!chip.animated)command.sprite_prepared=chip.prepared;}
         // A GIF resource (AnimationSet_GIF, vtable 0f3aaa5c) forwards clipping,
         // center, rotate, scale, translate and draw to its keyframe 0 drawable, a
         // Sprite of that whole frame (0f37e430..0f37e750). Sprite geometry differs
@@ -234,6 +262,7 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
             if(frame<0 || frame>=(int)command.image->frames.size())frame=0;
             command.frame=(size_t)frame;command.sprite=true;
             command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
+            command.sprite_prepared=object.timeline->prepared_flag(0);
         }
     }
 }
@@ -280,6 +309,13 @@ static SQInteger canvas_plot(HSQUIRRELVM v){
 static uint32_t hash_path(const std::string &path);
 static std::string normalize(std::string name);
 struct PlangText {std::shared_ptr<probe_canvas::TextResource> text;float width=0,height=0;};
+// The per-glyph atlas and cells of a composed text (probe_text::Bitmap::Cell).
+template<class T> static void text_cells(ProbeSDL *sdl,const probe_text::Bitmap &b,T &out){
+    out.atlas.reset();out.cells.clear();
+    if(b.atlas.empty())return;
+    out.atlas=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.atlas_width,b.atlas_height,b.atlas).release());
+    for(auto &c:b.cells)out.cells.push_back({(float)c.x,(float)c.y,(float)c.w,(float)c.h,(float)c.ax,(float)c.ay,c.tint,c.key});
+}
 static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &name){
     std::string path=normalize(name);if(path.empty())return nullptr;
     auto cached=h.plang_images.find(path);if(cached!=h.plang_images.end())return cached->second;
@@ -291,17 +327,26 @@ static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &n
 static PlangText &plang_text(Host &h,probe_plang::Balloon &b){
     if(b.render)return *(PlangText*)b.render.get();
     probe_text::Options o;o.face=b.face;o.size=b.size;o.weight=b.weight;o.char_spacing=b.char_spacing;o.line_spacing=b.line_spacing;
+    // A STATIC balloon's textbox (plang 0f8e6640) is sized to the definition's width and
+    // height, or the balloon image's when they are -1, then given its alignment: the text
+    // is centred in the box, not laid out at its top-left (notes/28 round 8). Its wordwrap
+    // setting is not applied: automatic wrapping is not implemented and the game's lines
+    // are broken by hand.
+    if(b.def.type==0)if(auto image=plang_image(h,b.def.image)){
+        o.wrap_width=b.def.width>=0?b.def.width:image->width;o.box_height=b.def.height>=0?b.def.height:image->height;
+        o.h_align=b.def.align;o.v_align=b.def.valign;}
     auto text=std::make_shared<probe_canvas::TextResource>();
     auto bitmap=h.fonts.render(b.text,o);
     if(!bitmap.rgba.empty())text->image=std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba).release());
     text->origin_x=bitmap.origin_x;text->origin_y=bitmap.origin_y;text->tint=bitmap.tint;
     for(auto &layer:bitmap.layers)text->layers.push_back({std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
+    text_cells(h.sdl.get(),bitmap,*text);
     probe_text::Fonts *fonts=&h.fonts;ProbeSDL *sdl=h.sdl.get();std::string source=b.text;
     text->render_variant=[fonts,sdl,source,o](float fx,float fy){
         auto v=fonts->render(source,o,fx,fy);probe_canvas::TextResource::Variant out;
         if(!v.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,v.rgba).release());
         for(auto &layer:v.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(v.texture_width,v.texture_height,layer.rgba).release()),layer.tint});
-        out.origin_x=v.origin_x;out.origin_y=v.origin_y;return out;};
+        text_cells(sdl,v,out);out.origin_x=v.origin_x;out.origin_y=v.origin_y;return out;};
     auto made=std::make_shared<PlangText>();made->text=text;made->width=(float)bitmap.width;made->height=(float)bitmap.height;
     b.render=made;return *made;
 }
@@ -397,12 +442,26 @@ static void plang_plot(HSQUIRRELVM v,probe_canvas::Canvas &canvas,probe_plang::I
 // Canvas state setters (composition 0f388530 / 0f3886b0 / 0f3887f0 / 0f3888e0):
 // set_clippingarea(l, t, r, b) and default_clipping(i, 6 floats) / default_color(i,
 // r, g, b) / default_blend(i, mode, alpha) return nothing and end the modifier
-// chain. Their effect on drawing is not implemented yet (it is not visible to scripts).
+// chain. set_clippingarea queues the canvas scissor (probe_canvas.hpp ClipArea);
+// the other three have no drawing effect here yet (no script relies on one).
 static SQInteger canvas_state(HSQUIRRELVM v,int arguments,const char *usage){
     if(sq_gettop(v)!=arguments+1)return sq_throwerror(v,usage);
     host(v).composition.chain.reset();return 0;
 }
-static SQInteger canvas_clippingarea(HSQUIRRELVM v){return canvas_state(v,4,"invalid arguments. (USAGE: canvas.set_clippingarea(_left, _top, _right, _bottom);)");}
+// 0f388530 reads each edge with sq_getinteger into a -1 default (a float truncates;
+// anything else leaves -1) and calls Canvas +0x60 (0f378200), which queues command
+// type 9 and returns E_FAIL, ignored, when the ring is full.
+static SQInteger canvas_clippingarea(HSQUIRRELVM v){
+    if(sq_gettop(v)!=5)return sq_throwerror(v,"invalid arguments. (USAGE: canvas.set_clippingarea(_left, _top, _right, _bottom);)");
+    std::array<int32_t,4> rect={{-1,-1,-1,-1}};
+    for(int i=0;i<4;++i){SQInteger value;if(SQ_SUCCEEDED(sq_getinteger(v,2+i,&value)))rect[i]=(int32_t)value;}
+    host(v).composition.chain.reset();
+    SQUserPointer p=nullptr;   // a non-canvas receiver does nothing (no error), as in native
+    if(SQ_FAILED(sq_getinstanceup(v,1,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->canvas)return 0;
+    auto &self=((RenderMetadata*)p)->canvas;
+    if((self->write+1)%self->capacity!=self->read)self->append(probe_canvas::Canvas::ClipArea).clip_area=rect;
+    return 0;
+}
 static SQInteger canvas_default_clipping(HSQUIRRELVM v){return canvas_state(v,7,"invalid arguments. (USAGE: canvas.Clipping(_x, _y, _z, _w, _h, _t);)");}
 static SQInteger canvas_default_color(HSQUIRRELVM v){return canvas_state(v,4,"invalid arguments. (USAGE: canvas.Color(_r, _g, _b);)");}
 static SQInteger canvas_default_blend(HSQUIRRELVM v){return canvas_state(v,3,"invalid arguments. (USAGE: canvas.Blend(_mode, _alpha);)");}
@@ -470,9 +529,11 @@ static SQInteger image_get(HSQUIRRELVM v){
     if(object.kind=="sprite" && (name=="width" || name=="height")){int axis=name=="width"?2:3;sq_pushinteger(v,(SQInteger)(object.sprite_rect[axis]<0?(axis==2?image.width:image.height):object.sprite_rect[axis]));return 1;}
     // A GIF resource reports its first keyframe sprite's texture size (0f37e790 ->
     // Sprite 0f381960), and the frames share one texture stacked vertically:
-    // fire_ball.gif (64x32, 4 frames) reads 64x128. Taller strips than a D3D11
-    // texture allows would need the wrapping layout, which is not traced.
-    if(name=="height" && image.frames.size()>1){
+    // fire_ball.gif (64x32, 4 frames) reads 64x128. Loaded with frameset combining off
+    // (toutetu.nut), every frame has its own texture and the height is the frame's.
+    // Taller strips than a D3D11 texture allows would need the wrapping layout, which
+    // is not traced.
+    if(name=="height" && image.combined){
         long long strip=(long long)image.height*(long long)image.frames.size();
         if(strip>16384)return sq_throwerror(v,"GIF resource taller than one texture strip is not implemented");
         sq_pushinteger(v,(SQInteger)strip);return 1;
@@ -523,14 +584,21 @@ static RenderMetadata *framepointer_self(HSQUIRRELVM v){
     if(SQ_FAILED(sq_getinstanceup(v,1,&p,&render_type_tag)) || !p)return nullptr;
     auto *object=(RenderMetadata*)p;return object->kind=="framepointer" && object->timeline?object:nullptr;
 }
+// A FramePointer that moves to another keyframe prepares that keyframe's drawable
+// unless it is ready (constructor 0f37c740: +0x18 becomes the keyframe's drawable,
+// whose +0x10 runs when +0x4c says no), so neither its own draws nor the GIF's
+// keyframe-0 draws start with the empty first prepare.
+static void framepointer_prepare_key(RenderMetadata &object){
+    if(auto flag=object.timeline->prepared_flag(object.timeline->frame_at(object.pointer.tick)))*flag=true;
+}
 static SQInteger framepointer_step(HSQUIRRELVM v){
     auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
-    self->pointer.step(*self->timeline);return 0;
+    self->pointer.step(*self->timeline);framepointer_prepare_key(*self);return 0;
 }
 static SQInteger framepointer_seek(HSQUIRRELVM v){
     auto *self=framepointer_self(v);if(!self)return sq_throwerror(v,"invalid instance");
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
-    SQInteger to=-1;sq_getinteger(v,2,&to);self->pointer.seek(*self->timeline,(int)to);return 0;
+    SQInteger to=-1;sq_getinteger(v,2,&to);self->pointer.seek(*self->timeline,(int)to);framepointer_prepare_key(*self);return 0;
 }
 static SQInteger framepointer_get(HSQUIRRELVM v){
     const SQChar *key=nullptr;sq_getstring(v,2,&key);std::string name=key?key:"";
@@ -785,7 +853,7 @@ static SQInteger create_canvas(HSQUIRRELVM v) {
     RenderMetadata *obj=new RenderMetadata;obj->kind="canvas";obj->capacity=capacity;
 #ifdef TH175_SDL
     if(host(v).sdl){
-        try{obj->canvas=std::make_shared<probe_canvas::Canvas>((size_t)capacity);}
+        try{obj->canvas=std::make_shared<probe_canvas::Canvas>((size_t)capacity);obj->canvas->scissor={{0,0,host(v).composition.screen_width,host(v).composition.screen_height}};}
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif
@@ -796,7 +864,7 @@ static SQInteger create_canvas(HSQUIRRELVM v) {
 static SQInteger create_sprite(HSQUIRRELVM v){
     if(sq_gettop(v)!=8)return sq_throwerror(v,"_composition_create_sprite(resource,left,top,width,height,center_x,center_y)");
     SQUserPointer source=nullptr;if(SQ_FAILED(sq_getinstanceup(v,2,&source,&render_type_tag)) || !source || !((RenderMetadata*)source)->image)return sq_throwerror(v,"sprite requires an image resource");
-    std::unique_ptr<RenderMetadata> object(new RenderMetadata);object->kind="sprite";object->image=((RenderMetadata*)source)->image;
+    std::unique_ptr<RenderMetadata> object(new RenderMetadata);object->kind="sprite";object->image=((RenderMetadata*)source)->image;object->sprite_prepared=std::make_shared<bool>(false);
     for(int i=0;i<6;i++)if(!canvas_number(v,i+3,object->sprite_rect[i]))return SQ_ERROR;
     push_metadata(v,object.release());++host(v).resources;return 1;
 }
@@ -849,7 +917,7 @@ static SQInteger create_framepointer(HSQUIRRELVM v){
     if(SQ_FAILED(sq_getinstanceup(v,2,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->timeline)return 0;
     auto &source=*(RenderMetadata*)p;
     RenderMetadata *object=new RenderMetadata;object->kind="framepointer";object->timeline=source.timeline;
-    object->gif_width=source.gif_width;object->gif_height=source.gif_height;
+    object->gif_width=source.gif_width;object->gif_height=source.gif_height;framepointer_prepare_key(*object);
 #ifdef TH175_SDL
     object->image=source.image;
 #endif
@@ -883,11 +951,17 @@ static SQInteger create_resource(HSQUIRRELVM v) {
             parameters.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());found_parameters=true;break;
         }
         obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(probe_animation::gif_delays(obj->bytes),found_parameters?&parameters:nullptr));
+        // The native resource cache returns the live AnimationSet of the same path, so
+        // its keyframe drawables (and whether they were prepared) are shared until the
+        // last reference goes (notes/21; 0f385db0).
+        static std::map<std::string,std::weak_ptr<probe_animation::TimeLine::Prepared>> prepared_by_path;
+        auto &cached=prepared_by_path[path];obj->timeline->prepared=cached.lock();
+        if(!obj->timeline->prepared){obj->timeline->prepared=std::make_shared<probe_animation::TimeLine::Prepared>();cached=obj->timeline->prepared;}
         obj->gif_width=(unsigned char)obj->bytes[6]|((unsigned char)obj->bytes[7]<<8);obj->gif_height=(unsigned char)obj->bytes[8]|((unsigned char)obj->bytes[9]<<8);
     }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL
     if(host(v).sdl) {
-        try {obj->image=host(v).sdl->image(obj->bytes);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
+        try {obj->image=host(v).sdl->image(obj->bytes,host(v).frameset_combine);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif
@@ -1187,10 +1261,14 @@ static SQInteger shader_clear(HSQUIRRELVM v) {
     ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;
     if(sq_gettop(v)!=1)return sq_throwerror(v,"pixelshader.clearconst()");p->shader->clear();return 0;
 }
+// composition 0f38a2f0 writes one 4-byte word per call: a float as its float bits,
+// an integer as its integer bits (no conversion), so `int frame` reads the integer.
 static SQInteger shader_push(HSQUIRRELVM v) {
-    ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;SQFloat value;
-    if(sq_gettop(v)!=2 || (sq_gettype(v,2)!=OT_INTEGER && sq_gettype(v,2)!=OT_FLOAT) || SQ_FAILED(sq_getfloat(v,2,&value)))return sq_throwerror(v,"pixelshader.pushconst expects a number");
-    try{p->shader->push(value);if(!host(v).frame_pumping)printf("SHADER constants=%u\n",(unsigned)p->shader->values.size());return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    ShaderInstance *p=shader_instance(v);if(!p)return SQ_ERROR;SQFloat value;SQInteger integer;
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: pixelshader.pushconst(_val);)");
+    const bool is_integer=sq_gettype(v,2)==OT_INTEGER;
+    if(is_integer?SQ_FAILED(sq_getinteger(v,2,&integer)):sq_gettype(v,2)!=OT_FLOAT || SQ_FAILED(sq_getfloat(v,2,&value)))return sq_throwerror(v,"pushconst detect invalid parameter type");
+    try{if(is_integer)p->shader->push_bits((uint32_t)integer);else p->shader->push(value);if(!host(v).frame_pumping)printf("SHADER constants=%u\n",(unsigned)p->shader->values.size());return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 #ifdef __EMSCRIPTEN__
 EM_JS(int,th175_web_compile_shader,(const char *hash,const char *path,const char *entry,const char *profile),{
@@ -1217,7 +1295,7 @@ static SQInteger create_pixelshader(HSQUIRRELVM v) {
     std::ifstream input(found->second.c_str(),std::ios::binary);if(!input)return sq_throwerror(v,"cannot read translated pixel shader");
     std::string source((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
     std::unique_ptr<ShaderInstance> instance(new ShaderInstance);
-    try{instance->shader=host(v).sdl->gl().compile(source);}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    try{instance->shader=host(v).sdl->gl().compile(source);instance->shader->name=logical;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
     sq_newclass(v,SQFalse);sq_settypetag(v,-1,&shader_tag);
     struct Method{const char *name;SQFUNCTION function;};
     for(Method m:{Method{"clearconst",shader_clear},Method{"clear_const",shader_clear},Method{"pushconst",shader_push},Method{"push_const",shader_push}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_setnativeclosurename(v,-1,m.name);sq_newslot(v,-3,SQFalse);}
@@ -1329,8 +1407,9 @@ static SQInteger text_settext(HSQUIRRELVM v){
         // Commit only after rasterization and texture upload both succeed.
         std::vector<std::pair<std::shared_ptr<ProbeSDL::Image>,std::array<float,3>>> layers;
         for(auto &layer:bitmap.layers)layers.push_back({std::shared_ptr<ProbeSDL::Image>(host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,layer.rgba).release()),layer.tint});
+        probe_canvas::TextResource::Variant cells;text_cells(host(v).sdl.get(),bitmap,cells);
         t->render->image=std::shared_ptr<ProbeSDL::Image>(image.release());t->render->origin_x=bitmap.origin_x;t->render->origin_y=bitmap.origin_y;t->render->tint=bitmap.tint;
-        t->render->layers=std::move(layers);
+        t->render->layers=std::move(layers);t->render->atlas=cells.atlas;t->render->cells=std::move(cells.cells);
         // A fractional draw position moves glyphs one by one (probe_canvas TextResource).
         t->render->variants.clear();
         {std::string source(text,sq_getsize(v,2));probe_text::Options options=t->options;
@@ -1339,7 +1418,7 @@ static SQInteger text_settext(HSQUIRRELVM v){
                 auto b=fonts->render(source,options,fx,fy);probe_canvas::TextResource::Variant out;
                 if(!b.rgba.empty())out.image=std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,b.rgba).release());
                 for(auto &layer:b.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,layer.rgba).release()),layer.tint});
-                out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
+                text_cells(sdl,b,out);out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
         size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
         printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
@@ -1410,13 +1489,7 @@ static SQInteger audio_create(HSQUIRRELVM v){
     if(type!=1 && type!=4)return sq_throwerror(v,"unsupported audio device type");
     std::string logical=normalize(path);auto found=host(v).files.find(hash_path(logical));if(found==host(v).files.end())return sq_throwerror(v,("audio resource not mounted: "+logical).c_str());
     std::unique_ptr<AudioInstance> instance(new AudioInstance);instance->sound=std::make_shared<probe_audio::Sound>();auto &sound=*instance->sound;sound.path=found->second;sound.type=type;
-    try{if(type==1){sound.load();
-#ifdef __EMSCRIPTEN__
-            // Web Audio keeps its own copy: upload sound effects now and drop the
-            // wasm one (if the audio context is not up yet, play() uploads later).
-            if(!sound.web_id && (sound.web_id=th175_web_audio_upload(sound.pcm.data(),(int)(sound.pcm.size()/2))))sound.release_pcm();
-#endif
-        }
+    try{if(type==1)sound.load();
         auto config=host(v).files.find(hash_path(logical+".ini"));
         if(config!=host(v).files.end()){std::ifstream input(config->second);std::string text((std::istreambuf_iterator<char>(input)),{});sound.configure(text);}
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
@@ -1439,6 +1512,27 @@ static SQInteger audio_volume(HSQUIRRELVM v){
 static SQInteger audio_playing(HSQUIRRELVM v){if(sq_gettop(v)!=2)return sq_throwerror(v,"_audio_is_playing(sound)");auto s=audio_instance(v,2);sq_pushbool(v,s && host(v).audio.playing(s));return 1;}
 static SQInteger audio_position(HSQUIRRELVM v){sq_pushfloat(v,host(v).audio.bgm_position);return 1;}
 static SQInteger audio_loops(HSQUIRRELVM v){sq_pushinteger(v,host(v).audio.bgm_loops);return 1;}
+// composition 0f386ce0/0f386d00: hold/unhold the resource cache (its +0x1c/+0x20)
+// so a restart does not drop and reload what the stage uses. No argument check,
+// no return value. The host's cache keeps every resource anyway (BGM decodes
+// aside, probe_audio), so there is nothing to hold.
+static SQInteger hold_resourcecache(HSQUIRRELVM){return 0;}
+static SQInteger unhold_resourcecache(HSQUIRRELVM){return 0;}
+// audio_xa2 08d97a50: one bool argument (sq getbool), no return value; the usage
+// text in its error is the original's (it names _audio_is_playing).
+static SQInteger audio_enable_analyze(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _audio_is_playing(_audio_data);)");
+    SQBool b=SQFalse;sq_getbool(v,2,&b);host(v).audio.analyze=b!=SQFalse;return 0;
+}
+// audio_xa2 08d97880: one integer (sq getinteger), the band's value as a float,
+// 0 for an index of 56 or more (compared unsigned).
+static SQInteger audio_freqamount(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments. (USAGE: _audio_set_mastervolume(_volume);)");
+    SQInteger i=0;sq_getinteger(v,2,&i);const float value=(float)host(v).audio.freq_amount((unsigned)i);
+    // A recorded session logs the value for the original to replay (probe_trace live_spectrum).
+    if(th175_trace::state().live_spectrum && host(v).input_log.file){uint32_t bits;std::memcpy(&bits,&value,4);fprintf(host(v).input_log.file,"S _audio_get_freqamount f %08x\n",bits);}
+    sq_pushfloat(v,(SQFloat)value);return 1;
+}
 // liquid.avs natives (wrappers 0f4245b0..0f425100); the engine is probe_liquid.hpp.
 // Floats are read with sq_getfloat and integers with sq_getinteger, as in the
 // original; an argument of another type leaves the value 0.
@@ -1518,7 +1612,7 @@ static void register_liquid(HSQUIRRELVM v){
     reg(v,"_liquid_set_activearea",liquid_activearea);reg(v,"_liquid_set_pause",liquid_pause);
 }
 static SQInteger set_metrics(HSQUIRRELVM v,std::vector<float> &target,int count){
-    if(sq_gettop(v)!=count+1)return sq_throwerror(v,"invalid world metrics argument count");std::vector<float> next(count);for(int i=0;i<count;i++)if(!canvas_number(v,i+2,next[i]))return SQ_ERROR;target=std::move(next);return 0;
+    if(sq_gettop(v)!=count+1)return sq_throwerror(v,"invalid world metrics argument count");std::vector<float> next(count);for(int i=0;i<count;i++)if(!canvas_number(v,i+2,next[i],true))return SQ_ERROR;target=std::move(next);return 0;
 }
 // system.avs: render rate of the frame loop. The host renders every update (60 Hz).
 // vspace 013288f0 / 013289d0: integer arguments (floats truncate); world is
@@ -1539,20 +1633,48 @@ static SQInteger get_delayload(HSQUIRRELVM v){
 }
 static SQInteger frameset_combine(HSQUIRRELVM v){SQBool flag;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getbool(v,2,&flag)))return sq_throwerror(v,"enable_frameset_combine(bool)");host(v).frameset_combine=flag;return 0;}
 static SQInteger input_clear(HSQUIRRELVM v){
-    if(sq_gettop(v)!=1)return sq_throwerror(v,"_input_clear()");auto &h=host(v);h.input_assignments.clear();std::fill(h.input_frames,h.input_frames+32,0);std::fill(h.input_states,h.input_states+32,0);return 0;
+    if(sq_gettop(v)!=1)return sq_throwerror(v,"_input_clear()");auto &h=host(v);h.input_assignments.clear();std::fill(h.input_frames,h.input_frames+128,0);std::fill(h.input_states,h.input_states+128,0);return 0;
 }
+// input.avs 012f86c0 -> 012f3140: the action is taken as a byte and the key as
+// a 16-bit code (device << 8 | key); each action keeps up to 15 keys in order,
+// duplicates included (a 16th is refused and the native still returns nothing).
 static SQInteger input_assign(HSQUIRRELVM v){
-    SQInteger action,key;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&action)) || SQ_FAILED(sq_getinteger(v,3,&key)) || action<0 || action>=32 || key<0 || key>65535)return sq_throwerror(v,"_input_assign(action, physical_key): prototype supports pad 1");
-    auto &keys=host(v).input_assignments[action];
-    if(th175_trace::state().key_queries.enabled || std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);
+    if(sq_gettop(v)!=3)return sq_throwerror(v,"invalid arguments");
+    SQInteger action=0,key=0;sq_getinteger(v,2,&action);sq_getinteger(v,3,&key);
+    auto &keys=host(v).input_assignments[(int)(action&0xff)];
+    if(keys.size()<15)keys.push_back((int)(key&0xffff));
     return 0;
 }
 static SQInteger input_hold_max(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)) || n<1 || n>3600)return sq_throwerror(v,"invalid input hold max frame");host(v).hold_max=n;return 0;}
 static SQInteger input_hold_group(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"invalid input hold groupmask");host(v).hold_group=n;return 0;}
 static SQInteger input_hold_enable(HSQUIRRELVM v){SQInteger n;SQBool enabled;if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&n)) || SQ_FAILED(sq_getbool(v,3,&enabled)))return sq_throwerror(v,"_input_enable_hold(action, bool)");if(n>=0 && n<32)host(v).input_hold[n]=enabled;return 0;}
-static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,0);return 1;}
-static SQInteger input_getstate(HSQUIRRELVM v){SQInteger n;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&n)))return sq_throwerror(v,"_input_getstate(action)");sq_pushinteger(v,n>=0 && n<32?host(v).input_states[n]:0);return 1;}
-static SQInteger input_devicename(HSQUIRRELVM v){sq_pushstring(v,"Keyboard",-1);return 1;}
+// input.avs 012f8a10 -> manager 012f33a0: the device of the last bound key seen down.
+static SQInteger input_active(HSQUIRRELVM v){sq_pushinteger(v,(SQInteger)(short)host(v).active_device);return 1;}
+// input.avs 012f87e0 -> 012f3270: how many of the action's keys are down now
+// (each one asked of its device, as the per-frame update does), not a count of
+// frames; the action is taken as a byte.
+static bool key_query(Host &h,int key,bool focused);
+static int action_count(Host &h,int action,bool focused);
+static int device_count(const Host &h);
+static SQInteger input_getstate(HSQUIRRELVM v){
+    if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger n=0;sq_getinteger(v,2,&n);auto &h=host(v);
+    sq_pushinteger(v,(SQInteger)(short)action_count(h,(int)n,h.input_focused));return 1;
+}
+// input.avs 012f8cb0 -> manager 012f1fe0 -> device +0x24: the keyboard is
+// "Keyboard" (012f3690), the four XInput devices "XInput Device #N" (012f3010,
+// the name the device was built with), the DirectInput devices their product
+// name. No argument means device -1; for it, as for any device past the list,
+// the native returns no value (null).
+static SQInteger input_devicename(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger device=-1;if(n==2)sq_getinteger(v,2,&device);
+    device=(short)device;
+    if(device==0){sq_pushstring(v,"Keyboard",-1);return 1;}
+    if(device>=1 && device<=4){char name[32];snprintf(name,sizeof name,"XInput Device #%d",(int)device);sq_pushstring(v,name,-1);return 1;}
+    auto &h=host(v);if(device>=5 && device<device_count(h)){sq_pushstring(v,h.dpads[device-5].name.c_str(),-1);return 1;}
+    return 0;
+}
 // input.avs: action N is field N of every _vpadK table, rewritten each frame in this order.
 static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus","lt_minus","rt_minus",
     "lx_plus","lx_minus","ly_plus","ly_minus","rx_plus","rx_minus","ry_plus","ry_minus",
@@ -1563,10 +1685,11 @@ static const char *pad_fields[32]={"right","left","down","up","lt_plus","rt_plus
 static void write_pads(HSQUIRRELVM v,const int *states){
     SQInteger top=sq_gettop(v);int *wait=host(v).wait_release;
     for(int pad=1;pad<=4;++pad){
-        bool released=true;for(int i=4;i<32;i++)if(pad==1 && states[i])released=false;
+        const int *st=states+(pad-1)*32;
+        bool released=true;for(int i=4;i<32;i++)if(st[i])released=false;
         int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
         sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
-        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,pad==1 && !(i>=4 && w!=0)?states[i]:0);sq_newslot(v,-3,SQFalse);}
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);}
         sq_settop(v,top);
     }
 }
@@ -1597,15 +1720,138 @@ static SQInteger input_invalid_period(HSQUIRRELVM v){
 static void write_engine_globals(HSQUIRRELVM v){
     SQInteger top=sq_gettop(v);sq_pushroottable(v);
     sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);
-    const char *keys[4]={"_CLIENT_WIDTH","_CLIENT_HEIGHT","_SCREEN_WIDTH","_SCREEN_HEIGHT"};const int values[4]={1280,720,1920,1080};
+    const auto &r=host(v).resolution;
+    const char *keys[4]={"_CLIENT_WIDTH","_CLIENT_HEIGHT","_SCREEN_WIDTH","_SCREEN_HEIGHT"};const int values[4]={1280,720,r[0]?r[0]:1920,r[1]?r[1]:1080};
     for(int i=0;i<4;i++){sq_pushstring(v,keys[i],-1);sq_pushinteger(v,values[i]);sq_rawset(v,-3);}
     sq_settop(v,top);
+}
+// input.avs XInput device update (012f3cf0): when enabled, XInputGetState into a
+// zeroed state (a slot that is not connected leaves it zero) and keep buttons,
+// triggers and thumbs; the first update after enabling also keeps the triggers
+// and thumbs as the rest position. Replays read the frame's PAD line (the
+// recorder applies scripted states as frames advance, so frame 0 always reads
+// not connected), live runs SDL's gamepads; the autoplay agent has no controller.
+static void xpad_update(Host &h,int slot){
+    auto &p=h.xpads[slot];if(!p.enabled)return;
+    unsigned char st[16]={};auto &replay=th175_trace::state();
+    if(replay.replay){if(replay.frame>0)th175_trace::pad_state((unsigned)slot,replay.frame,st);}
+    else if(h.autoplay_path.empty())h.sdl->gamepad(slot,st);
+    auto s16=[&](int at){return (int)(int16_t)(st[at]|st[at+1]<<8);};
+    p.buttons=st[4]|st[5]<<8;p.lt=st[6];p.rt=st[7];p.lx=s16(8);p.ly=s16(10);p.rx=s16(12);p.ry=s16(14);
+    if(!p.first){p.lt0=p.lt;p.rt0=p.rt;p.lx0=p.lx;p.ly0=p.ly;p.rx0=p.rx;p.ry0=p.ry;p.first=true;}
+}
+// input.avs 012f3cc0: enabling a disabled device takes a new rest position at
+// its next update; returns the previous flag.
+static bool xpad_enable(Host::XPad &p,bool on){bool was=p.enabled;p.enabled=on;if(!was && on)p.first=false;return was;}
+// input.avs XInput query (012f3840): codes 0-3 the D-pad (right, left, down,
+// up), 4-7 the triggers past +200 / -200 from rest (left, right, left, right),
+// 8-15 the thumbs past +8000 / -8000 from rest (LX+, LX-, LY+, LY-, RX+, RX-,
+// RY+, RY-), 0x10-0x19 A, B, X, Y, LB, RB, left thumb, right thumb, Back, Start;
+// other codes and a disabled device read as up.
+static bool xpad_query(const Host::XPad &p,int code){
+    if(!p.enabled)return false;
+    switch(code){
+    case 0:return p.buttons>>3&1;case 1:return p.buttons>>2&1;case 2:return p.buttons>>1&1;case 3:return p.buttons&1;
+    case 4:return p.lt-p.lt0>200;case 5:return p.rt-p.rt0>200;case 6:return p.lt-p.lt0<-200;case 7:return p.rt-p.rt0<-200;
+    case 8:return p.lx-p.lx0>8000;case 9:return p.lx-p.lx0<-8000;case 10:return p.ly-p.ly0>8000;case 11:return p.ly-p.ly0<-8000;
+    case 12:return p.rx-p.rx0>8000;case 13:return p.rx-p.rx0<-8000;case 14:return p.ry-p.ry0>8000;case 15:return p.ry-p.ry0<-8000;
+    case 0x10:return p.buttons>>12&1;case 0x11:return p.buttons>>13&1;case 0x12:return p.buttons>>14&1;case 0x13:return p.buttons>>15&1;
+    case 0x14:return p.buttons>>8&1;case 0x15:return p.buttons>>9&1;case 0x16:return p.buttons>>6&1;case 0x17:return p.buttons>>7&1;
+    case 0x18:return p.buttons>>5&1;case 0x19:return p.buttons>>4&1;
+    }
+    return false;
+}
+// IDirectInputDevice8 methods by vtable index, as the recorder numbers them.
+enum {DI_SETPROPERTY=6,DI_ACQUIRE=7,DI_GETDEVICESTATE=9,DI_SETDATAFORMAT=11,DI_SETCOOPERATIVELEVEL=13,DI_GETDEVICEINFO=15,DI_POLL=25};
+static long di_call(int controller,int method,std::vector<unsigned char> *data=nullptr){
+    const auto *r=th175_trace::di_answer((unsigned)controller,(unsigned)method);
+    if(data){data->clear();if(r)*data=r->data;}
+    return r?(long)(int32_t)r->hr:(long)(int32_t)0x80004005;
+}
+// input.avs enumerates the attached controllers once at start up (the recorder
+// lists the replay's) and builds a device for each (012f21f0): CreateDevice,
+// SetDataFormat (DIJOYSTATE) and SetCooperativeLevel must give S_OK; then the
+// X and Y ranges, Acquire, GetDeviceInfo (the name is tszProductName), and one
+// Acquire, Poll, GetDeviceState whose Z and Rz become the rest positions.
+static void dpads_make(Host &h){
+    if(h.dpads_made)return;h.dpads_made=true;
+    auto &replay=th175_trace::state();
+    for(size_t i=0;i<replay.di_devices.size();++i){
+        Host::DPad p;int c=(int)i;std::vector<unsigned char> data;
+        if(di_call(c,DI_SETDATAFORMAT)==0 && di_call(c,DI_SETCOOPERATIVELEVEL)==0){
+            p.created=true;di_call(c,DI_SETPROPERTY);di_call(c,DI_SETPROPERTY);di_call(c,DI_ACQUIRE);
+            di_call(c,DI_GETDEVICEINFO,&data);
+            const auto &inst=data.size()>=580?data:replay.di_devices[i];
+            if(inst.size()>=560)p.name.assign((const char*)inst.data()+300,strnlen((const char*)inst.data()+300,260));
+            di_call(c,DI_ACQUIRE);di_call(c,DI_POLL);di_call(c,DI_GETDEVICESTATE,&data);
+            data.resize(80);int32_t w[20];memcpy(w,data.data(),80);p.z0=w[2];p.rz0=w[5];
+        }
+        h.dpads.push_back(p);
+    }
+}
+// input.avs DirectInput device update (012f2a60): when created and enabled,
+// Acquire, Poll and GetDeviceState (any failure keeps the last state); buttons
+// 0-15 are down when their byte is not 0. The first update after enabling keeps
+// the rest positions and widens the dead zones: an axis whose rest reading is
+// past +-999 gets a tenth of it (at least 500; a negative reading gives 500),
+// then X and Rx, Y and Ry each take the larger of the pair.
+static void dpad_update(Host &h,int controller){
+    auto &p=h.dpads[controller];if(!p.created || !p.enabled)return;
+    std::vector<unsigned char> data;
+    if(di_call(controller,DI_ACQUIRE)<0 || di_call(controller,DI_POLL)<0 || di_call(controller,DI_GETDEVICESTATE,&data)<0)return;
+    data.resize(80);int32_t w[20];memcpy(w,data.data(),80);
+    p.x=w[0];p.y=w[1];p.z=w[2];p.rx=w[3];p.ry=w[4];p.rz=w[5];for(int i=0;i<4;++i)p.pov[i]=w[8+i];
+    p.buttons=0;for(int i=0;i<16;++i)if(data[48+i])p.buttons|=1u<<i;
+    if(!p.first){
+        p.first=true;p.z0=p.z;p.rz0=p.rz;p.x0=p.x;p.y0=p.y;p.rx0=p.rx;p.ry0=p.ry;
+        auto widen=[](int rest,int &dead){if(std::abs(rest)>999){int d=(int)((int64_t)rest*10/100);dead=d<500?500:d;}};
+        widen(p.rx,p.dead[2]);widen(p.ry,p.dead[3]);widen(p.x,p.dead[0]);widen(p.y,p.dead[1]);
+        if(p.dead[0]<p.dead[2])p.dead[0]=p.dead[2];
+        if(p.dead[1]<p.dead[3])p.dead[1]=p.dead[3];
+        if(p.dead[2]<p.dead[0])p.dead[2]=p.dead[0];
+        if(p.dead[3]<p.dead[1])p.dead[3]=p.dead[1];
+    }
+}
+static bool dpad_enable(Host::DPad &p,bool on){bool was=p.enabled;p.enabled=on;if(!was && on)p.first=false;return was;}
+// input.avs DirectInput query (012f24f0): codes 0-3 the first POV (right
+// 4500..13499, left >= 22500, down 13500..22499, up < 4501 or > 31499; none
+// while it is negative), 4-7 Z and Rz past +500 / -500 from rest (Z+, Rz+, Z-,
+// Rz-), 8-15 X, Y, Rx, Ry past their dead zones (X+, X-, Y+, Y-, Rx+, Rx-, Ry+,
+// Ry-), 0x10 + i button i.
+static bool dpad_query(const Host::DPad &p,int code){
+    if(!p.created || !p.enabled)return false;
+    int pov=p.pov[0];
+    switch(code){
+    case 0:return pov>=0 && (unsigned)(pov-4500)<9000;case 1:return pov>=0 && pov>22499;
+    case 2:return pov>=0 && (unsigned)(pov-13500)<9000;case 3:return pov>=0 && (pov<4501 || pov>31499);
+    case 4:return p.z-p.z0>500;case 5:return p.rz-p.rz0>500;case 6:return p.z-p.z0<-500;case 7:return p.rz-p.rz0<-500;
+    case 8:return p.x-p.x0>p.dead[0];case 9:return p.x-p.x0<-p.dead[0];case 10:return p.y-p.y0>p.dead[1];case 11:return p.y-p.y0<-p.dead[1];
+    case 12:return p.rx-p.rx0>p.dead[2];case 13:return p.rx-p.rx0<-p.dead[2];case 14:return p.ry-p.ry0>p.dead[3];case 15:return p.ry-p.ry0<-p.dead[3];
+    }
+    return code>=0x10 && code<0x20 && (p.buttons>>(code-0x10)&1);
+}
+static int device_count(const Host &h){return 5+(int)h.dpads.size();}
+static bool keyboard_query(Host &h,int key,bool focused);
+// One bound key (device << 8 | code) through its device's query: the keyboard
+// (device 0), the XInput devices 1-4, the DirectInput devices after them.
+static bool key_query(Host &h,int key,bool focused){
+    key&=0xffff;int device=key>>8;
+    if(device>=1 && device<=4)return xpad_query(h.xpads[device-1],key&0xff);
+    if(device>=5)return device<device_count(h) && dpad_query(h.dpads[device-5],key&0xff);
+    return keyboard_query(h,key,focused);
+}
+// input.avs 012f3270: how many of the action's keys are down, each asked of its
+// device; every key seen down makes its device the active one.
+static int action_count(Host &h,int action,bool focused){
+    int down=0;
+    for(int key:h.input_assignments[action&0xff])if(key_query(h,key,focused)){++down;h.active_device=(key&0xffff)>>8;}
+    return down;
 }
 // One key through the keyboard device's query (input.avs 012f34b0): no query when
 // the window is not in front, Alt keys always read as up, and Enter reads as up
 // while Alt is down. Exact replays answer from the recorded GetAsyncKeyState
 // results in call order; older replays from held keys; live runs from SDL.
-static bool key_query(Host &h,int key,bool focused){
+static bool keyboard_query(Host &h,int key,bool focused){
     auto &replay=th175_trace::state();auto &queries=replay.key_queries;
     if(queries.enabled){
         if(!focused || key>=256 || key==0x12 || key==0xa4 || key==0xa5)return false;
@@ -1621,17 +1867,57 @@ static bool key_query(Host &h,int key,bool focused){
     else if(key==13)scan=SDL_SCANCODE_RETURN;else if(key==8)scan=SDL_SCANCODE_BACKSPACE;else if(key==27)scan=SDL_SCANCODE_ESCAPE;else if(key==32)scan=SDL_SCANCODE_SPACE;
     return focused && scan>0 && scan<length && keys[scan];
 }
+// GetAsyncKeyState as the original's input module sees it: exact replays answer
+// each call from the recorded samples in order, key-script replays from the held
+// keys whatever the focus (recorder hk_GAKS), the autoplay agent from its keys,
+// live runs from SDL (mouse buttons 1, 2, 4 included).
+static bool async_key(Host &h,int vk){
+    auto &replay=th175_trace::state();auto &queries=replay.key_queries;
+    if(queries.enabled)return (queries.read((unsigned)vk,replay.frame)&0x8000)!=0;
+    if(replay.replay)return vk>=0 && vk<256 && replay.held[vk];
+    if(h.agent_vm)return vk>=0 && vk<256 && h.agent_keys[vk];
+    if(vk==1 || vk==2 || vk==4){float x,y;SDL_MouseButtonFlags b=SDL_GetMouseState(&x,&y);return (b&(vk==1?SDL_BUTTON_LMASK:vk==2?SDL_BUTTON_RMASK:SDL_BUTTON_MMASK))!=0;}
+    return key_query(h,vk,true);
+}
+// input.avs 012f8a70 -> manager 012f2020: the code of a pressed key or button,
+// code | device << 8, or 0 when nothing is pressed. Device -1 (no argument) asks
+// the keyboard, then the four XInput devices (enabled for the call); the
+// keyboard (012f3630) reports the wheel flags (not seen by the host), then the
+// first of VK 0..0xb7 held, Alt keys (0x12, 0xa4, 0xa5) skipped and not asked,
+// with no focus check; a controller (012f2da0) the first of its codes 0..31.
+static SQInteger input_get_char(HSQUIRRELVM v){
+    SQInteger n=sq_gettop(v);if(n!=1 && n!=2)return sq_throwerror(v,"invalid arguments");
+    SQInteger arg=-1;if(n==2)sq_getinteger(v,2,&arg);
+    const short device=(short)arg;auto &h=host(v);
+    auto keyboard=[&]()->int{for(int vk=0;vk<0xb8;++vk){if(vk==0xa4 || vk==0xa5 || vk==0x12)continue;if(async_key(h,vk))return vk;}return 0xff;};
+    // 012f2da0: the first of codes 0..31 the device's query reports down.
+    auto controller=[&](int d)->int{for(int c=0;c<32;++c)if(d<=4?xpad_query(h.xpads[d-1],c):dpad_query(h.dpads[d-5],c))return c;return 0xff;};
+    int code=0xff,at=0;const int count=device_count(h);
+    // Device -1 enables each device for its question (012f2020; a DirectInput
+    // device that was off is also updated) and restores the flag afterwards.
+    if(device==-1){for(at=0;at<count && code==0xff;++at){
+        if(at==0){code=keyboard();continue;}
+        if(at<=4){bool was=xpad_enable(h.xpads[at-1],true);code=controller(at);xpad_enable(h.xpads[at-1],was);continue;}
+        auto &p=h.dpads[at-5];bool was=dpad_enable(p,true);if(!was)dpad_update(h,at-5);code=controller(at);dpad_enable(p,was);}--at;}
+    else if(device==0)code=keyboard();
+    else if(device>=1 && device<count){code=controller(device);at=device;}
+    sq_pushinteger(v,code==0xff?0:(SQInteger)(short)(code|at<<8));return 1;
+}
 // input.avs 012f88b0: false while the window is not in front, otherwise the
 // keyboard device (enabled for the call, 012f2100) is asked about one key.
 static SQInteger input_asyncstate(HSQUIRRELVM v){
     if(sq_gettop(v)!=2)return sq_throwerror(v,"invalid arguments");
     SQInteger key=0;sq_getinteger(v,2,&key);auto &h=host(v);
-    // Devices: 0 keyboard, 1-4 the XInput pads (012f3720), then DirectInput
-    // controllers, which the recorder hides; an index past the list reads false.
+    // Devices: 0 keyboard, 1-4 the XInput pads (012f3720), then the DirectInput
+    // controllers; an index past the list reads false.
+    // The focus is checked first, so an unfocused call does not update the device.
+    // 012f2100 enables the device for the call, updates it (an XInput device
+    // reads its state again) and asks it about the code (the low byte).
     if(key>=256){
-        int device=(int)((key&0xffff)>>8);
-        if(device<=4 && th175_trace::state().pads_recorded)return sq_throwerror(v,"_input_get_asyncstate for a recorded controller is not implemented");
-        sq_pushbool(v,false);return 1;   // no controller connected
+        int device=(int)((key&0xffff)>>8);bool down=false;
+        if(h.input_focused && device>=1 && device<=4){auto &p=h.xpads[device-1];bool was=xpad_enable(p,true);xpad_update(h,device-1);down=xpad_query(p,(int)(key&0xff));xpad_enable(p,was);}
+        else if(h.input_focused && device>=5 && device<device_count(h)){auto &p=h.dpads[device-5];bool was=dpad_enable(p,true);dpad_update(h,device-5);down=dpad_query(p,(int)(key&0xff));dpad_enable(p,was);}
+        sq_pushbool(v,down);return 1;
     }
     if(key==1 || key==2 || key==4 || key==0xd8 || key==0xd9)return sq_throwerror(v,"_input_get_asyncstate for mouse buttons is not implemented");
     sq_pushbool(v,h.input_focused && key_query(h,(int)key,h.input_focused));return 1;
@@ -1664,12 +1950,27 @@ static void agent_frame(HSQUIRRELVM v,unsigned frame){
     }else if(sq_gettype(t,-1)!=OT_NULL){sq_settop(t,0);throw std::runtime_error("autoplay agent frame() must return an array of keys or null");}
     sq_settop(t,0);
 }
+// The kernel runs input.avs's per-frame update (012f1a40) once in frame 0 before
+// any script: it checks the window focus and updates every device, so the
+// controllers take their rest position there (no key is bound yet, the _vpad
+// tables do not exist yet).
+static void initial_input_update(HSQUIRRELVM v){
+    auto &h=host(v);auto &replay=th175_trace::state();auto &queries=replay.key_queries;
+    bool focused;
+    if(queries.enabled){focused=queries.read(th175_trace::KeyQueries::focus,replay.frame)!=0;if(!focused)queries.read(th175_trace::KeyQueries::focus,replay.frame);}
+    else if(replay.replay)focused=!replay.unfocused;
+    else focused=SDL_GetKeyboardFocus()!=nullptr || !h.autoplay_path.empty();
+    h.input_focused=focused;
+    dpads_make(h);
+    for(int slot=0;slot<4;++slot)xpad_update(h,slot);
+    for(int c=0;c<(int)h.dpads.size();++c)dpad_update(h,c);
+}
 static void update_input(HSQUIRRELVM v){
     auto &h=host(v);h.space.frame();
     if(h.liquid_diagnostic && th175_trace::state().frame>=h.liquid_diagnostic_from)h.liquid.snapshot(h.liquid_diagnostic,th175_trace::state().frame);
     h.liquid.frame();
     h.sdl->poll();bool focused=SDL_GetKeyboardFocus()!=nullptr;
-    auto &replay=th175_trace::state();bool downs[32]={};
+    auto &replay=th175_trace::state();bool downs[128]={};
     // The agent plays instead of the keyboard, with the window counted as in front.
     if(!h.autoplay_path.empty() && !replay.replay){if(!h.agent_vm)agent_load(v);agent_frame(v,replay.frame);focused=true;}
     auto &queries=replay.key_queries;
@@ -1685,21 +1986,25 @@ static void update_input(HSQUIRRELVM v){
     // Exact replays are not re-recorded: an extra query would advance their samples.
     if(h.input_log.file && !queries.enabled)
         h.input_log.sample(replay.frame,[&](int key){return key==0x100?!focused:key_query(h,key,focused);});
-    // Every binding is queried, even after one is down (the original reads them all).
-    for(int i=0;i<32;i++){bool down=false;for(int key:h.input_assignments[i])if(key_query(h,key,focused))down=true;downs[i]=down;}
+    // 012f1a40 updates every device (the XInput ones read their controller), then
+    // asks for every binding, even after one is down (the original reads them all),
+    // pad by pad, action by action (pad << 5 | field, 012f3270).
+    dpads_make(h);
+    for(int slot=0;slot<4;++slot)xpad_update(h,slot);
+    for(int c=0;c<(int)h.dpads.size();++c)dpad_update(h,c);
+    for(int i=0;i<128;i++)downs[i]=action_count(h,i,focused)!=0;
     // The keys are still queried (the recorded query order depends on it), then dropped.
-    bool invalid=h.invalid_period[0]!=0;
-    if(invalid)for(int i=0;i<32;i++){downs[i]=false;h.input_frames[i]=0;}
+    for(int pad=0;pad<4;++pad)if(h.invalid_period[pad]!=0)for(int i=pad*32;i<pad*32+32;i++){downs[i]=false;h.input_frames[i]=0;}
     // input.avs 012f1a40: while the hold group is not active in the gameobject
     // system (e.g. _gameobject_limit_group freezes it), hold-enabled actions
     // pressed during that time are tracked; when the group is active again, those
     // held for less than the hold max frames restart their count at 1.
     bool was_holding=h.hold_frames!=0,holding=false;uint32_t group=(uint32_t)h.hold_group;
     if((h.objects.active_group()&group)!=group){++h.hold_frames;holding=true;}else h.hold_frames=0;
-    for(int i=0;i<32;i++){
+    for(int i=0;i<128;i++){
         int prev=h.input_frames[i];int n=downs[i]?(int)(uint16_t)(prev+1):0;h.input_frames[i]=n;
         int16_t &held=h.hold_count[i],&timer=h.hold_timer[i];
-        if(holding && h.input_hold[i]){
+        if(holding && i<32 && h.input_hold[i]){
             if(n){if(held>=0)++held;}else if(held<0)held=0;
             if(prev==0 && n){timer=(int16_t)h.hold_max;continue;}
             if(--timer>0)continue;
@@ -1709,7 +2014,7 @@ static void update_input(HSQUIRRELVM v){
             held=-1;
         }
     }
-    for(int i=0;i<32;i++)h.input_states[i]=h.input_frames[i];
+    for(int i=0;i<128;i++)h.input_states[i]=h.input_frames[i];
     for(int &n:h.invalid_period)if(n>0)--n;
     write_pads(v,h.input_states);
 }
@@ -1744,10 +2049,17 @@ static SQInteger system_metrics(HSQUIRRELVM v) {
     SQInteger index;if(sq_gettop(v)!=2 || SQ_FAILED(sq_getinteger(v,2,&index)))return sq_throwerror(v,"systemmetrics(index)");
     try {sq_pushinteger(v,host(v).sdl->screen_metric(index));return 1;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
+// The client rectangle is only the window: composition draws against the
+// configured resolution (_SCREEN_*, IWin32GameApp +0x20/+0x24, read once at
+// initialization, 0f372500), the back buffer's size, and the swap chain scales
+// it into the window. In the oracle configuration the host window stays at that
+// resolution, like the original's back buffer, so captures compare 1:1; the
+// script sees the pinned _CLIENT_* either way.
 static SQInteger client_rect(HSQUIRRELVM v) {
     SQInteger width,height;
     if(sq_gettop(v)!=3 || SQ_FAILED(sq_getinteger(v,2,&width)) || SQ_FAILED(sq_getinteger(v,3,&height)))return sq_throwerror(v,"set_clientrect(width,height)");
-    try {host(v).sdl->client_size(width,height);host(v).composition.screen_width=width;host(v).composition.screen_height=height;return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    try {if(width<=0 || height<=0)throw std::runtime_error("set_clientrect: size must be positive");
+        if(!th175_trace::state().on)host(v).sdl->client_size(width,height);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 #endif
 static SQInteger system_renderfps(HSQUIRRELVM v){sq_pushinteger(v,60);return 1;}
@@ -2065,16 +2377,26 @@ EM_JS(void,browser_error,(const char *message),{
 });
 struct BrowserSession {
     std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0;
-    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts)
-        :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts){}
+    FILE *frame_hashes;   // --frame-hashes, numbered as the desktop loop numbers them
+    std::vector<std::array<unsigned,3>> capture_ranges;std::string capture_dir;   // --capture-frames, --capture-dir
+    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts,FILE *hashes)
+        :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts),frame_hashes(hashes){}
+    ~BrowserSession(){if(frame_hashes)fclose(frame_hashes);}
 };
+// Set by the page (web/eagler/shell.mjs): the launcher's exit and "no music" setting.
+static bool browser_paused=false;
+static probe_audio::Mixer *browser_audio=nullptr;
+static bool browser_bgm_muted=false;
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;}
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on!=0;if(browser_audio)browser_audio->bgm_muted=browser_bgm_muted;}
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
     constexpr int max_ticks=4;
     const double step=1000.0/60.0,now=emscripten_get_now();
     if(!session.last)session.last=now-step;
     session.remaining=std::min(max_ticks*step,session.remaining+std::max(0.0,now-session.last));session.last=now;
-    if(EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
+    if(browser_audio!=&h.audio){browser_audio=&h.audio;h.audio.bgm_muted=browser_bgm_muted;}
+    if(browser_paused || EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
     try{
       // Keep game time at 60 Hz across display refresh rates and RAF jitter.
       // Bound catch-up after browser suspension instead of replaying lost minutes.
@@ -2088,6 +2410,12 @@ static void browser_frame(void *argument){
         } else {
             h.composition.flush(*h.sdl);
             drew=true;
+            // The picture of this tick, read before it is submitted (the drawing buffer is
+            // not kept after a present): the trace frame whose commands it drew, as on the desktop.
+            if(session.frame_hashes && session.frames>=1)fprintf(session.frame_hashes,"%u %s\n",session.frames,h.sdl->frame_hash().c_str());
+            const unsigned rendered=session.frames+1;
+            if(!session.capture_dir.empty())for(auto &r:session.capture_ranges)if(rendered>=r[0]&&rendered<=r[1]&&(rendered-r[0])%r[2]==0){
+                char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered);h.sdl->capture(session.capture_dir+leaf);break;}
         }
         h.sdl->queue_audio(h.audio.mix(800));
         // Submit after the final draw, before the next script can resize the window.
@@ -2097,7 +2425,7 @@ static void browser_frame(void *argument){
         if(session.frames<session.limit) {
             if(trace.on || trace.replay) th175_trace::begin_frame();
             if(trace.on) write_engine_globals(v);
-            if(session.startup && session.frames==1) msvc_holdrand=1;
+            if(session.startup && session.frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
             update_input(v);
         }
         browser_report(session.frames,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
@@ -2125,7 +2453,17 @@ static void browser_frame(void *argument){
 int main(int argc,char **argv) {
     if(argc<2){fprintf(stderr,"usage: entry_probe mount.tsv [entry] [--bare|--metadata|--sdl]\n");return 2;}
     if(sizeof(SQInteger)!=4 || sizeof(SQFloat)!=4 || sizeof(SQChar)!=1)return 2;
+    // --play REPLAY: a replay of the original (.th175r), played as th175rec.exe plays it
+    // (probe_replay.hpp). It runs in the oracle configuration, with or without --trace.
+    const char *play_path=nullptr;
+    for(int i=3;i+1<argc;++i)if(!strcmp(argv[i],"--play"))play_path=argv[i+1];
+    if(play_path){
+        for(int i=3;i<argc;++i)if(!strcmp(argv[i],"--replay")||!strcmp(argv[i],"--vspace-memory")){fprintf(stderr,"--play replaces %s\n",argv[i]);return 2;}
+        std::string error;
+        if(!th175_replay::load(play_path,error)){fprintf(stderr,"REPLAY_ERROR %s: %s\n",play_path,error.c_str());return 2;}
+    }
     if(!th175_trace::configure(argc,argv)){th175_trace::finish();return 1;}
+    if(play_path)th175_trace::state().on=true;   // traced natives (pins, streams) without a trace file
     std::unique_ptr<Host> owned_host(new Host);Host &h=*owned_host;std::ifstream mounts(argv[1]);if(!mounts)return 2;
     std::string line;
     while(std::getline(mounts,line)) {
@@ -2145,7 +2483,8 @@ int main(int argc,char **argv) {
     // (the recorder's TH175REC_CAPTURE syntax; tools/capture_image.py compares them).
     std::vector<std::array<unsigned,3>> capture_ranges;
     auto capture_wanted=[&](unsigned f){for(auto &r:capture_ranges)if(f>=r[0]&&f<=r[1]&&(f-r[0])%r[2]==0)return true;return false;};
-    unsigned frame_limit=0,trace_frame=0,capture_frame=0;std::string trace_prefix;
+    unsigned frame_limit=0,capture_frame=0;std::string trace_prefix;std::vector<unsigned> trace_frames;
+    FILE *frame_hashes=nullptr;
     for(int i=3;i<argc;++i) {
         std::string option=argv[i];
         if(option=="--bare")bare=true;
@@ -2156,15 +2495,27 @@ int main(int argc,char **argv) {
         else if(option=="--canvas-flush")canvas_flush=true;
         else if(option=="--canvas-capture" && i+1<argc){canvas_capture=argv[++i];canvas_flush=true;}
         else if(option=="--show-window")show_window=true;
+        // The original's resolution (game config win32.gameapp.resolution_x/y): the
+        // back buffer and composition's screen. Default: 1920x1080 for oracle runs
+        // (the recorder's), 1280x720 otherwise.
+        else if(option=="--resolution" && i+1<argc){unsigned w=0,hh=0;if(sscanf(argv[++i],"%ux%u",&w,&hh)!=2||!w||!hh||w>8192||hh>8192){fprintf(stderr,"--resolution WxH\n");return 2;}h.resolution={{(int)w,(int)hh}};}
 #ifdef __EMSCRIPTEN__
         else if(option=="--oracle-script-only")oracle_script_only=true;
 #endif
-        else if(option=="--trace-frame" && i+2<argc){trace_frame=(unsigned)std::stoul(argv[++i]);trace_prefix=argv[++i];}
+        // --trace-frame N PREFIX writes PREFIX-i.png; N1,N2,... PREFIX writes PREFIX-N-i.png for each frame.
+        else if(option=="--trace-frame" && i+2<argc){std::string list=argv[++i];trace_prefix=argv[++i];
+            for(size_t at=0;at<=list.size();){size_t comma=list.find(',',at);if(comma==std::string::npos)comma=list.size();
+                if(comma>at)trace_frames.push_back((unsigned)std::stoul(list.substr(at,comma-at)));at=comma+1;}}
         else if(option=="--capture-frame" && i+1<argc)capture_frame=(unsigned)std::stoul(argv[++i]);
         else if(option=="--capture-dir" && i+1<argc)capture_dir=argv[++i];
+        // --frame-hashes FILE: "<frame> <hash>" for every rendered frame, the frame being the
+        // trace frame whose commands it drew (rendered frame - 1), as the recorder's
+        // --frame-hashes under --render-sync writes them (tools/frame_hashes.py).
+        else if(option=="--frame-hashes" && i+1<argc){frame_hashes=fopen(argv[++i],"w");
+            if(!frame_hashes){fprintf(stderr,"cannot write %s\n",argv[i]);close_vm(v);return 2;}}
 #ifdef TH175_SDL
         else if(option=="--autoplay" && i+1<argc)h.autoplay_path=argv[++i];
-        else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");
+        else if(option=="--record-input" && i+1<argc){std::string path=argv[++i];h.input_log.file=fopen(path.c_str(),"w");th175_trace::state().live_spectrum=true;
             if(!h.input_log.file){fprintf(stderr,"cannot write input log %s\n",path.c_str());close_vm(v);return 2;}
             fprintf(h.input_log.file,"# th175 host input: <frame> <key> <hold>, frames as tools/run_recorder.py --input counts them\n");}
 #endif
@@ -2189,6 +2540,7 @@ int main(int argc,char **argv) {
         else if(option=="--backend-test" && i+2<argc){selftest_png=argv[++i];selftest_wav=argv[++i];}
         else if(option=="--user-data" && i+1<argc)h.user_data=argv[++i];
         else if((option=="--trace" || option=="--replay") && i+1<argc)++i;   // handled by th175_trace::configure
+        else if(option=="--play" && i+1<argc){++i;startup=true;}            // loaded before the VM exists
         else if(option=="--no-liquid-streams")th175_trace::state().use_liquid_streams=false;
         else if(option=="--vspace-memory" && i+1<argc){
             // Recorder vspace-memory.bin: bounds the original's new entities started with.
@@ -2202,6 +2554,35 @@ int main(int argc,char **argv) {
         else if(option=="--liquid-diagnostic" && i+2<argc){h.liquid_diagnostic=fopen(argv[++i],"wb");h.liquid_diagnostic_from=(unsigned)std::stoul(argv[++i]);
             if(!h.liquid_diagnostic){fprintf(stderr,"cannot write liquid diagnostic\n");close_vm(v);return 2;}fwrite("THLIQ001",8,1,h.liquid_diagnostic);}
         else {fprintf(stderr,"unknown option: %s\n",argv[i]);close_vm(v);return 2;}
+    }
+    if(play_path){
+        const auto &rp=th175_replay::loaded();auto &tr=th175_trace::state();
+        if(!frame_limit)frame_limit=rp.frames;
+        // New entities start with the bounds they had in the original (notes/24, VBND).
+        if(rp.has_vbnd){
+            for(const auto &b:rp.vbnd)h.space.seeds.push_back({b.frame,{{b.bounds[0],b.bounds[1],b.bounds[2],b.bounds[3]}}});
+            h.space.current_frame=[]{return (uint32_t)th175_trace::state().frame;};
+        }
+        // The starting saves go to <user-data>/playback, as the replay mod's replays\playback\:
+        // the player's own saves are never read or written.
+        if(h.user_data.empty()){fprintf(stderr,"--play needs --user-data\n");close_vm(v);return 2;}
+        std::string playback=h.user_data+"/playback";
+        if(mkdir(playback.c_str(),0700)!=0 && errno!=EEXIST){fprintf(stderr,"cannot create %s\n",playback.c_str());close_vm(v);return 2;}
+        try{
+            for(const auto &sv:rp.saves){
+                if(sv.name.find('/')!=std::string::npos||sv.name.find('\\')!=std::string::npos||sv.name.empty()||sv.name[0]=='.')throw std::runtime_error("invalid save name "+sv.name);
+                std::string path=playback+"/"+sv.name;
+                if(unlink(path.c_str())!=0 && errno!=ENOENT)throw std::runtime_error("cannot clear "+path);
+                if(!sv.absent)write_save_file(playback,sv.name,sv.data);
+            }
+        }catch(const std::exception &e){fprintf(stderr,"REPLAY_ERROR %s\n",e.what());close_vm(v);return 2;}
+        h.user_data=playback;
+        size_t pad_frames=0;for(const auto &f:tr.pad_frames)pad_frames+=f.size();
+        unsigned long long values=0;for(const auto &st:tr.streams)values+=st.second.bits.size();
+        printf("REPLAY %s format=%u recorder=%u frames=%u pins=%#x flags=%#x keys=%zu exact_keys=%u pad_frames=%zu controllers=%zu streams=%zu values=%llu bounds=%zu sync=%zu playing=%u\n",
+            play_path,rp.format,rp.recorder,rp.frames,rp.pins,rp.flags,tr.keys.size(),tr.key_queries.total,pad_frames,tr.di_devices.size(),tr.streams.size(),values,rp.vbnd.size(),rp.sync.size(),frame_limit);
+        for(const auto &g:rp.game)printf("REPLAY_GAME %s %llu %s\n",g.name.c_str(),(unsigned long long)g.size,th175_replay::hex(g.sha256,32).c_str());
+        fflush(stdout);
     }
 #ifdef __EMSCRIPTEN__
     if(oracle_script_only && (!startup || !frame_limit || !sdl || !th175_trace::state().on || !th175_trace::state().replay)){
@@ -2229,16 +2610,20 @@ int main(int argc,char **argv) {
         reg(v,"_dynamictexture_create_ripple",create_ripple);
         reg(v,"_tilemap_restorefile",tile_restore);reg(v,"_tilemap_destroy",tile_destroy);reg(v,"_tilemap_set_activearea",tile_activearea);
         reg(v,"_composition_create_sprite",create_sprite);reg(v,"_composition_create_textbox",create_textbox);reg(v,"_composition_addfont",add_font);
-        register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
-        reg(v,"_random_create_generator",random_create);reg(v,"_fileparser_opencsv",fileparser_opencsv);reg(v,"_input_clear",input_clear);reg(v,"_input_get_asyncstate",input_asyncstate);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_invalid_period",input_invalid_period);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);
+        register_liquid(v);reg(v,"_vspace_set_worldmetrics",vspace_metrics);reg(v,"_vspace_set_viewport",vspace_viewport);reg(v,"_composition_clear_delayloadstatus",clear_delayload);reg(v,"_composition_hold_resourcecache",hold_resourcecache);reg(v,"_composition_unhold_resourcecache",unhold_resourcecache);reg(v,"_composition_get_delayloadstatus",get_delayload);reg(v,"_composition_enable_frameset_combine",frameset_combine);
+        reg(v,"_random_create_generator",random_create);reg(v,"_fileparser_opencsv",fileparser_opencsv);reg(v,"_input_clear",input_clear);reg(v,"_input_get_asyncstate",input_asyncstate);reg(v,"_input_assign",input_assign);reg(v,"_input_set_hold_maxframe",input_hold_max);reg(v,"_input_set_hold_groupmask",input_hold_group);reg(v,"_input_enable_hold",input_hold_enable);reg(v,"_input_wait_release",input_wait_release);reg(v,"_input_invalid_period",input_invalid_period);reg(v,"_input_get_activedevice",input_active);reg(v,"_input_getstate",input_getstate);reg(v,"_input_get_devicename",input_devicename);reg(v,"_input_get_char",input_get_char);
         sq_pushroottable(v);for(int pad=1;pad<=4;++pad){char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);sq_newtable(v);for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,0);sq_newslot(v,-3,SQFalse);}sq_newslot(v,-3,SQFalse);}
         sq_pushstring(v,"is_skipframe",-1);sq_pushbool(v,SQFalse);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
         reg(v,"_audio_create",audio_create);reg(v,"_audio_play",audio_play);reg(v,"_audio_stop",audio_stop);reg(v,"_audio_set_volume",audio_volume);reg(v,"_audio_is_playing",audio_playing);reg(v,"_audio_get_position",audio_position);reg(v,"_audio_get_looptimes",audio_loops);reg(v,"_system_get_time",system_time);
-        reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_system_set_fullscreen",fullscreen);
+        reg(v,"_audio_set_mastervolume",master_volume);reg(v,"_audio_enable_analyze",audio_enable_analyze);reg(v,"_audio_get_freqamount",audio_freqamount);reg(v,"_system_set_fullscreen",fullscreen);
         reg(v,"_system_enable_vsync",enable_vsync);reg(v,"_system_is_fullscreen",is_fullscreen);reg(v,"_system_get_systemmetrics",system_metrics);reg(v,"_system_set_clientrect",client_rect);
         reg(v,"_system_sleep",system_sleep);
-        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,th175_trace::state().on?1920:1280);sq_newslot(v,-3,SQFalse);
-        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,th175_trace::state().on?1080:720);sq_newslot(v,-3,SQFalse);
+        if(!h.resolution[0])h.resolution={{th175_trace::state().on?1920:1280,th175_trace::state().on?1080:720}};
+        const int screen_w=h.resolution[0],screen_h=h.resolution[1];
+        h.composition.screen_width=screen_w;h.composition.screen_height=screen_h;
+        if(th175_trace::state().on)try{h.sdl->client_size(screen_w,screen_h);}catch(const std::exception &e){fprintf(stderr,"BACKEND_ERROR %s\n",e.what());close_vm(v);return 2;}
+        sq_pushroottable(v);sq_pushstring(v,"_SCREEN_WIDTH",-1);sq_pushinteger(v,screen_w);sq_newslot(v,-3,SQFalse);
+        sq_pushstring(v,"_SCREEN_HEIGHT",-1);sq_pushinteger(v,screen_h);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_WIDTH",-1);sq_pushinteger(v,1280);sq_newslot(v,-3,SQFalse);
         sq_pushstring(v,"_CLIENT_HEIGHT",-1);sq_pushinteger(v,720);sq_newslot(v,-3,SQFalse);sq_pop(v,1);
     }
@@ -2280,6 +2665,9 @@ int main(int argc,char **argv) {
             return o.timeline->params_at(o.timeline->frame_at(o.pointer.tick));
         };}
     std::string entry=argc>2?argv[2]:"lib/script/boot.nut";
+#ifdef TH175_SDL
+    if(startup && h.sdl)initial_input_update(v);
+#endif
     SQRESULT result=startup?run_startup_config(v):execute(v,normalize(entry),0);
     if(SQ_SUCCEEDED(result) && invoke_main && !startup) {
         sq_settop(v,0);sq_pushroottable(v);sq_pushstring(v,"main",-1);
@@ -2297,7 +2685,8 @@ int main(int argc,char **argv) {
         result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
     }
     if(SQ_SUCCEEDED(result) && frame_limit && h.sdl && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED){
-        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only);
+        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only,frame_hashes);frame_hashes=nullptr;
+        session->capture_ranges=capture_ranges;session->capture_dir=capture_dir;
         browser_report(0,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
         emscripten_set_main_loop_arg(browser_frame,session,0,1);
     }
@@ -2309,13 +2698,24 @@ int main(int argc,char **argv) {
             if(startup && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             while(SQ_SUCCEEDED(result) && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED && rendered_frames<frame_limit){
                 Uint64 begin=SDL_GetTicksNS();
-                h.composition.trace_prefix=rendered_frames+1==trace_frame?trace_prefix:"";h.composition.trace_index=0;
+                h.composition.trace_prefix.clear();h.composition.trace_index=0;
+                for(unsigned f:trace_frames)if(rendered_frames+1==f)
+                    {h.composition.trace_prefix=trace_frames.size()==1?trace_prefix:trace_prefix+"-"+std::to_string(f);
+                     printf("TRACE_FRAME %u prefix=%s\n",f,h.composition.trace_prefix.c_str());}
                 // TH175_NODRAW: drain the canvas queues without drawing (memory diagnosis, like the browser's script-only mode).
                 static bool no_draw=getenv("TH175_NODRAW")!=nullptr;
                 if(no_draw)h.composition.flush([](auto &,const auto &){});else h.composition.flush(*h.sdl);
                 h.sdl->queue_audio(h.audio.mix(800));
                 ++rendered_frames;
                 if(rendered_frames==(capture_frame?capture_frame:frame_limit) && !canvas_capture.empty()){h.sdl->capture(canvas_capture);printf("CAPTURE frame=%u path=%s\n",rendered_frames,canvas_capture.c_str());fflush(stdout);}
+                if(frame_hashes){
+#ifdef __EMSCRIPTEN__
+                    if(rendered_frames>1)fprintf(frame_hashes,"%u %s\n",rendered_frames-1,h.sdl->frame_hash().c_str());
+#else
+                    int done=-1;std::string hash;
+                    if(h.sdl->frame_hash_async((int)rendered_frames-1,done,hash) && done>=1)fprintf(frame_hashes,"%d %s\n",done,hash.c_str());
+#endif
+                }
                 if(!capture_dir.empty() && capture_wanted(rendered_frames)){
                     char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered_frames);h.sdl->capture(capture_dir+leaf);
                 }
@@ -2325,12 +2725,18 @@ int main(int argc,char **argv) {
                 if(rendered_frames<frame_limit){th175_trace::begin_frame();if(th175_trace::state().on)write_engine_globals(v);}
                 if(memstat && rendered_frames%memstat==0)memory_report_vm(v,rendered_frames);
                 // Startup and the first resume run on the kernel's main thread; ticks run on the
-                // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread).
-                if(startup && rendered_frames==1)msvc_holdrand=1;
+                // game thread, whose CRT rand state starts fresh (MSVC rand is per-thread). The
+                // same holds for dynamictexture's own CRT: screen.nut's 128 warm-up ripple steps
+                // place their splashes on the main thread, the per-frame steps start again from
+                // seed 1 (notes/28 round 6). The last splash position stays module-wide.
+                if(startup && rendered_frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
                 update_input(v);if(h.sdl->quit())break;
                 if(show_window){Uint64 elapsed=SDL_GetTicksNS()-begin;if(elapsed<16666667)SDL_DelayNS(16666667-elapsed);}
                 if(rendered_frames<frame_limit)result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
             }
+#ifndef __EMSCRIPTEN__
+            if(frame_hashes){int done=-1;std::string hash;if(h.sdl->frame_hash_async(-1,done,hash) && done>=1)fprintf(frame_hashes,"%d %s\n",done,hash.c_str());}
+#endif
             printf("FRAME_PUMP frames=%u vmstate=%d\n",rendered_frames,(int)sq_getvmstate(v));
         }catch(const std::exception &e){result=sq_throwerror(v,e.what());}
     }
@@ -2357,5 +2763,6 @@ int main(int argc,char **argv) {
     bool finished_frames=false;
 #endif
     th175_trace::finish();
+    if(frame_hashes)fclose(frame_hashes);
     close_vm(v);return SQ_FAILED(result)?1:suspended && !finished_frames?3:0;
 }

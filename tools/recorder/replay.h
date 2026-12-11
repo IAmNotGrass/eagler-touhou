@@ -24,13 +24,25 @@
  *         k: keep the game's own result (not a plain value)
  *   SYNC  u32 interval, u32 n, n * u32 hash of the native results in each
  *         interval of frames
- *   END   u32 CRC-32 */
+ *   VBND  (format 2) u32 version 1, u32 n, u32 raw size = n * 24, u32 method 1
+ *         (LZ4 block), then the LZ4 block of the raw records: n records of six
+ *         u32 (frame, the vspace entity constructor's second argument, and the
+ *         bounds [0x19..0x1c] the constructor leaves uninitialized), each word
+ *         stored as zigzag(value - same word of the previous record), laid out
+ *         byte plane by byte plane (byte k of every record, k = 0..23). The
+ *         first two lookups of a new entity test one-way barriers against
+ *         those bounds, whatever the reused heap block held (notes/24), so a
+ *         playback writes them back after each construction (notes/25).
+ *   END   u32 CRC-32
+ *
+ * Format 1 is format 2 without VBND; both are read. */
 #pragma once
 #include "util.h"
 
 #define REPLAY_MAGIC "TH175RPL"
-#define REPLAY_FORMAT 1u
-#define RECORDER_VERSION 3u
+#define REPLAY_FORMAT 2u       /* written when the vspace hook is in; 1 otherwise */
+#define REPLAY_FORMAT_MIN 1u
+#define RECORDER_VERSION 4u
 #define SYNC_INTERVAL 60u
 
 #define TAG(a, b, c, d) ((unsigned)(a) | ((unsigned)(b) << 8) | ((unsigned)(c) << 16) | ((unsigned)(d) << 24))
@@ -42,6 +54,8 @@
 #define T_PADS TAG('P', 'A', 'D', 'S')
 #define T_STRM TAG('S', 'T', 'R', 'M')
 #define T_SYNC TAG('S', 'Y', 'N', 'C')
+#define T_VBND TAG('V', 'B', 'N', 'D')
+#define T_DINP TAG('D', 'I', 'N', 'P')
 #define T_END TAG('E', 'N', 'D', ' ')
 
 /* Determinism settings (notes/21-oracle-recorder.md). A replay plays back with
@@ -54,12 +68,14 @@
 #define PIN_CURSOR   0x020u  /* cursor reads return 0 while recording too */
 #define PIN_NODINPUT 0x040u  /* DirectInput game controllers are hidden from input.avs */
 #define PIN_AUDIO    0x080u  /* synthetic runs without recorded audio results get constants */
-#define PIN_DEFAULT  0x0FFu
+#define PIN_DEFAULT  0x0BFu  /* everything but nodinput: controllers are recorded (DINP) */
 
 #define RF_CONVERTED 0x01u   /* made from a full trace by rectrace.py */
 #define RF_STEAM     0x02u   /* steam_api.avs was live: Steam Input is not recorded */
 #define RF_SCRIPTED  0x04u   /* input came from a script or another replay */
 #define RF_PARTIAL   0x08u   /* checkpoint written while the game was still running */
+#define RF_LIQUID_SYNC 0x10u /* recorded with the liquid frame sync: the liquid is reproducible, so its
+                              * results are not captured and playback runs the frame sync too */
 
 #define SAVE_ABSENT 0xFFFFFFFFu
 
@@ -236,7 +252,7 @@ static void wcopy_ascii(WCHAR *dst, unsigned cap, const WCHAR *a, const char *b)
 static const char *replay_check(const unsigned char *p, unsigned n) {
     if (n < 12 || memcmp(p, REPLAY_MAGIC, 8)) return "not a th175 replay file";
     unsigned ver; memcpy(&ver, p + 8, 4);
-    if (ver != REPLAY_FORMAT) return "unsupported replay format version";
+    if (ver < REPLAY_FORMAT_MIN || ver > REPLAY_FORMAT) return "unsupported replay format version";
     rd_t r = { p, n, 12, 0 };
     while (r.at < n) {
         unsigned start = r.at, tag = r_u32(&r), len = r_u32(&r);
@@ -262,4 +278,107 @@ static int replay_chunk(rd_t *file, unsigned *tag, rd_t *payload) {
     payload->p = file->p + file->at; payload->n = len; payload->at = 0; payload->bad = 0;
     file->at += len;
     return *tag != T_END;
+}
+
+/* ---------------------------------------------------------------- VBND */
+
+/* LZ4 block format (no frame): a greedy single-probe compressor and a checked
+ * decompressor. Any valid block decodes the same, so the compressor need not
+ * match another implementation byte for byte. */
+static unsigned lz4_word(const unsigned char *p) { unsigned v; memcpy(&v, p, 4); return v; }
+static void lz4_length(buf_t *b, unsigned n) { while (n >= 255) { b_u8(b, 255); n -= 255; } b_u8(b, n); }
+static void lz4_compress(buf_t *b, const unsigned char *s, unsigned n) {
+    static unsigned table[1u << 14];      /* position + 1 of the last 4 bytes with this hash */
+    memset(table, 0, sizeof table);
+    unsigned anchor = 0, i = 0;
+    if (n >= 13) {
+        unsigned limit = n - 12, end = n - 5;  /* a match starts 12 bytes and ends 5 bytes before the end */
+        while (i < limit) {
+            unsigned h = (lz4_word(s + i) * 2654435761u) >> 18, ref = table[h];
+            table[h] = i + 1;
+            if (ref && i - (ref - 1) <= 65535 && lz4_word(s + ref - 1) == lz4_word(s + i)) {
+                --ref;
+                unsigned len = 4;
+                while (i + len < end && s[ref + len] == s[i + len]) ++len;
+                unsigned lit = i - anchor, ml = len - 4;
+                b_u8(b, (lit < 15 ? lit : 15) << 4 | (ml < 15 ? ml : 15));
+                if (lit >= 15) lz4_length(b, lit - 15);
+                b_raw(b, s + anchor, lit);
+                b_u16(b, i - ref);
+                if (ml >= 15) lz4_length(b, ml - 15);
+                i += len; anchor = i;
+            } else ++i;
+        }
+    }
+    unsigned lit = n - anchor;
+    b_u8(b, (lit < 15 ? lit : 15) << 4);
+    if (lit >= 15) lz4_length(b, lit - 15);
+    if (lit) b_raw(b, s + anchor, lit);
+}
+static int lz4_decompress(const unsigned char *s, unsigned n, unsigned char *d, unsigned dn) {
+    unsigned i = 0, o = 0;
+    while (i < n) {
+        unsigned t = s[i++], lit = t >> 4, c;
+        if (lit == 15) do { if (i >= n) return 0; c = s[i++]; lit += c; } while (c == 255);
+        if (lit > n - i || lit > dn - o) return 0;
+        memcpy(d + o, s + i, lit); i += lit; o += lit;
+        if (i == n) break;
+        if (n - i < 2) return 0;
+        unsigned off = s[i] | (unsigned)s[i + 1] << 8, ml = t & 15;
+        i += 2;
+        if (!off || off > o) return 0;
+        if (ml == 15) do { if (i >= n) return 0; c = s[i++]; ml += c; } while (c == 255);
+        ml += 4;
+        if (ml > dn - o) return 0;
+        for (unsigned k = 0; k < ml; ++k, ++o) d[o] = d[o - off];
+    }
+    return o == dn;
+}
+
+#define VBND_WORDS 6u
+#define VBND_MAX (1u << 24)
+/* Append a VBND chunk for n records of VBND_WORDS words. Returns 0 (and
+ * writes nothing) if the work buffer cannot be allocated. */
+static int vbnd_put(buf_t *b, const unsigned *rec, unsigned n) {
+    unsigned raw_n = n * VBND_WORDS * 4;
+    unsigned char *raw = n ? VirtualAlloc(NULL, raw_n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : NULL;
+    if (n && !raw) return 0;
+    unsigned prev[VBND_WORDS] = { 0 };
+    for (unsigned i = 0; i < n; ++i)
+        for (unsigned w = 0; w < VBND_WORDS; ++w) {
+            unsigned v = rec[i * VBND_WORDS + w], d = v - prev[w], z = (d << 1) ^ (0u - (d >> 31));
+            prev[w] = v;
+            for (unsigned k = 0; k < 4; ++k) raw[(w * 4 + k) * n + i] = (unsigned char)(z >> (8 * k));
+        }
+    unsigned at = b_chunk(b, T_VBND);
+    b_u32(b, 1); b_u32(b, n); b_u32(b, raw_n); b_u32(b, 1);
+    lz4_compress(b, raw, raw_n);
+    b_chunk_end(b, at);
+    if (raw) VirtualFree(raw, 0, MEM_RELEASE);
+    return 1;
+}
+/* Decode a VBND payload into a fresh array of n * VBND_WORDS words (NULL if
+ * it is malformed or empty). */
+static unsigned *vbnd_get(rd_t *c, unsigned *count) {
+    unsigned ver = r_u32(c), n = r_u32(c), raw_n = r_u32(c), method = r_u32(c);
+    *count = 0;
+    if (c->bad || ver != 1 || method != 1 || !n || n > VBND_MAX || raw_n != n * VBND_WORDS * 4) return NULL;
+    unsigned char *raw = VirtualAlloc(NULL, raw_n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned *rec = VirtualAlloc(NULL, raw_n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    int ok = raw && rec && lz4_decompress(c->p + c->at, c->n - c->at, raw, raw_n);
+    c->at = c->n;
+    if (ok) {
+        unsigned prev[VBND_WORDS] = { 0 };
+        for (unsigned i = 0; i < n; ++i)
+            for (unsigned w = 0; w < VBND_WORDS; ++w) {
+                unsigned z = 0;
+                for (unsigned k = 0; k < 4; ++k) z |= (unsigned)raw[(w * 4 + k) * n + i] << (8 * k);
+                prev[w] += (z >> 1) ^ (0u - (z & 1));
+                rec[i * VBND_WORDS + w] = prev[w];
+            }
+    }
+    if (raw) VirtualFree(raw, 0, MEM_RELEASE);
+    if (!ok) { if (rec) VirtualFree(rec, 0, MEM_RELEASE); return NULL; }
+    *count = n;
+    return rec;
 }
