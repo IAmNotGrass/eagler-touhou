@@ -104,14 +104,19 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 
 页面自己翻译的着色器（浏览器里 glslang → SPIRV-Cross ESSL 3.00）：`marisa-practice` 原版画的 8,983 帧里只有 4,622 帧相同。桌面逐帧相同靠的是 DXVK 为原版生成的那份着色器（第 28 篇第二十轮），它的 `precise` 照 DXVK 的语义加满，fxc 的 mad 是 `fma`。WebGL 2 的 ESSL 3.00 两样都没有，做法如下：
 
-- `dxvk_shaders.py build` 给每份着色器多写一个 `.webgl.frag`，另写 `cache.webgl.tsv`。SPIRV-Cross 加 `--force-temporary`，每个 SPIR-V 结果单独一条语句。每个 float 临时值都套 `th175_x`：与一个宿主从不设置、所以为 0 的 uniform `th175_zero` 做整数异或。编译器看不穿这一步，也就不能把它和用到它的运算融合或改写，作用相当于单个运算上的 `precise`。`fma` 换成 `th175_fma`。桌面用的 `.dxvk.frag` 一字不变：44 份都与改动前的工具生成的逐字相同。
+- `dxvk_shaders.py build` 给每份着色器多写一个 `.webgl.frag`，并把它们打包成 `th175-shaders.json`（见下）。SPIRV-Cross 加 `--force-temporary`，每个 SPIR-V 结果单独一条语句。每个 float 临时值都套 `th175_x`：与一个宿主从不设置、所以为 0 的 uniform `th175_zero` 做整数异或。编译器看不穿这一步，也就不能把它和用到它的运算融合或改写，作用相当于单个运算上的 `precise`。`fma` 换成 `th175_fma`。桌面用的 `.dxvk.frag` 一字不变：44 份都与改动前的工具生成的逐字相同。
 - `th175_fma`（`tools/probe_gl_exact.hpp`）用整数按位算 a·b + c，只舍入一次。乘积用 12 位分段算出 48 位，加数对齐时移出的位记为粘滞位，规格化后就近取偶。非规格化的输入和结果冲成带符号的 0；Inf/NaN、零或非规格化的操作数走普通运算，那里两者结果相同。它写成没有分支的直线代码。第一版带分支和提前返回，内联几十次后，驱动编译最慢的 bloom 着色器（57 次 fma）要 9.9 秒，网页开头在第 1 帧停一分多钟；直线代码只要 1.9 秒。播 120 帧的整段用时从 21.3 秒变为 27.1 秒（含导入），也就是开头多出约 6 秒。
 - 核对用 `tools/test_gl_exact.cpp`，跑在本机 Mesa 的无表面 EGL 上下文（GLES 3.2）上。六组共 629 万组操作数：任意位、指数相近、几乎抵消、结果靠近下溢、结果靠近上溢、短尾数。GPU 自己的 `precise fma` 与 C 库的 `fmaf`（输入和结果冲零）逐位相同，`th175_fma` 与 GPU 的逐位相同。同一检查还表明，本机 Mesa 对不带 `precise` 的 `a*b+c` 并没有融合，结果就是先舍入乘积；所以 `th175_x` 在本机不是必需的，是给别的驱动和 ANGLE 后端的保证。44 份 `.webgl.frag` 全部按 ESSL 3.00 编译通过（同一工具加文件参数）。
 - 页面自己翻译的着色器里的 `sin`/`cos`（第 28 篇第十五轮的 `th175_sincos`）在网页上也改用 `th175_x` 和 `th175_fma`，运算与桌面的 `precise`、`fma` 版本相同。`marisa-practice` 因此从 4,622 帧变为 4,628 帧相同。剩下的差别来自 glslang 与 fxc 的编译方式，与桌面改用 DXVK 那份之前一样。
 
-和桌面一样，DXVK 那份着色器由玩家自己的游戏经录制器生成，只放在 `work/`。页面本身没有导入它的入口：`run_web_oracle.mjs --shaders work/dxvk-shaders/cache.webgl.tsv` 在启动前把它写进浏览器的文件系统，并加一个 `--shader-map`；不在其中的着色器仍由页面自己翻译。
+和桌面一样，DXVK 那份着色器由玩家自己的游戏经录制器生成，只放在 `work/`。页面用它的方式如下：
 
-结果（`work/web-pic/run_all.sh`；无头 Chromium，`--enable-gpu`，Intel Arc / Mesa 26.3）：35 份验收样本经页面的选录像播放，用这份着色器，把逐帧哈希与验收时桌面宿主的比较。桌面宿主的哈希存在 `work/gate/run-fcc49e2/*.port-hashes.txt`，在原版画的每一帧上都与原版相同。**35 份全部逐帧相同**：从第 1 帧到最后共 380,965 帧，原版画的 380,453 帧都在其中，所以网页的画面在这些帧上与原版相同。每份约 7–11 分钟（带读回，3 份同时跑时每份约 17–19 帧/秒），共 1 小时 57 分。这一批用的是带分支的第一版 `th175_fma`；改成直线代码后，`marisa-practice` 重跑 8,999 帧仍全部相同，两版在上面的 629 万组操作数上也都与 GPU 逐位相同。
+- `dxvk_shaders.py build` 写 `work/dxvk-shaders/th175-shaders.json`（`th175/dxvk-shaders-webgl/1`，44 个着色器，175 KB）。每个着色器带四样东西：宿主着色器表的键（路径哈希、入口、profile）、`.fx` 的路径、生成它的那份 `.fx` 原文的 SHA-256（按解包出来的文件算）、WebGL 2 源码。`run_entry_probe.py` 自动重建 DXVK 着色器时，这个文件也随之更新。原来的 `cache.webgl.tsv` 不再写。
+- 页面在导入原版文件下面加了"原版着色器（可选）"。点开始后，页面先读这个文件、核对格式，再让 worker 读三个资源包的索引，只解出包里列出的这几个 `.fx` 算 SHA-256（`web/packages.mjs` 的 `shaderSourceProblem`）。有一个缺少或不同，就在加载任何东西之前拒绝，说明是哪个文件，选择框仍可用。用本机准备资源的构建在导入后用文件系统里的同样文件核对。
+- 核对通过后，着色器写到 `/original-shaders/`，另加一个 `--shader-map /original-shaders.tsv`，它的行盖过页面自己的翻译；不在其中的着色器仍由页面翻译。状态栏后面加"（原版着色器 44 个）"。
+- `run_web_oracle.mjs --shaders th175-shaders.json` 像玩家一样在这个选择框里选。`tools/test_web_original_shaders.mjs` 检查三种情况：第一个着色器的原文哈希改一位的被拒绝（"…data/cutin/shader/bg_blend.fx 与生成着色器时的不同"），游戏没有启动、选择框仍可用；别的 JSON 被拒绝；正常的文件被采用：映射 44 行，页面自己翻译 0 个，标题画面运行到 600 帧，没有着色器错误。正常的文件能通过核对，也说明页面在浏览器里解出的 `.fx` 与生成时用的逐字节相同。
+
+结果（`work/web-pic/run_all.sh`；无头 Chromium，`--enable-gpu`，Intel Arc / Mesa 26.3）：35 份验收样本经页面的选录像播放，用这份着色器（这一批还没有选择框，由测试工具直接写进浏览器的文件系统），把逐帧哈希与验收时桌面宿主的比较。桌面宿主的哈希存在 `work/gate/run-fcc49e2/*.port-hashes.txt`，在原版画的每一帧上都与原版相同。**35 份全部逐帧相同**：从第 1 帧到最后共 380,965 帧，原版画的 380,453 帧都在其中，所以网页的画面在这些帧上与原版相同。每份约 7–11 分钟（带读回，3 份同时跑时每份约 17–19 帧/秒），共 1 小时 57 分。这一批用的是带分支的第一版 `th175_fma`；改成直线代码后，`marisa-practice` 重跑 8,999 帧仍全部相同，两版在上面的 629 万组操作数上也都与 GPU 逐位相同。有了选择框之后，又经页面选 `th175-shaders.json` 跑了故事、练习、挑战各一份（`work/web-pic/page_bundle.sh`：`toutetu-story-normal`、`marisa-practice`、`kanako-challenge`），共 29,997 帧，全部与桌面宿主相同。
 
 ## 样本
 
@@ -216,4 +221,3 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 ## 下一步
 
 1. 移进启动器时按那边 `build.md` 的格式登记构建（上面"底层登记"）。
-2. 网页页面导入 DXVK 那份着色器的入口（现在只有 `run_web_oracle.mjs --shaders`），让已经用录制器生成过它的玩家在浏览器里也得到与原版相同的画面。

@@ -16,9 +16,8 @@ const {values: options} = parseArgs({options: {
   play: {type: 'string'},
   // --frame-hashes OUT: the host's "<frame> <hash>" picture hashes (tools/frame_hashes.py).
   'frame-hashes': {type: 'string'},
-  // --shaders MAP: shaders to use instead of the page's own translation, as the desktop
-  // host uses the original's (tools/dxvk_shaders.py writes cache.webgl.tsv: "<hash>\t<entry>\t
-  // <profile>\t<file>" for the WebGL 2 versions of the shaders DXVK made for the original).
+  // --shaders BUNDLE: the original's shaders in their WebGL 2 versions (th175-shaders.json
+  // from tools/dxvk_shaders.py build), chosen in the page's picker as a player does.
   shaders: {type: 'string'},
   // --capture-frames SPEC --capture-dir DIR: frame-NNNNNN.png of those rendered frames, as
   // the desktop host's options of the same name write them.
@@ -69,10 +68,6 @@ if (options['vspace-memory']) {
   }
   vspaceMemory = Buffer.concat(kept).toString('base64');
 }
-const shaders = options.shaders ? readFileSync(options.shaders, 'utf8').split('\n').filter(Boolean).map(row => {
-  const at = row.lastIndexOf('\t');
-  return [row.slice(0, at), readFileSync(row.slice(at + 1), 'utf8')];
-}) : [];
 const saves = {};
 for (const name of play ? [] : ['save.dat', 'system.dat']) {
   try {
@@ -118,7 +113,7 @@ try {
     }
     written += chunk.length;
   });
-  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory, play, frameHashes, shaders, capture}) => {
+  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory, play, frameHashes, capture}) => {
     let queue = Promise.resolve(), writeError;
     window.th175DrainTrace = async () => {
       await queue;
@@ -147,12 +142,6 @@ try {
         core.FS.mkdirTree('/oracle-captures');
         result.push('--capture-frames', capture, '--capture-dir', '/oracle-captures');
       }
-      if (shaders.length) {
-        core.FS.mkdirTree('/oracle-shaders');
-        shaders.forEach(([, text], i) => core.FS.writeFile(`/oracle-shaders/${i}.frag`, text));
-        core.FS.writeFile('/oracle-shaders.tsv', shaders.map(([key], i) => `${key}\t/oracle-shaders/${i}.frag\n`).join(''));
-        result.push('--shader-map', '/oracle-shaders.tsv');
-      }
       if (play) {
         // The page put --play in place of --frames; an explicit --frames cuts it short.
         if (!result.includes('--play')) throw Error('the page did not start the replay');
@@ -168,11 +157,12 @@ try {
       return result;
     };
   }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory, play: !!play,
-    frameHashes: !!options['frame-hashes'], shaders, capture: options['capture-frames'] ?? null});
+    frameHashes: !!options['frame-hashes'], capture: options['capture-frames'] ?? null});
   await page.goto(site.href);
   await page.locator('#packages').setInputFiles(
     ['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
   if (play) await page.locator('#replay').setInputFiles(play);
+  if (options.shaders) await page.locator('#shaders').setInputFiles(resolve(options.shaders));
   await page.locator('#start').click();
   progress = setInterval(() => {
     void page.evaluate(() => window.th175Module?.th175Status).then(state => {

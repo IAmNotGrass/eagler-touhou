@@ -33,13 +33,31 @@ export async function readIndex(file){
   }
   return entries;
 }
-export async function importPackages(files,{onBatch=()=>{},onProgress=()=>{},shaders=[]}={}){
+// The entries of the three packages as they are mounted: in a fixed order, later ones winning.
+async function mountedEntries(files){
   const selected=new Map();
   for(const file of files){const name=file.name.toLowerCase();if(!packageNames.includes(name)||selected.has(name))throw Error('请选择 game.exe、data.cga、data.cgb 各一份');selected.set(name,file);}
   if(selected.size!==3)throw Error('需要同时选择 game.exe、data.cga 和 data.cgb');
   const effective=new Map(),packages=[];
   // Mount order is fixed, independently of the order returned by the picker.
   for(const name of packageNames){const entries=await readIndex(selected.get(name));packages.push({name,entries:entries.length});for(const entry of entries)effective.set(entry.hash,entry);}
+  return {effective,packages};
+}
+const hex=buffer=>Array.from(new Uint8Array(buffer),b=>b.toString(16).padStart(2,'0')).join('');
+// The original's shaders made for WebGL 2 (th175-shaders.json from tools/dxvk_shaders.py,
+// notes/30) apply only to the .fx sources they were made from: why they do not apply to
+// these packages (the first source that is missing or differs), or null. Reads the indexes
+// and those few files only, so the page can refuse before it loads anything.
+export async function shaderSourceProblem(files,shaders){
+  const {effective}=await mountedEntries(files);
+  for(const shader of shaders){
+    const row=effective.get(shader.hash);if(!row)return '游戏里没有 '+shader.path;
+    if(hex(await crypto.subtle.digest('SHA-256',await block(row.file,row.offset,row.size)))!==shader.sourceSha256)return shader.path+' 与生成着色器时的不同';
+  }
+  return null;
+}
+export async function importPackages(files,{onBatch=()=>{},onProgress=()=>{},shaders=[]}={}){
+  const {effective,packages}=await mountedEntries(files);
   if(effective.has(pathHash('.block_filter')))throw Error('此原型尚未支持 .block_filter 删除规则');
   for(const hash of ['lib/script/boot.nut','data/script/main.nut'].map(pathHash))if(!effective.has(hash))throw Error('资源包缺少启动脚本');
   const totalBytes=Array.from(effective.values()).reduce((sum,row)=>sum+row.size,0);

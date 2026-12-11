@@ -23,22 +23,34 @@ Which dump belongs to which .fx comes from the order both sides create shaders
 stays in work/, like the extracted data.
 
   dxvk_shaders.py map ORIGINAL_PS_DIR HOST_LOG DUMP_DIR [OUT_DIR] [--builtins 4]
-  dxvk_shaders.py build [OUT_DIR] [--cache work/entry-probe/shaders/cache.tsv]
+  dxvk_shaders.py build [OUT_DIR] [--cache work/entry-probe/shaders/cache.tsv] [--extract work/extract]
 
 map pairs the original's pixel shaders (ps-NNN.dxbc from run_recorder.py --capture-draws,
 in creation order, after the composition module's own built-in ones) with the host's
 "SHADER linked" lines of a run of the same replay, and copies the SPIR-V DXVK made for each
 (fs.<DXBC checksum>.spv from DXVK_SHADER_DUMP_PATH) into OUT_DIR/spv. build converts them
 and writes OUT_DIR/cache.tsv, the host's shader map with those shaders replaced;
-run_entry_probe.py does this by itself when OUT_DIR/map.json exists.
+run_entry_probe.py does this by itself when OUT_DIR/map.json exists. build also writes
+OUT_DIR/th175-shaders.json for the web page (BUNDLE_SCHEMA below): the WebGL 2 version of
+each shader with the SHA-256 of the .fx it was made from, which the page checks against
+the player's game files before using it.
 """
-import argparse, json, re, subprocess, sys
+import argparse, hashlib, json, re, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CROSS = ROOT / 'work/vendor/spirv-cross/usr/bin/spirv-cross'
 HOST_VARYING = {1: ('vec4', 'input_color'), 2: ('vec2', 'input_texcord')}
 NFUNC = {79: 'min', 80: 'max'}
+BUNDLE_SCHEMA = 'th175/dxvk-shaders-webgl/1'
+
+
+def fnv(name):
+    """The host's key for a mounted file and a shader (entry_probe.cpp hash_path)."""
+    value = 0x811c9dc5
+    for byte in name.encode():
+        value = ((value ^ byte) * 0x1000193) & 0xffffffff
+    return f'{value:08x}'
 
 
 def convert(spv, extra=()):
@@ -189,12 +201,13 @@ def webgl(spv):
     return '\n'.join(out)
 
 
-def build(out, cache):
+def build(out, cache, extract=ROOT / 'work/extract'):
     """Convert the mapped shaders (only those whose SPIR-V or this tool changed) and write
-    out/cache.tsv: the host's map from cache with their entries pointing at the conversions."""
+    out/cache.tsv: the host's map from cache with their entries pointing at the conversions;
+    and out/th175-shaders.json, the browser's bundle of their WebGL 2 versions."""
     mapping = json.loads((out / 'map.json').read_text())
     tool = Path(__file__).stat().st_mtime
-    by_stem, missing = {}, []
+    by_stem, missing, fx_of = {}, [], {}
     for fx, checksum in mapping.items():
         spv = out / 'spv' / f'fs.{checksum}.spv'
         if not spv.exists():
@@ -206,6 +219,7 @@ def build(out, cache):
         if not web.exists() or web.stat().st_mtime < max(spv.stat().st_mtime, tool):
             web.write_text(webgl(spv))
         by_stem[fx[:-3] if fx.endswith('.fx') else fx] = str(target)
+        fx_of[str(target)] = fx
     merged, replaced = [], 0
     for row in cache.read_text().splitlines():
         key, frag = row.rsplit('\t', 1)
@@ -214,12 +228,36 @@ def build(out, cache):
                 frag = target; replaced += 1; break
         merged.append(f'{key}\t{frag}\n')
     (out / 'cache.tsv').write_text(''.join(merged))
-    # The browser's map: only the shaders DXVK made (the rest it translates itself), as
-    # their WebGL 2 versions (tools/run_web_oracle.mjs --shaders).
-    (out / 'cache.webgl.tsv').write_text(''.join(
-        f'{key}\t{frag[:-len(".dxvk.frag")]}.webgl.frag\n' for key, frag in (row.rstrip('\n').rsplit('\t', 1) for row in merged)
-        if frag.endswith('.dxvk.frag')))
+    write_bundle(out, merged, fx_of, extract)
     return out / 'cache.tsv', len(by_stem), replaced, missing
+
+
+def write_bundle(out, merged, fx_of, extract):
+    """out/th175-shaders.json: only the shaders DXVK made (the page translates the rest
+    itself), keyed as the host's shader map is, each with the SHA-256 of its .fx source as
+    the extraction has it; web/shell.mjs uses a shader only when the player's mounted .fx
+    has that hash. Derived from the game like the rest of out/, so it stays in work/."""
+    manifest_path = extract / 'manifest.json'
+    if not manifest_path.exists():
+        print(f'no {manifest_path}: the web bundle is not written', file=sys.stderr)
+        return
+    effective = json.loads(manifest_path.read_text())['effective']
+    shaders = []
+    for row in merged:
+        key, frag = row.rstrip('\n').rsplit('\t', 1)
+        if frag not in fx_of:
+            continue
+        fx = fx_of[frag]
+        h, entry, profile = key.split('\t')
+        if h != fnv(fx):
+            raise ValueError(f'{fx}: the shader map keys it as {h}, not {fnv(fx)}')
+        source = effective[h]
+        raw = (extract / source['package'] / source['file']).read_bytes()
+        web = Path(frag[:-len('.dxvk.frag')] + '.webgl.frag')
+        shaders.append(dict(path=fx, hash=h, entry=entry, profile=profile,
+                            sourceSha256=hashlib.sha256(raw).hexdigest(), glsl=web.read_text()))
+    bundle = dict(schema=BUNDLE_SCHEMA, shaders=sorted(shaders, key=lambda s: s['path']))
+    (out / 'th175-shaders.json').write_text(json.dumps(bundle, ensure_ascii=False, separators=(',', ':')) + '\n')
 
 
 def shader_map(ps_dir, host_log, dump, out, builtins):
@@ -254,9 +292,10 @@ def main():
     m.add_argument('out', type=Path, nargs='?', default=ROOT / 'work/dxvk-shaders'); m.add_argument('--builtins', type=int, default=4)
     b = sub.add_parser('build'); b.add_argument('out', type=Path, nargs='?', default=ROOT / 'work/dxvk-shaders')
     b.add_argument('--cache', type=Path, default=ROOT / 'work/entry-probe/shaders/cache.tsv')
+    b.add_argument('--extract', type=Path, default=ROOT / 'work/extract')
     a = ap.parse_args()
     if a.cmd == 'build':
-        path, made, replaced, missing = build(a.out, a.cache)
+        path, made, replaced, missing = build(a.out, a.cache, a.extract)
         print(f'{made} shaders from DXVK, {replaced} map entries replaced, missing SPIR-V: {missing}; {path}')
     else:
         shader_map(a.ps_dir, a.host_log, a.dump, a.out, a.builtins)

@@ -9,7 +9,7 @@
 </style>
 <main>
 <header><h1>東方剛欲異聞 · Web 原型</h1><button id="start">打开标题</button><span id="status" role="status">使用本机准备的游戏资源</span></header>
-<section id="import"><label for="packages">导入原版文件：</label> <input id="packages" type="file" multiple accept=".exe,.cga,.cgb"><p>选择 game.exe、data.cga、data.cgb。文件在本机浏览器内读取。</p><label for="replay">播放录像（可选）：</label> <input id="replay" type="file" accept=".th175r"><p>录像 mod 录的 .th175r，只在录制时的同一版游戏上播放；不选就进入标题。</p></section>
+<section id="import"><label for="packages">导入原版文件：</label> <input id="packages" type="file" multiple accept=".exe,.cga,.cgb"><p>选择 game.exe、data.cga、data.cgb。文件在本机浏览器内读取。</p><label for="replay">播放录像（可选）：</label> <input id="replay" type="file" accept=".th175r"><p>录像 mod 录的 .th175r，只在录制时的同一版游戏上播放；不选就进入标题。</p><label for="shaders">原版着色器（可选）：</label> <input id="shaders" type="file" accept=".json"><p>录制器为这份游戏生成的 th175-shaders.json（tools/dxvk_shaders.py）。选了画面与原版逐帧相同；不选由页面自己翻译着色器。</p></section>
 <canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="游戏画面"></canvas>
 <footer>点击画面后使用游戏按键。</footer>
 </main>

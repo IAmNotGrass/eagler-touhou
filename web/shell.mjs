@@ -39,19 +39,52 @@ function versionProblem(replay,game){
   }
   return null;
 }
-async function describeSelectedPackages(files){
+// One request to the package worker, answered by a message of type `done`.
+async function askPackageWorker(message,done){
   const worker=new Worker(new URL('./package-worker.mjs',import.meta.url),{type:'module'});
   try{
     return await new Promise((resolve,reject)=>{
       worker.onerror=event=>reject(Error(event.message||'版本核对 Worker 失败'));
       worker.onmessage=({data})=>{
         if(data.type==='progress')status.textContent='核对游戏版本 '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
-        else if(data.type==='described')resolve(data.files);
+        else if(data.type===done)resolve(data);
         else if(data.type==='error')reject(Error(data.error));
       };
-      worker.postMessage({type:'describe',files:Array.from(files)});
+      worker.postMessage(message);
     });
   }finally{worker.terminate();}
+}
+const describeSelectedPackages=async files=>(await askPackageWorker({type:'describe',files:Array.from(files)},'described')).files;
+// The original's pixel shaders as DXVK made them, in their WebGL 2 versions
+// (th175-shaders.json from tools/dxvk_shaders.py, notes/30 "网页的画面"): with them the
+// pictures are the original's frame by frame. Each is keyed as the host's shader map is and
+// names the SHA-256 of the .fx it was made from; it is used only on that .fx.
+const bundleSchema='th175/dxvk-shaders-webgl/1';
+function readShaderBundle(text){
+  let bundle;try{bundle=JSON.parse(text);}catch{throw Error('原版着色器文件不是 JSON');}
+  const plain=value=>typeof value==='string'&&value.length>0&&value.length<256&&!/[\t\n\r]/.test(value);
+  if(bundle?.schema!==bundleSchema||!Array.isArray(bundle.shaders)||!bundle.shaders.length||bundle.shaders.length>256)throw Error('原版着色器文件格式不对（要 '+bundleSchema+'）');
+  for(const shader of bundle.shaders){
+    if(!plain(shader?.path)||!/^[a-f0-9]{8}$/.test(shader.hash)||!plain(shader.entry)||!plain(shader.profile)||!/^[a-f0-9]{64}$/.test(shader.sourceSha256)
+      ||typeof shader.glsl!=='string'||!shader.glsl.startsWith('#version 300 es\n')||shader.glsl.length>1<<20)throw Error('原版着色器文件格式不对：'+(plain(shader?.path)?shader.path:'条目无效'));
+  }
+  return bundle.shaders;
+}
+// The same check on prepared local assets, which are already in the file system.
+async function mountedShaderProblem(shaders){
+  for(const shader of shaders){
+    let bytes;try{bytes=core.FS.readFile('/assets/'+shader.hash);}catch{return '游戏里没有 '+shader.path;}
+    const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
+    if(digest!==shader.sourceSha256)return shader.path+' 与生成着色器时的不同';
+  }
+  return null;
+}
+// Into the file system and a second --shader-map, whose rows replace the page's own translations.
+function installShaders(shaders,args){
+  core.FS.mkdirTree('/original-shaders');
+  shaders.forEach((shader,i)=>core.FS.writeFile('/original-shaders/'+i+'.frag',shader.glsl));
+  core.FS.writeFile('/original-shaders.tsv',shaders.map((shader,i)=>`${shader.hash}\t${shader.entry}\t${shader.profile}\t/original-shaders/${i}.frag\n`).join(''));
+  args.push('--shader-map','/original-shaders.tsv');
 }
 const sync=populate=>new Promise((resolve,reject)=>core.FS.syncfs(populate,error=>error?reject(error):resolve()));
 async function loadAssets(){
@@ -92,20 +125,30 @@ async function loadSelectedPackages(files){
   console.log('LOCAL_PACKAGE_IMPORT '+JSON.stringify(core.th175Import));
   status.textContent='正在准备图形编译器…';await prepareShaderRuntime(core);
 }
-const picker=document.querySelector('#packages'),replayPicker=document.querySelector('#replay');
+const picker=document.querySelector('#packages'),replayPicker=document.querySelector('#replay'),shaderPicker=document.querySelector('#shaders');
+const pickers=[picker,replayPicker,shaderPicker];
+let shaderNote='';
 const configuration=await (await fetch('./runtime-config.json')).json();
 if(!configuration.localAssets){status.textContent='请选择三个原版文件';button.disabled=true;}
 const chosen=()=>{
   const replay=replayPicker.files.length>0;button.textContent=replay?'播放录像':'打开标题';
   button.disabled=!configuration.localAssets&&picker.files.length!==3;
-  status.textContent=(picker.files.length?'已选择 '+picker.files.length+' 个原版文件':'使用本机准备的游戏资源')+(replay?'，录像 '+replayPicker.files[0].name:'')+(button.disabled?'':'，点击'+button.textContent+'开始');
+  status.textContent=(picker.files.length?'已选择 '+picker.files.length+' 个原版文件':'使用本机准备的游戏资源')+(replay?'，录像 '+replayPicker.files[0].name:'')+(shaderPicker.files.length?'，原版着色器':'')+(button.disabled?'':'，点击'+button.textContent+'开始');
 };
-picker.addEventListener('change',chosen);replayPicker.addEventListener('change',chosen);
+for(const element of pickers)element.addEventListener('change',chosen);
 button.addEventListener('click',async()=>{
-  if(loading || core)return;loading=true;button.disabled=true;picker.disabled=true;replayPicker.disabled=true;
+  if(loading || core)return;loading=true;button.disabled=true;for(const element of pickers)element.disabled=true;
   try{
     const audioContext=new AudioContext({sampleRate:48000});await audioContext.resume();
-    let replayBytes=null;
+    let replayBytes=null,shaders=null;
+    if(shaderPicker.files.length){
+      shaders=readShaderBundle(await shaderPicker.files[0].text());
+      if(picker.files.length){
+        status.textContent='核对原版着色器…';
+        const {problem}=await askPackageWorker({type:'check-shaders',files:Array.from(picker.files),shaders:shaders.map(({path,hash,sourceSha256})=>({path,hash,sourceSha256}))},'checked-shaders');
+        if(problem)throw Error('原版着色器不能用在这份游戏上：'+problem);
+      }
+    }
     if(replayPicker.files.length){
       replayBytes=new Uint8Array(await replayPicker.files[0].arrayBuffer());playing=readReplay(replayBytes);
       // Prepared local assets carry the game files they were extracted from (build_web_probe.py).
@@ -123,6 +166,12 @@ button.addEventListener('click',async()=>{
     if(!configureOracle){core.FS.mount(core.IDBFS,{},'/userdata');await sync(true);}
     if(picker.files.length)await loadSelectedPackages(picker.files);else await loadAssets();status.textContent='正在启动…';canvas.focus();
     const args=['/mount.tsv','lib/script/boot.nut','--sdl','--invoke-main','--show-window','--frames','4294967295','--shader-map','/shaders.tsv','--user-data','/userdata'];
+    if(shaders){
+      const problem=picker.files.length?null:await mountedShaderProblem(shaders);
+      if(problem)throw Error('原版着色器不能用在这份游戏上：'+problem);
+      installShaders(shaders,args);shaderNote='（原版着色器 '+shaders.length+' 个）';
+      console.log('ORIGINAL_SHADERS '+shaders.length);
+    }
     // --play runs to the replay's last frame; its starting saves go to /userdata/playback,
     // never over the player's own (entry_probe.cpp).
     if(replayBytes){core.FS.writeFile('/replay.th175r',replayBytes);args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
@@ -132,7 +181,7 @@ button.addEventListener('click',async()=>{
   }catch(error){
     console.error(error);status.textContent='启动失败：'+error.message;
     // Refused before the game started (a replay of another version): choose again.
-    if(!core){playing=null;button.disabled=false;picker.disabled=false;replayPicker.disabled=false;}
+    if(!core){playing=null;button.disabled=false;for(const element of pickers)element.disabled=false;}
     else{failed=true;button.textContent='请刷新后重试';}
   }
   finally{loading=false;}
@@ -143,8 +192,8 @@ setInterval(async()=>{
   if(!core || loading || failed)return;
   const state=core.th175Status;
   if(state?.phase==='failed')status.textContent='运行停止：'+state.error;
-  else if(playing)status.textContent=state?.phase==='stopped'?'录像播放完毕（'+state.frames+' 帧）':'正在播放录像 '+(state?.frames||0)+' / '+playing.frames+' 帧';
-  else if(state?.phase==='running')status.textContent=state.frames<1500?'正在播放启动画面…':'游戏运行中';
+  else if(playing)status.textContent=(state?.phase==='stopped'?'录像播放完毕（'+state.frames+' 帧）':'正在播放录像 '+(state?.frames||0)+' / '+playing.frames+' 帧')+shaderNote;
+  else if(state?.phase==='running')status.textContent=(state.frames<1500?'正在播放启动画面…':'游戏运行中')+shaderNote;
   if(!configureOracle && core.th175SaveDirty && !saving){saving=true;core.th175SaveDirty=false;try{await sync(false);}catch(error){core.th175SaveDirty=true;console.error('SAVE_SYNC_ERROR',error);}finally{saving=false;}}
 },250);
 

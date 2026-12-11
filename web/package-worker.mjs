@@ -1,9 +1,14 @@
-import {describeGameFiles,importPackages} from './packages.mjs';
+import {describeGameFiles,importPackages,shaderSourceProblem} from './packages.mjs';
 let acknowledge;
 self.onmessage=async({data})=>{
   if(data.type==='ack'){acknowledge?.();return;}
   if(data.type==='describe'){
     try{postMessage({type:'described',files:await describeGameFiles(data.files,progress=>postMessage({type:'progress',...progress}))});}
+    catch(error){postMessage({type:'error',error:error.message});}
+    return;
+  }
+  if(data.type==='check-shaders'){
+    try{postMessage({type:'checked-shaders',problem:await shaderSourceProblem(data.files,data.shaders)});}
     catch(error){postMessage({type:'error',error:error.message});}
     return;
   }
