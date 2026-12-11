@@ -11,19 +11,36 @@ const {values: options} = parseArgs({options: {
   out: {type: 'string'}, frames: {type: 'string'}, browser: {type: 'string'},
   playwright: {type: 'string'}, timeout: {type: 'string', default: '3600'}, 'script-only': {type: 'boolean'},
   'no-liquid-streams': {type: 'boolean'}, 'vspace-memory': {type: 'string'},
+  // --play REPLAY.th175r: chosen in the page's replay picker, as a player does; it brings
+  // its own keys, saves, streams and frame count (no --input, --saves, --frames).
+  play: {type: 'string'},
 }});
-for (const key of ['game', 'input', 'saves', 'out', 'frames']) {
+const play = options.play ? resolve(options.play) : null;
+for (const key of play ? ['game', 'out'] : ['game', 'input', 'saves', 'out', 'frames']) {
   if (!options[key]) throw Error(`--${key} is required`);
 }
-const frames = Number(options.frames), timeout = Number(options.timeout) * 1000;
-if (!Number.isSafeInteger(frames) || frames < 1 || frames > 0xffffffff) throw Error('invalid --frames');
+if (play && (options.input || options.saves || options['vspace-memory'] || options['no-liquid-streams'])) {
+  throw Error('--play brings its own keys, saves and vspace bounds');
+}
+const frames = play && !options.frames ? null : Number(options.frames), timeout = Number(options.timeout) * 1000;
+if (frames !== null && (!Number.isSafeInteger(frames) || frames < 1 || frames > 0xffffffff)) throw Error('invalid --frames');
+// The frame count a --play run ends at: --frames, else the replay's INFO.
+let expected = frames;
+if (play && expected === null) {
+  const replay = readFileSync(play);
+  if (replay.subarray(0, 8).toString('latin1') !== 'TH175RPL') throw Error('--play is not a th175 replay');
+  for (let at = 12; at + 8 <= replay.length; at += 8 + replay.readUInt32LE(at + 4)) {
+    if (replay.subarray(at, at + 4).toString('latin1') === 'INFO') expected = replay.readUInt32LE(at + 16);
+  }
+  if (!expected) throw Error('--play replay has no frame count');
+}
 if (!Number.isSafeInteger(timeout) || timeout < 1) throw Error('invalid --timeout');
 const site = new URL(options.url);
 if (site.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(site.hostname)) {
   throw Error('--url must point to a local HTTP server');
 }
 const liquidStreams = !options['no-liquid-streams'];
-let input = readFileSync(options.input, 'utf8');
+let input = play ? '' : readFileSync(options.input, 'utf8');
 let removedLiquidResults = 0;
 if (!liquidStreams) {
   input = input.replace(/^[ \t]*S[ \t]+_liquid_[^\r\n]*(?:\r?\n|$)/gm, () => {
@@ -44,7 +61,7 @@ if (options['vspace-memory']) {
   vspaceMemory = Buffer.concat(kept).toString('base64');
 }
 const saves = {};
-for (const name of ['save.dat', 'system.dat']) {
+for (const name of play ? [] : ['save.dat', 'system.dat']) {
   try {
     saves[name] = readFileSync(join(options.saves, name)).toString('base64');
   } catch (error) {
@@ -88,7 +105,7 @@ try {
     }
     written += chunk.length;
   });
-  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory}) => {
+  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory, play}) => {
     let queue = Promise.resolve(), writeError;
     window.th175DrainTrace = async () => {
       await queue;
@@ -98,7 +115,7 @@ try {
       for (const [name, data] of Object.entries(saves)) {
         core.FS.writeFile('/userdata/' + name, Uint8Array.from(atob(data), ch => ch.charCodeAt(0)));
       }
-      core.FS.writeFile('/oracle-input.txt', input);
+      if (!play) core.FS.writeFile('/oracle-input.txt', input);
       if (vspaceMemory) core.FS.writeFile('/oracle-vspace.bin', Uint8Array.from(atob(vspaceMemory), ch => ch.charCodeAt(0)));
       const device = core.FS.makedev(80, 0);
       core.FS.registerDevice(device, {write(_stream, bytes, offset, length) {
@@ -112,6 +129,13 @@ try {
       }});
       core.FS.mkdev('/oracle-trace.bin', 0o666, device);
       const result = [...args];
+      if (play) {
+        // The page put --play in place of --frames; an explicit --frames cuts it short.
+        if (!result.includes('--play')) throw Error('the page did not start the replay');
+        if (frames !== null) result.push('--frames', String(frames));
+        result.push('--trace', '/oracle-trace.bin');
+        return result;
+      }
       result[result.indexOf('--frames') + 1] = String(frames);
       result.push('--startup', '--replay', '/oracle-input.txt', '--trace', '/oracle-trace.bin');
       if (scriptOnly) result.push('--oracle-script-only');
@@ -119,14 +143,15 @@ try {
       if (vspaceMemory) result.push('--vspace-memory', '/oracle-vspace.bin');
       return result;
     };
-  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory});
+  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory, play: !!play});
   await page.goto(site.href);
   await page.locator('#packages').setInputFiles(
     ['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
+  if (play) await page.locator('#replay').setInputFiles(play);
   await page.locator('#start').click();
   progress = setInterval(() => {
     void page.evaluate(() => window.th175Module?.th175Status).then(state => {
-      if (state?.phase === 'running') console.log(`BROWSER_REPLAY frames=${state.frames}/${frames} wasm_heap_mib=${state.wasmHeapMiB}`);
+      if (state?.phase === 'running') console.log(`BROWSER_REPLAY frames=${state.frames}/${expected} wasm_heap_mib=${state.wasmHeapMiB}`);
     }).catch(() => {});
   }, 30000);
   try {
@@ -148,7 +173,7 @@ try {
   if (!magic.equals(Buffer.from('TH175REC'))) throw Error(`trace did not start: ${JSON.stringify(state)}`);
   console.log(JSON.stringify({out, written, scriptOnly: options['script-only'] ?? false,
     liquidStreams, removedLiquidResults, ...state}));
-  if (state.phase !== 'stopped' || state.frames !== frames) process.exitCode = 1;
+  if (state.phase !== 'stopped' || state.frames !== expected) process.exitCode = 1;
 } finally {
   clearInterval(progress);
   await browser.close();

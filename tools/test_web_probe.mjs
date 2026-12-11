@@ -42,7 +42,9 @@ try{
   if(!report.webgl2 || report.audio!=='running' || report.status.vmstate!==2 || report.saveBytes<=0)throw Error('Browser title acceptance failed');
   await page.locator('canvas').screenshot({path:resolve(output,'title.png')});
   await page.screenshot({path:resolve(output,'title-page.png')});
-  report.audioRms=await page.evaluate(async()=>{const m=window.th175Module,node=m.SDL3.audio_playback.scriptProcessorNode,analyser=m.SDL3.audioContext.createAnalyser();node.connect(analyser);let peak=0;const data=new Float32Array(analyser.fftSize);try{for(let i=0;i<8;i++){await new Promise(r=>setTimeout(r,50));analyser.getFloatTimeDomainData(data);peak=Math.max(peak,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length));}}finally{node.disconnect(analyser);}return peak;});
+  // SDL's ScriptProcessorNode output, read in its own callback: an AnalyserNode hung off it
+  // without a path to the destination is never pulled by Chrome and reads silence.
+  report.audioRms=await page.evaluate(async()=>{const node=window.th175Module.SDL3.audio_playback.scriptProcessorNode,sdl=node.onaudioprocess;let peak=0;node.onaudioprocess=event=>{sdl.call(node,event);for(let c=0;c<event.outputBuffer.numberOfChannels;c++){const data=event.outputBuffer.getChannelData(c);peak=Math.max(peak,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length));}};try{await new Promise(r=>setTimeout(r,400));}finally{node.onaudioprocess=sdl;}return peak;});
   if(!(report.audioRms>0.00001))throw Error('Title BGM produced no audio samples');
   const before=report.status.frames;await page.locator('canvas').click();await page.keyboard.down('z');await page.waitForTimeout(90);await page.keyboard.up('z');await page.waitForTimeout(700);
   report.afterInput=await page.evaluate(()=>window.th175Module.th175Status);

@@ -6,7 +6,7 @@
 | --- | --- |
 | SDL3 + GLES 3 | 已符合（第 06、15 篇，下面"底层登记"） |
 | 列全验收项 | 已列（下面"验收项"） |
-| 正常入口直接播放原始 Replay | 宿主 `run_entry_probe.py --play`、原版 `th175rec.exe` 都直接读 `.th175r`（下面"直接播放"）；网页版的页面还不能选录像文件 |
+| 正常入口直接播放原始 Replay | 宿主 `run_entry_probe.py --play`、原版 `th175rec.exe` 都直接读 `.th175r`；网页版的页面能选录像文件播放（下面"直接播放"） |
 | 逻辑逐帧一致 | 现有 28 份录像全部逐条一致（第 22 篇）；`--play` 直接播放 11 份 Windows 原版录像也逐条一致；35 份验收样本逐条一致 |
 | 画面逐帧一致 | 13 份回归录像逐帧相同（第 28 篇第二十轮）；35 份验收样本逐帧相同（下面"验收结果"） |
 | 每项 5 份未见 Replay | 通过：35 份登记样本在冻结的候选 `fcc49e2` 上一次全部通过，逻辑和画面都逐帧一致（2026-12-11，下面"验收结果"）。这批样本已经用过 |
@@ -52,7 +52,11 @@ eagler-touhou `build.md` 里的 BUILD-01…06 是它自己仓库的工具链（`
 - **原版**：`th175rec.exe 录像.th175r`（Linux 下 `run_recorder.py --play`）。对照时另加 `--liquid-frame-sync`（autoplay 交来的录像都是开着它录的，不带液体结果流）和下面的 `--render-sync --frame-hashes`。
 - **宿主**：`python3 -I tools/run_entry_probe.py --play 录像.th175r`（`--batch` 不弹窗口、不按 60 Hz 等待，`--trace`、`--frame-hashes` 照常可加）。`tools/probe_replay.hpp` 读录像：先核对 `game.exe`、`data.cga`、`data.cgb` 的大小和 SHA-256 与本机游戏目录一致（启动器在 Python 里核对，哈希按大小和修改时间缓存在 `work/game-hashes.json`），再按 th175rec.exe 回放时的规则送回按键（`KEYS`、`KRAW`）、手柄（`PADS`）、DirectInput（`DINP`）和结果流（`STRM`；液体结果流在录像里有就送回，没有就由宿主的求解器回答，与原版开 `--liquid-frame-sync` 时相同），起始存档写到 `<user-data>/playback/`，`VBND` 的实体边界交给 vspace（与 `--vspace-memory` 相同）。只有哈希没有内嵌存档的录像、固定规则少于 0x3F 的录像拒绝播放。宿主不核对 `SYNC`：同步哈希按原版原生函数的模块地址编号，宿主没有这张表；逻辑一致改由完整 trace 逐条比较。
 
+- **网页**（2026-12-11）：页面在导入原版文件下面有"播放录像（可选）"，选一个 `.th175r`，按钮就从"打开标题"变成"播放录像"。播放前页面读录像的 `INFO`（帧数）和 `GAME`，像 th175rec.exe 那样核对 `game.exe`、`data.cga`、`data.cgb` 的大小和 SHA-256：选了原版文件的，在 worker 里按 8 MiB 一块算 SHA-256（`web/packages.mjs` 的 `Sha256`、`describeGameFiles`，不把 305 MB 的 data.cga 一次读进内存，三个文件约 5 秒）；用本机准备资源的构建，`build_web_probe.py` 在 `runtime-config.json` 里记下 `--game-dir` 里这三个文件的大小和哈希。不一致就在加载任何东西之前拒绝，说明是哪个文件，两个选择框仍可用、可以重选。核对通过后把录像写进浏览器的文件系统，以 `--play /replay.th175r` 代替 `--frames` 启动（播到录像的最后一帧）；宿主的其余检查（校验和、内嵌存档等）不通过时，页面显示宿主的 `REPLAY_ERROR`。起始存档写到 `/userdata/playback/`，不碰玩家自己的存档。播放中状态栏显示"正在播放录像 N / 总帧数"，播完显示"录像播放完毕"。
+
 验证（`work/autoplay-in/play_all.sh`）：11 份 Windows 原版录像用 `--play` 直接播放，与各自的原版基准 trace 严格比较全部一致，条数与原来转换成按键脚本的回放相同（饕餮第 8 关 40,478,200 条……饕餮最远 184,098,488 条），包括不带 `VBND` 的芙兰 Easy。损坏的、版本不同的、内嵌存档被改的、只有存档哈希的录像都在启动前拒绝。
+
+网页验证（2026-12-11，`work/web-play/run_all.sh`）：35 份验收样本逐份由 `run_web_oracle.mjs --play` 在无头 Chromium 里经页面的选择框播放（选三个原版文件和录像、点"播放录像"，带 trace），和桌面宿主 `--play --trace` 的 trace 逐字节比较，**35 份全部相同**（共 381,000 帧、8,795,817,458 字节；桌面宿主在验收里与原版逐条一致，所以网页版也与原版一致）。每份约 4 分钟（导入十几秒，之后按 60 Hz 播放），3 份同时跑共 62 分钟。`tools/test_web_replay.mjs` 检查页面本身：录像记的 data.cga 哈希改一个字节的被拒绝、游戏没有启动、选择框仍可用；改一个按键字节的报 "checksum mismatch (damaged file)"，状态栏不会被之后的刷新盖掉；正常的录像开始播放、状态栏显示进度。画面没有在网页上比：网页的帧循环（`browser_frame`）还不写逐帧哈希，网页版的着色器也仍是自己的翻译（WebGL 2 没有 `precise` 和 `fma`，第 28 篇第十七轮），预计有 ±1 的帧。
 
 ## 逐帧画面
 
@@ -196,5 +200,5 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 
 ## 下一步
 
-1. 网页版的页面加选择 `.th175r` 的入口（C++ 已经能读），并在浏览器里跑一遍这批样本的逻辑和画面。
+1. 网页的画面：浏览器的帧循环写逐帧哈希，和原版比较；着色器在 WebGL 2 上怎么做到与 DXVK 那份逐位相同（没有 `precise`、`fma`）。
 2. 移进启动器时按那边 `build.md` 的格式登记构建（上面"底层登记"）。

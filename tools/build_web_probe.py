@@ -72,6 +72,8 @@ def main():
     p.add_argument('--work',type=Path,default=project/'work/web-probe')
     p.add_argument('--assets',choices=('title','all','none'),default='title')
     p.add_argument('--trace-log',type=Path,default=project/'work/entry-probe/title-window-final.log')
+    p.add_argument('--game-dir',type=Path,default=Path.home()/'.local/share/Steam/steamapps/common/th175',
+        help='with prepared assets: the game the extraction came from; the page checks replays against its files')
     args=p.parse_args();sdk=args.sdk.resolve();output=args.work.resolve();output.mkdir(parents=True,exist_ok=True)
     compiler=sdk/'upstream/emscripten/em++.py';config=sdk/'.emscripten'
     if not compiler.is_file() or not config.is_file():p.error('Install and activate Emscripten in --sdk first')
@@ -111,7 +113,17 @@ def main():
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
     for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs'):shutil.copyfile(project/'web'/name,output/name)
-    (output/'runtime-config.json').write_text(json.dumps(dict(localAssets=args.assets!='none'))+'\n')
+    config=dict(localAssets=args.assets!='none')
+    if config['localAssets']:
+        # A replay names the game files it was recorded with (size, SHA-256); with prepared
+        # assets the page has no package files to hash, so it checks against these.
+        config['game']=[]
+        for name in ('game.exe','data.cga','data.cgb'):
+            digest=hashlib.sha256()
+            with open(args.game_dir/name,'rb') as f:
+                for block in iter(lambda:f.read(1<<20),b''):digest.update(block)
+            config['game'].append(dict(name=name,size=(args.game_dir/name).stat().st_size,sha256=digest.hexdigest()))
+    (output/'runtime-config.json').write_text(json.dumps(config)+'\n')
     sys.path.insert(0,str(project/'tools'))
     from build_web_shaders import build as build_shaders
     build_shaders(project,sdk,output)

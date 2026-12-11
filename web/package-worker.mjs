@@ -1,7 +1,12 @@
-import {importPackages} from './packages.mjs';
+import {describeGameFiles,importPackages} from './packages.mjs';
 let acknowledge;
 self.onmessage=async({data})=>{
   if(data.type==='ack'){acknowledge?.();return;}
+  if(data.type==='describe'){
+    try{postMessage({type:'described',files:await describeGameFiles(data.files,progress=>postMessage({type:'progress',...progress}))});}
+    catch(error){postMessage({type:'error',error:error.message});}
+    return;
+  }
   if(data.type!=='import')return;
   try{
     const result=await importPackages(data.files,{
