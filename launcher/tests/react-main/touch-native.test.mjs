@@ -129,3 +129,25 @@ test('Player close completes when an embedded host retires fullscreen without an
   await closing; assert.equal(closed, true);
   await f.native.dispose();
 });
+
+test('a fullscreen request an embedded host never settles does not hold the Player, and a late grant is kept', {timeout: 1000}, async () => {
+  const document = {documentElement: {}, fullscreenElement: null};
+  const native = createTouchNativePorts({document, screen: {}, mobile: false, translate: key => key, fullscreenRequestWait: 50});
+  let grant;
+  const player = {requestFullscreen: () => new Promise(resolve => {grant = resolve;})};
+  assert.equal(await native.enterFullscreen(player), false);
+  assert.equal(native.isFullscreen(), false);
+  document.fullscreenElement = player; grant(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(native.isFullscreen(), true);
+  let exits = 0; document.exitFullscreen = async () => {exits++; document.fullscreenElement = null;};
+  await native.exitFullscreen(); assert.equal(exits, 1, 'the late grant is owned and released');
+  await native.dispose();
+});
+
+test('a pending request settles as soon as the native state reaches the Player', {timeout: 1000}, async () => {
+  const document = {documentElement: {}, fullscreenElement: null};
+  const native = createTouchNativePorts({document, screen: {}, mobile: false, translate: key => key, fullscreenRequestWait: 60_000});
+  const player = {requestFullscreen: () => {setTimeout(() => {document.fullscreenElement = player;}, 10); return new Promise(() => {});}};
+  assert.equal(await native.enterFullscreen(player), true);
+  await native.dispose();
+});

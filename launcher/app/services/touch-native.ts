@@ -28,11 +28,13 @@ export function playbackFullscreenOrientation(userAgent: string): TouchLayoutOri
 
 /** The document host supplies native objects after hydration. This adapter
  * owns only fullscreen it acquired for its editor, never history or keyboard. */
-export function createTouchNativePorts({document: documentLike, screen: screenLike, mobile, translate}: {
+export function createTouchNativePorts({document: documentLike, screen: screenLike, mobile, translate, fullscreenRequestWait = 1500}: {
   document: FullscreenDocument;
   screen: TouchNativeScreen;
   mobile: boolean;
   translate: Translate;
+  /** Milliseconds a fullscreen request may stay pending before the caller goes on. */
+  fullscreenRequestWait?: number;
 }): TouchNativeController {
   let target: FullscreenElement | null = null, owned: FullscreenElement | null = null;
   let unsupported = false, checked = false, pendingOrientation = false, disposed = false;
@@ -81,6 +83,25 @@ export function createTouchNativePorts({document: documentLike, screen: screenLi
     owned = null;
     if (isFullscreen()) await exitBrowserFullscreen();
   }
+  // Embedded browser hosts can leave a request pending forever (an Electron browser pane does,
+  // neither granting nor refusing it). Fullscreen is presentation: the request settles on its
+  // promise, on the native state reaching the element, or after a short wait, and a later
+  // grant is still recorded.
+  async function requestBrowserFullscreen(element: FullscreenElement) {
+    const request = element.requestFullscreen({navigationUI: 'hide'});
+    void Promise.resolve(request).then(() => {if (!disposed && current() === element) owned = element;}, () => {});
+    let resolveGranted!: () => void;
+    const granted = new Promise<void>(resolve => {resolveGranted = resolve;});
+    const changed = () => {if (current() === element) resolveGranted();};
+    documentLike.addEventListener?.('fullscreenchange', changed);
+    const observation = globalThis.setInterval(changed, 100);
+    const timer = globalThis.setTimeout(resolveGranted, fullscreenRequestWait);
+    try {await Promise.race([request, granted]);}
+    finally {
+      globalThis.clearInterval(observation); globalThis.clearTimeout(timer);
+      documentLike.removeEventListener?.('fullscreenchange', changed);
+    }
+  }
   async function enterFullscreen(element: HTMLElement, orientation?: TouchLayoutOrientation): Promise<boolean> {
     if (disposed) throw new Error(translate('fullscreen.unsupported'));
     target = element as FullscreenElement;
@@ -92,7 +113,7 @@ export function createTouchNativePorts({document: documentLike, screen: screenLi
     if (lockOnEnter) pendingOrientation = true;
     entering = (async () => {
       if (current()) await exitBrowserFullscreen();
-      if (typeof requestTarget.requestFullscreen === 'function') await requestTarget.requestFullscreen({navigationUI: 'hide'});
+      if (typeof requestTarget.requestFullscreen === 'function') await requestBrowserFullscreen(requestTarget);
       else if (typeof requestTarget.webkitRequestFullscreen === 'function') requestTarget.webkitRequestFullscreen();
       else throw new Error(translate('fullscreen.unsupported'));
       if (current() === requestTarget) owned = requestTarget;
