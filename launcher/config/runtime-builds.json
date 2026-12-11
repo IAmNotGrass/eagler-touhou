@@ -732,6 +732,26 @@
           "cache": {}
         }
       }
+    },
+    "th175": {
+      "builder": "prebuilt",
+      "sourceBuild": {
+        "kind": "node",
+        "build": [
+          "tools/build-eagler.mjs"
+        ],
+        "commonMarker": "browser/directory-keyboard.mjs"
+      },
+      "workspaceRepository": "th175",
+      "variants": {
+        "normal": {
+          "features": {
+            "thcrap": false,
+            "thprac": false
+          },
+          "cache": {}
+        }
+      }
     }
   }
 }

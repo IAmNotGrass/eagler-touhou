@@ -7,7 +7,7 @@ import {TH13_DATA_LAYOUT, TH13_DATA_MAGIC, TH13_DATA_SCHEMA, TH13_MUSIC_FILES, t
 import {th075ResourcePackage} from '../../package/th075-resources.mjs';
 
 const MiB = 1024 * 1024;
-const supported = new Set(['th06', 'th07', 'th075', 'th08', 'th09', 'th10', 'th11', 'th12', 'th128', 'th13', 'th14', 'th143', 'th15', 'th16', 'th17', 'th19', 'th20']);
+const supported = new Set(['th06', 'th07', 'th075', 'th08', 'th09', 'th10', 'th11', 'th12', 'th128', 'th13', 'th14', 'th143', 'th15', 'th16', 'th17', 'th175', 'th19', 'th20']);
 const encoder = new TextEncoder();
 
 export function supportsRetailImport(game) {
@@ -23,7 +23,7 @@ export function retailFontTargets(game) {
 
 export function retailRequiredFiles(game) {
   if (!supportsRetailImport(game)) return [];
-  return game === 'th06' || game === 'th075' ? PRODUCT_CONTENT[game].original.files : [`${game}.dat`];
+  return game === 'th06' || game === 'th075' || game === 'th175' ? PRODUCT_CONTENT[game].original.files : [`${game}.dat`];
 }
 export function retailSupplementalTargets(game) {
   return (PRODUCT_CONTENT[game]?.original.optionalFiles??[]).map(name=>'/'+name);
@@ -36,6 +36,8 @@ export function retailArchiveLimits(game) {
   for (const target of retailSupplementalTargets(game)) limits[target.slice(1)] = 2 * MiB;
   if (game === 'th075') {
     limits['th075.dat'] = 800 * MiB; limits['th075b.dat'] = 192 * MiB; limits['th075bgm.dat'] = 512 * MiB;
+  } else if (game === 'th175') {
+    limits['data.cga'] = 512 * MiB; limits['data.cgb'] = 256 * MiB; limits['game.exe'] = 64 * MiB;
   } else if (game === 'th06') {
     for (const suffix of ['cm', 'ed', 'in', 'md', 'st', 'tl']) limits['th06_' + suffix + '.dat'] = datLimit;
   } else {
@@ -59,7 +61,8 @@ function indexSources(files, game) {
     const slash = path.lastIndexOf('/');
     const name = path.slice(slash + 1);
     if (!/\.(?:dat|wav|ogg|ttc|otf)$/.test(name) && !retailSupplementalTargets(game).includes('/' + name) &&
-        !(game === 'th13' && TH13_MUSIC_FILES.includes(name))) continue;
+        !(game === 'th13' && TH13_MUSIC_FILES.includes(name)) &&
+        !(game === 'th175' && PRODUCT_CONTENT.th175.original.files.includes(name))) continue;
     const alias = PRODUCT_CONTENT[game]?.original.aliases?.[name];
     const key = alias ? path.slice(0, slash + 1) + alias.toLowerCase() : path;
     if (sources.has(key)) throw Error(`Duplicate input file: ${path}`);
@@ -184,6 +187,13 @@ export async function createRetailPackage({game, expected, inputs, fontTargets =
     const blob = await read(name, limits[name.toLowerCase()]);
     archives.set(name, blob);
     if (game === 'th075') continue;
+    // th175's AVS packages are not ZUN archives; the Runtime reads and checks their indexes.
+    if (game === 'th175') {
+      if (!blob) throw Error(`Missing game files: ${name}`);
+      if (name === 'game.exe' && String.fromCharCode(...new Uint8Array(await blob.slice(0, 2).arrayBuffer())) !== 'MZ')
+        throw Error('game.exe: not a Windows program');
+      continue;
+    }
     directory = await readRetailArchive(blob, game);
     if (game !== 'th06' && !directory.some(entry => new RegExp(`(?:^|/)${game}_\\d{3,4}[a-z]\\.ver$`).test(entry.name)))
       throw Error(`${name}: game version marker does not match ${game.toUpperCase()}`);
@@ -296,7 +306,7 @@ export async function createRetailPackage({game, expected, inputs, fontTargets =
     return {schema: PACKAGE_DESCRIPTOR_SCHEMA, game, gameVersion: 'original', revision: version,
       runtimeRequirement: {protocol: HOST_PROTOCOL, target: game, dataFile: product.package.dataFileId, dataLayout: layout,
         ...(game === 'th075' ? {th075Resources:1} : {}),
-        ...(product.dataProvider === 'original-files' ? {dataFiles: [...base.filter(id => /\.dat$/i.test(files[id].target)),...supplemental]} : {}),
+        ...(product.dataProvider === 'original-files' ? {dataFiles: [...base.filter(id => game === 'th175' || /\.dat$/i.test(files[id].target)),...supplemental]} : {}),
         ...(game === 'th128' ? {retailVorbis: 1} : {})},
       files, base: {files: base}, components: {
         ...(resources075.length?{resources:{type:'resource',files:resources075}}:{}),

@@ -71,6 +71,10 @@ export const DEVELOPMENT_CONTENT = Object.freeze({
       data: Object.freeze({source: ws("th143", "content", "th143.dat"), layout: PRODUCT_CONTENT.th143.dataLayout}),
       music: availableMusic({ogg: Object.freeze({base: wsDir("th143", "content", "music"), ...PRODUCT_CONTENT.th143.music.ogg})}),
     }),
+    // Import only: the player's data.cga, data.cgb and game.exe are chosen in the launcher.
+    th175: Object.freeze({
+      runtime: `${ws("th175", "build-eagler", "th175.html")}?hosted=1`,
+    }),
     th01: Object.freeze({
       runtime: `${ws('th01','build-eagler','th01.html')}?hosted=1`,
       multiplayerRuntime: `${ws('th01','build-eagler','th01.html')}?hosted=1&runtimeVariant=multiplayer`,

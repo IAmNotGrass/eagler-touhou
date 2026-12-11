@@ -1,7 +1,8 @@
 import type {MidiSynthConstructor} from '../../src/launcher/app-types.mts';
 import type imageCompression from 'browser-image-compression';
 
-export const originalGameFileAccept = '.dat,.data,.zip,.rar,.7z,.wav,.ogg,.png,.ttc,.otf,.ttf,application/zip';
+// th175 is imported as its own data.cga, data.cgb and game.exe.
+export const originalGameFileAccept = '.dat,.data,.cga,.cgb,.exe,.zip,.rar,.7z,.wav,.ogg,.png,.ttc,.otf,.ttf,application/zip';
 
 export function gameDataFileAccept(navigator: Pick<Navigator, 'userAgent' | 'maxTouchPoints'>, desktopAccept = originalGameFileAccept): string | undefined {
   // iOS Files can grey out game archives and DAT files when given extension filters.

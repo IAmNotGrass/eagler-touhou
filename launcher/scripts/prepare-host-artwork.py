@@ -54,6 +54,7 @@ ARTWORK_BY_GAME = {
     "th14": ("th14-card.jpg",),
     "th17": ("th17-card.webp",),
     "th143": ("th143-card.webp",),
+    "th175": ("th175-card.webp",),
     "th19": (),
     "th16": (),
 }
@@ -451,8 +452,8 @@ def _extract_th17_title(root: Path, thdat: str, thanm: str) -> bytes:
 
 
 def _default_artwork(game: str, name: str, roots: dict[str, Path], thdat: str = "thdat", thanm: str = "thanm") -> bytes:
-    if game == "th143" and name == "th143-card.webp":
-        return (Path(__file__).resolve().parent.parent / "app/components/launcher/book-covers/th143.webp").read_bytes()
+    if (game, name) in (("th143", "th143-card.webp"), ("th175", "th175-card.webp")):
+        return (Path(__file__).resolve().parent.parent / f"app/components/launcher/book-covers/{game}.webp").read_bytes()
     if name == "favicon.ico":
         return (Path(__file__).resolve().parent.parent / "favicon.ico").read_bytes()
     if game == "hsob" and name == "hsob-card.webp":

@@ -80,7 +80,7 @@ assert.deepEqual(
   ["ja", "lang_zh-hans", "lang_zh-hant", "lang_en", "lang_de", "lang_ru"],
 );
 
-assert.deepEqual(PRODUCT_IDS, ["th01", "th02", "th03", "th04", "th05", "hsob", "thsss", "th06", "th07", "th075", "th08", "th09", "th10", "th11", "th12", "th128", "th13", "th14", "th143", "th15", "th17", "th19", "th20", "th01mp", "th02mp", "th03mp", "th04mp", "th05mp", "th06mp", "th07mp", "th075mp", "th08mp", "th09mp", "th10mp", "th11mp", "th12mp", "th128mp", "th13mp", "th14mp", "th15mp", "th17mp", "th19mp"]);
+assert.deepEqual(PRODUCT_IDS, ["th01", "th02", "th03", "th04", "th05", "hsob", "thsss", "th06", "th07", "th075", "th08", "th09", "th10", "th11", "th12", "th128", "th13", "th14", "th143", "th175", "th15", "th17", "th19", "th20", "th01mp", "th02mp", "th03mp", "th04mp", "th05mp", "th06mp", "th07mp", "th075mp", "th08mp", "th09mp", "th10mp", "th11mp", "th12mp", "th128mp", "th13mp", "th14mp", "th15mp", "th17mp", "th19mp"]);
 assert.equal(DEFAULT_PRODUCT_ID, "th06");
 assert.ok(PRODUCT_IDS.includes(DEFAULT_PRODUCT_ID));
 assert.equal(DEFAULT_MULTIPLAYER_PRODUCT_ID, "th07mp");

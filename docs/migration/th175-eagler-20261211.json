@@ -1,0 +1,17 @@
+{
+  "schema": "eagler-touhou/source-import/1",
+  "repository": "https://github.com/IAmNotGrass/th175",
+  "branch": "main",
+  "commit": "4c842671378563a9a54c45413d9578708c0323a4",
+  "destination": "ports/th175",
+  "mode": "git-subtree",
+  "currentMode": "git-subtree",
+  "subtree": {
+    "upstreamCommit": "4c842671378563a9a54c45413d9578708c0323a4",
+    "initialJoin": "d575d332194da3c6a5da667d592d9892b4a51717",
+    "initialSplit": "4c842671378563a9a54c45413d9578708c0323a4",
+    "latestJoin": "d575d332194da3c6a5da667d592d9892b4a51717",
+    "currentSplit": "4c842671378563a9a54c45413d9578708c0323a4",
+    "aheadCommits": 0
+  }
+}

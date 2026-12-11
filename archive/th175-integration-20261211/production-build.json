@@ -1,0 +1,123 @@
+{
+  "game": "th175",
+  "variant": "normal",
+  "command": [
+    "node",
+    "launcher/scripts/build-runtime.mjs",
+    "--game=th175",
+    "--variant=normal",
+    "--emsdk=<sdk>"
+  ],
+  "environment": {
+    "TH175_VENDOR": "<vendor>: Squirrel 3.1, giflib 6.1.3, FreeType 2.10.4, shader tool sources (ports/th175/docs/DEVELOPMENT.md)"
+  },
+  "toolchain": {
+    "emscripten": "7.0.1"
+  },
+  "builder": "ports/th175/tools/build-eagler.mjs",
+  "launcherChecks": [
+    "runtimeFileNames",
+    "directoryFeatureAttestation",
+    "assertRuntimeDataShell",
+    "assertRuntimeProtocolSources"
+  ],
+  "launcherChecksPassed": true,
+  "manifest": {
+    "game": "th175",
+    "protocol": "eagler-touhou/1",
+    "version": "d575d332194d",
+    "features": {
+      "thprac": false,
+      "languages": false,
+      "focusHitbox": false
+    }
+  },
+  "runtimeFiles": 21,
+  "files": {
+    "eagler-shell.mjs": {
+      "bytes": 11057,
+      "sha256": "4bb775c3d71f723e520f576e80177a6299f6ce3b7d9027745c54cfb5058c4e7e"
+    },
+    "licenses/freetype.txt": {
+      "bytes": 6743,
+      "sha256": "08c135755dd589039470f1fdbb400daaabaaa50d0b366d19cebff4d22986baa1"
+    },
+    "licenses/giflib.txt": {
+      "bytes": 1039,
+      "sha256": "ed5d90cb4a041bddad679470a071302ab05ae5d0ec2cf8f9c97ad7b2708751e6"
+    },
+    "licenses/glslang.txt": {
+      "bytes": 54615,
+      "sha256": "17e70c676e1521ff3e4686f04a2053d93a7e28a33be8de7ec37ab0ff72feb677"
+    },
+    "licenses/libogg.txt": {
+      "bytes": 1466,
+      "sha256": "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814"
+    },
+    "licenses/libvorbis.txt": {
+      "bytes": 1470,
+      "sha256": "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a"
+    },
+    "licenses/sdl3.txt": {
+      "bytes": 884,
+      "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd"
+    },
+    "licenses/spirv-cross.txt": {
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "licenses/spirv-headers.txt": {
+      "bytes": 23503,
+      "sha256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613"
+    },
+    "licenses/spirv-tools.txt": {
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "licenses/squirrel.txt": {
+      "bytes": 1138,
+      "sha256": "5cca31920e50fe471864b2b92b1eec5304c9508b1dcdb973db39e92b06e7e189"
+    },
+    "licenses/th175.txt": {
+      "bytes": 1068,
+      "sha256": "91d47cdeec3af00a7431832c6a7abc0f5c95752b7cdf6048ac2d165f11670399"
+    },
+    "manifest.json": {
+      "bytes": 175,
+      "sha256": "6f8a668d21a71e8471e06c4eee12f92f5df501ffb0652f57668cb96c44ef2e15"
+    },
+    "package-worker.mjs": {
+      "bytes": 1105,
+      "sha256": "41a9277175192ecbde07083463f4563641ec99c3c3cb5bf8d1956877af80145a"
+    },
+    "packages.mjs": {
+      "bytes": 8793,
+      "sha256": "1cef1fa1659237ff42b95c178b17c0a0752fae36fc665d2903e68c56a3b8ae9a"
+    },
+    "shader-compiler.mjs": {
+      "bytes": 106721,
+      "sha256": "18ffbd1d7c5d4245c71ea9f04dc50fd59ba03decba21f19ea29cfb37dece2212"
+    },
+    "shader-compiler.wasm": {
+      "bytes": 5325293,
+      "sha256": "82470d74bf569fec9057459cfc79de17ea4cf571e47faff127f8eef97eb319be"
+    },
+    "shader-runtime.mjs": {
+      "bytes": 2391,
+      "sha256": "196e80ccbf3c0e4a09c32cfd96f73c99a400ec59543ec68d4ecf90d4ec09fe39"
+    },
+    "th175.html": {
+      "bytes": 1205,
+      "sha256": "508695ae7d5546ae335c65bcbf36a44ac81796be28f398d66e6f06898dbaf295"
+    },
+    "th175.mjs": {
+      "bytes": 407214,
+      "sha256": "09fe0c64afccdae1376043367385e1c07b3a52591284b4ca4e81fc6ba3a933f9"
+    },
+    "th175.wasm": {
+      "bytes": 3174672,
+      "sha256": "261531b81dc5cc2e3f64aa201e6bf258da09da52c0942a3dcbbfa9af59f9d151"
+    }
+  },
+  "embeddedGameAssets": false
+}

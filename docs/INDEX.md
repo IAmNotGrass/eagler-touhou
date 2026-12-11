@@ -1,6 +1,6 @@
 # 文档总表
 
-共 880 份可读文档，包含贡献入口、适配说明、服务文档、生成报告、许可证和历史记录。由 `npm run docs:index` 更新。
+共 929 份可读文档，包含贡献入口、适配说明、服务文档、生成报告、许可证和历史记录。由 `npm run docs:index` 更新。
 
 项目说明按当前目录重写；许可证保留原文，生成报告由各自工具更新。原有 498 份 Markdown 的逐篇去向见[旧文档去向](history/INDEX.md)。
 
@@ -67,6 +67,7 @@
 | 作品入口 | [ports/th16/README.md](../ports/th16/README.md) | 東方天空璋 TH16 |
 | 作品入口 | [ports/th17-mp/README.md](../ports/th17-mp/README.md) | TH17 MP · 东方鬼形兽联机版 |
 | 作品入口 | [ports/th17/README.md](../ports/th17/README.md) | TH17 · 东方鬼形兽 |
+| 作品入口 | [ports/th175/README.md](../ports/th175/README.md) | 東方剛欲異聞 · th175 |
 | 作品入口 | [ports/th19/README.md](../ports/th19/README.md) | 东方兽王园 TH19 |
 | 作品入口 | [ports/th20/README.md](../ports/th20/README.md) | TH20 · 东方锦上京 |
 | 作品入口 | [ports/thsss/README.en.md](../ports/thsss/README.en.md) | thsss README |
@@ -100,6 +101,7 @@
 | 作品适配表 | [ports/th16/ADAPTATION.md](../ports/th16/ADAPTATION.md) | th16 适配检查 |
 | 作品适配表 | [ports/th17-mp/ADAPTATION.md](../ports/th17-mp/ADAPTATION.md) | th17 MP 适配检查 |
 | 作品适配表 | [ports/th17/ADAPTATION.md](../ports/th17/ADAPTATION.md) | th17 适配检查 |
+| 作品适配表 | [ports/th175/ADAPTATION.md](../ports/th175/ADAPTATION.md) | th175 适配检查 |
 | 作品适配表 | [ports/th19/ADAPTATION.md](../ports/th19/ADAPTATION.md) | th19 适配检查 |
 | 作品适配表 | [ports/th20/ADAPTATION.md](../ports/th20/ADAPTATION.md) | th20 适配检查 |
 | 作品适配表 | [ports/thsss/ADAPTATION.md](../ports/thsss/ADAPTATION.md) | thsss 适配检查 |
@@ -400,6 +402,50 @@
 | 作品源码文档 | [ports/th16/docs/plans/roadmap.md](../ports/th16/docs/plans/roadmap.md) | th16 路线图 |
 | 作品源码文档 | [ports/th17-mp/docs/DEVELOPMENT.md](../ports/th17-mp/docs/DEVELOPMENT.md) | TH17 MP 开发指南 |
 | 作品源码文档 | [ports/th17/docs/DEVELOPMENT.md](../ports/th17/docs/DEVELOPMENT.md) | TH17 开发指南 |
+| 作品源码文档 | [ports/th175/AUTOPLAY.md](../ports/th175/AUTOPLAY.md) | AUTOPLAY：自动游玩，生成对照用的按键脚本 |
+| 作品源码文档 | [ports/th175/HANDOFF.md](../ports/th175/HANDOFF.md) | th175 東方剛欲異聞 移植 · 交接文档 |
+| 作品源码文档 | [ports/th175/PLAN.md](../ports/th175/PLAN.md) | th175 移植计划（接手说明） |
+| 作品源码文档 | [ports/th175/docs/DEVELOPMENT.md](../ports/th175/docs/DEVELOPMENT.md) | 开发与构建 |
+| 作品源码文档 | [ports/th175/notes/01-engine-layout.md](../ports/th175/notes/01-engine-layout.md) | 01 · 引擎结构（运行时 dump） |
+| 作品源码文档 | [ports/th175/notes/02-package-format.md](../ports/th175/notes/02-package-format.md) | 02 · AVS 资源包格式与解包验证 |
+| 作品源码文档 | [ports/th175/notes/03-native-api-and-entry.md](../ports/th175/notes/03-native-api-and-entry.md) | 03 · 原生 API 与 Linux 入口探针 |
+| 作品源码文档 | [ports/th175/notes/04-sdl-filesystem-and-cgs.md](../ports/th175/notes/04-sdl-filesystem-and-cgs.md) | 04 · SDL 后端、资源目录与 CGS 断点 |
+| 作品源码文档 | [ports/th175/notes/05-cgs-and-image-runtime.md](../ports/th175/notes/05-cgs-and-image-runtime.md) | 05 · CGS 运动程序、GIF 与离屏纹理 |
+| 作品源码文档 | [ports/th175/notes/06-pixelshader-runtime.md](../ports/th175/notes/06-pixelshader-runtime.md) | 06 · 像素着色器实际执行 |
+| 作品源码文档 | [ports/th175/notes/07-text-runtime.md](../ports/th175/notes/07-text-runtime.md) | Textbox、FreeType 与目标纹理 |
+| 作品源码文档 | [ports/th175/notes/08-save-runtime.md](../ports/th175/notes/08-save-runtime.md) | 存档编解码与默认 shader 绑定 |
+| 作品源码文档 | [ports/th175/notes/09-startup-shaders-and-modules.md](../ports/th175/notes/09-startup-shaders-and-modules.md) | 09 · 启动 shader、UBO 与模块补全 |
+| 作品源码文档 | [ports/th175/notes/10-ripple-runtime.md](../ports/th175/notes/10-ripple-runtime.md) | 10 · 动态波纹纹理与原版逐位验证 |
+| 作品源码文档 | [ports/th175/notes/11-canvas-queue.md](../ports/th175/notes/11-canvas-queue.md) | 11 · Canvas 延迟清屏队列与原版指令差分 |
+| 作品源码文档 | [ports/th175/notes/12-canvas-plot.md](../ports/th175/notes/12-canvas-plot.md) | 12 · Image／dot／RenderTarget 的 Canvas 绘制 |
+| 作品源码文档 | [ports/th175/notes/13-character-offset-and-finder.md](../ports/th175/notes/13-character-offset-and-finder.md) | 13 · 字符偏移与目录游标 |
+| 作品源码文档 | [ports/th175/notes/14-title-runtime.md](../ports/th175/notes/14-title-runtime.md) | 14 · 原始主循环与标题画面 |
+| 作品源码文档 | [ports/th175/notes/15-browser-title.md](../ports/th175/notes/15-browser-title.md) | 15 · WebAssembly / WebGL2 标题运行 |
+| 作品源码文档 | [ports/th175/notes/16-browser-shader-compiler.md](../ports/th175/notes/16-browser-shader-compiler.md) | 16 · 浏览器内 HLSL 转换 |
+| 作品源码文档 | [ports/th175/notes/17-sprite-and-story-menu.md](../ports/th175/notes/17-sprite-and-story-menu.md) | 17 · Sprite 绘制与故事菜单 |
+| 作品源码文档 | [ports/th175/notes/18-gameobject-runtime.md](../ports/th175/notes/18-gameobject-runtime.md) | 18 · 脚本活动对象与教程入口 |
+| 作品源码文档 | [ports/th175/notes/19-tilemap-runtime.md](../ports/th175/notes/19-tilemap-runtime.md) | 教程地图恢复与图层绘制（2026-11-24） |
+| 作品源码文档 | [ports/th175/notes/20-vspace-entity-runtime.md](../ports/th175/notes/20-vspace-entity-runtime.md) | 空间实体注册与属性同步（2026-11-24） |
+| 作品源码文档 | [ports/th175/notes/21-oracle-recorder.md](../ports/th175/notes/21-oracle-recorder.md) | 21 · 原版录制器与确定性对照（oracle） |
+| 作品源码文档 | [ports/th175/notes/22-port-trace.md](../ports/th175/notes/22-port-trace.md) | 22 · 移植版 trace 与原版逐条对照 |
+| 作品源码文档 | [ports/th175/notes/23-plang-vm.md](../ports/th175/notes/23-plang-vm.md) | 23 · plang 剧情脚本 VM |
+| 作品源码文档 | [ports/th175/notes/24-vspace.md](../ports/th175/notes/24-vspace.md) | 24 · vspace 碰撞空间 |
+| 作品源码文档 | [ports/th175/notes/25-replay-mod.md](../ports/th175/notes/25-replay-mod.md) | 25 · 录像 mod（玩家用的录制与回放） |
+| 作品源码文档 | [ports/th175/notes/26-liquid-solver-handoff.md](../ports/th175/notes/26-liquid-solver-handoff.md) | Marisa 液体对照交接 |
+| 作品源码文档 | [ports/th175/notes/27-liquid.md](../ports/th175/notes/27-liquid.md) | 27 · 液体（liquid.avs） |
+| 作品源码文档 | [ports/th175/notes/28-frame-capture.md](../ports/th175/notes/28-frame-capture.md) | 28 · 画面对照（逐帧截图） |
+| 作品源码文档 | [ports/th175/notes/29-memory.md](../ports/th175/notes/29-memory.md) | 29 · 宿主内存 |
+| 作品源码文档 | [ports/th175/notes/30-launcher-gate.md](../ports/th175/notes/30-launcher-gate.md) | 30 · 启动器验收（eagler-touhou docs/adaptation/reconstruction.md） |
+| 作品源码文档 | [ports/th175/recordings/menus-1/README.md](../ports/th175/recordings/menus-1/README.md) | 设置和说明书 |
+| 作品源码文档 | [ports/th175/recordings/menus-2/README.md](../ports/th175/recordings/menus-2/README.md) | 设置、按键设置和说明书 |
+| 作品源码文档 | [ports/th175/recordings/musicroom-1/README.md](../ports/th175/recordings/musicroom-1/README.md) | 音乐室 |
+| 作品源码文档 | [ports/th175/recordings/pause-marisa-1/README.md](../ports/th175/recordings/pause-marisa-1/README.md) | 魔理沙暂停流程 |
+| 作品源码文档 | [ports/th175/recordings/pause-marisa-2/README.md](../ports/th175/recordings/pause-marisa-2/README.md) | 魔理沙教程：暂停、重新开始、回标题 |
+| 作品源码文档 | [ports/th175/recordings/practice-marisa-1/README.md](../ports/th175/recordings/practice-marisa-1/README.md) | 魔理沙教程自动练习 |
+| 作品源码文档 | [ports/th175/recordings/practice-marisa-2/README.md](../ports/th175/recordings/practice-marisa-2/README.md) | 魔理沙练到第一关 |
+| 作品源码文档 | [ports/th175/recordings/story-kanako-1/README.md](../ports/th175/recordings/story-kanako-1/README.md) | 神奈子故事模式开头 |
+| 作品源码文档 | [ports/th175/recordings/story-marisa-1/README.md](../ports/th175/recordings/story-marisa-1/README.md) | 魔理沙故事模式开头 |
+| 作品源码文档 | [ports/th175/share/easy-native-20261129/README.md](../ports/th175/share/easy-native-20261129/README.md) | Windows 原版 Easy 连续通关录像 |
 | 作品源码文档 | [ports/th19/docs/DEVELOPMENT.md](../ports/th19/docs/DEVELOPMENT.md) | TH19 开发与构建 |
 | 作品源码文档 | [ports/th19/docs/REPLAY.md](../ports/th19/docs/REPLAY.md) | 旁观与扩展录像 |
 | 作品源码文档 | [ports/th20/docs/DEVELOPMENT.md](../ports/th20/docs/DEVELOPMENT.md) | TH20 开发指南 |
@@ -501,6 +547,7 @@
 | 迁移记录 | [docs/migration/th13mp-derivation-20261108.md](migration/th13mp-derivation-20261108.md) | th13-mp 目录来源登记（仓内派生） |
 | 迁移记录 | [docs/migration/th143.md](migration/th143.md) | TH143 移植 |
 | 迁移记录 | [docs/migration/th17-subtree-20261106.md](migration/th17-subtree-20261106.md) | TH17 普通版与多人版目录历史 |
+| 迁移记录 | [docs/migration/th175-subtree-20261211.md](migration/th175-subtree-20261211.md) | th175 独立源码与子树维护 |
 | 迁移记录 | [docs/migration/thsss-subtree-20261122.md](migration/thsss-subtree-20261122.md) | thsss 独立源码与子树维护 |
 | 历史记录 | [archive/README.md](../archive/README.md) | 历史记录 |
 | 历史记录 | [archive/android-bluetooth-arrows-20261127/README.md](../archive/android-bluetooth-arrows-20261127/README.md) | 外接键盘方向键与输入法标记 |
@@ -677,6 +724,7 @@
 | 历史记录 | [archive/th17-touch-input-20261107/README.md](../archive/th17-touch-input-20261107/README.md) | TH17 多人滑动输入 · 2026-11-07 |
 | 历史记录 | [archive/th17-touch-repair-20261107/README.md](../archive/th17-touch-repair-20261107/README.md) | TH17 三人滑动补算 · 2026-11-07 |
 | 历史记录 | [archive/th17-touch-rollback-20261107/README.md](../archive/th17-touch-rollback-20261107/README.md) | TH17 滑动联机与魂魄复活 · 2026-11-07 |
+| 历史记录 | [archive/th175-integration-20261211/README.md](../archive/th175-integration-20261211/README.md) | th175 启动器接入验证 |
 | 历史记录 | [archive/th17mp-main-beta-20261106/README.md](../archive/th17mp-main-beta-20261106/README.md) | TH17 多人主站测试版 · 2026-11-06 |
 | 历史记录 | [archive/th19-all-shots-20261106/README.md](../archive/th19-all-shots-20261106/README.md) | 19 名角色普通射击检查 |
 | 历史记录 | [archive/th19-audio-20261105/README.md](../archive/th19-audio-20261105/README.md) | TH19 重复音效验收 |
@@ -869,6 +917,7 @@
 | 许可证与声明 | [ports/th17/LICENSE-launcher.txt](../ports/th17/LICENSE-launcher.txt) | GNU GENERAL PUBLIC LICENSE |
 | 许可证与声明 | [ports/th17/THIRD-PARTY-NOTICES.txt](../ports/th17/THIRD-PARTY-NOTICES.txt) | Original game and assets: Team Shanghai Alice / ZUN. |
 | 许可证与声明 | [ports/th17/portable/sdl/third_party/miniaudio.LICENSE](../ports/th17/portable/sdl/third_party/miniaudio.LICENSE) | miniaudio |
+| 许可证与声明 | [ports/th175/LICENSE](../ports/th175/LICENSE) | LICENSE |
 | 许可证与声明 | [ports/th19/portable/sdl/third_party/miniaudio.LICENSE](../ports/th19/portable/sdl/third_party/miniaudio.LICENSE) | miniaudio |
 | 许可证与声明 | [ports/th20/portable/sdl/third_party/miniaudio.LICENSE](../ports/th20/portable/sdl/third_party/miniaudio.LICENSE) | miniaudio |
 | 许可证与声明 | [ports/thsss/LICENSE](../ports/thsss/LICENSE) | LICENSE |

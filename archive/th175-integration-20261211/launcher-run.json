@@ -1,0 +1,75 @@
+{
+  "server": "EAGLER_DEVELOPMENT_GAMES=th175 npm start (launcher/scripts/serve.mjs)",
+  "browser": "Chromium (Playwright build 1243), headless, 1440x900",
+  "harness": "launcher-run.mjs",
+  "harnessSha256": "482da58f86d3b8ef31759f0a592244d399dff3ab37c2e42a7f90cb9b55899561",
+  "gameFiles": [
+    {
+      "name": "data.cga",
+      "bytes": 304856546
+    },
+    {
+      "name": "data.cgb",
+      "bytes": 66790056
+    },
+    {
+      "name": "game.exe",
+      "bytes": 6269673
+    }
+  ],
+  "runtimeWasmSha256": "261531b81dc5cc2e3f64aa201e6bf258da09da52c0942a3dcbbfa9af59f9d151",
+  "log": [
+    "2.9s files chosen",
+    "5.2s import ready: 安装 必选 游戏数据 360.4 MiB 已准备 可选 音乐 已准备 注意：导入时可以多选文件。 获取游戏 导入 下载",
+    "5.5s installed; play button: 开始游戏",
+    "6.8s runtime frame /ports/th175/build-eagler/th175.html?hosted=1&managedData=1&gameGeneration=gen-mxiv8osg-2ff4895625dd&runtimeVariant=normal&runtimeEpoch=…",
+    "23.0s first frame {\"phase\":\"running\",\"frames\":7,\"vmstate\":2,\"attempts\":413,\"completed\":413,\"canvases\":49,\"resources\":68,\"scene\":\"loading\",\"wasmHeapMiB\":266}",
+    "53.7s title {\"phase\":\"running\",\"frames\":1800,\"vmstate\":2,\"attempts\":543,\"completed\":543,\"canvases\":49,\"resources\":356,\"scene\":\"title\",\"wasmHeapMiB\":319}",
+    "canvas {\"attr\":[1430,804],\"css\":[1430,804],\"style\":\"cursor: default; touch-action: none;\",\"dpr\":1,\"fit\":\"fill\"}",
+    "59.9s after Z {\"phase\":\"running\",\"frames\":2161,\"vmstate\":2,\"attempts\":543,\"completed\":543,\"canvases\":54,\"resources\":410,\"scene\":\"\",\"wasmHeapMiB\":319}",
+    "60.9s back on the detail page; runtime frame gone: false",
+    "commands [\"resources#runtime-1-1\",\"resources#runtime-1-2\",\"resources#runtime-1-3\",\"configure#runtime-1-4\",\"launch#runtime-1-5\",\"touch-controls\",\"touch-controls\",\"sync#runtime-1-6\"]",
+    "last responses [{\"request\":\"runtime-1-3\",\"ok\":true},{\"request\":\"runtime-1-4\",\"ok\":true},{\"request\":\"runtime-1-5\",\"ok\":true},{\"request\":\"runtime-1-6\",\"ok\":true}]",
+    "runtime events [\"ready\",\"transfer\",\"runtime-info\",\"first-frame\",\"frame-health\",\"audio-health\"]",
+    "files dialog [\"存档和配置文件管理 本地资源管理 save.dat 1.4 KiB system.dat 0.0 KiB 导入\"]",
+    "events ready transfer runtime-info first-frame frame-health audio-health",
+    "visible buttons [\"帮助\",\"捐赠\",\"主题设置\",\"更多\",\"登入 | 重试\",\"全部游戏\\n1\",\"我的收藏\\n0\",\"正作\\n0\",\"小数点\\n1\",\"小数点作品列表\",\"旧作\\n0\",\"同人\\n0\",\"返回游戏库\",\"开始游戏\",\"文件管理\",\"游戏设置\",\"我的收藏\",\"重试\",\"关闭提示\",\"本地资源管理\",\"下载 save.dat\",\"删除 save.dat\",\"下载 system.dat\",\"删除 system.dat\",\"导入\",\"关闭\"]"
+  ],
+  "title": {
+    "phase": "running",
+    "frames": 1800,
+    "vmstate": 2,
+    "attempts": 543,
+    "completed": 543,
+    "canvases": 49,
+    "resources": 356,
+    "scene": "title",
+    "wasmHeapMiB": 319
+  },
+  "afterKeys": {
+    "phase": "running",
+    "frames": 2161,
+    "vmstate": 2,
+    "attempts": 543,
+    "completed": 543,
+    "canvases": 54,
+    "resources": 410,
+    "scene": "",
+    "wasmHeapMiB": 319
+  },
+  "events": [
+    "ready",
+    "transfer",
+    "runtime-info",
+    "first-frame",
+    "frame-health",
+    "audio-health"
+  ],
+  "consoleErrors": [
+    "console: Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "console: FS.analyzePath is deprecated; use FS.lookupPath or FS.stat instead",
+    "console: Looks like you are rendering without using requestAnimationFrame for the main loop. You should use 0 for the frame rate in emscripten_set_main_loop in order to use requestAnimationFrame, as that can greatly improve your frame rates!",
+    "console: Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "console: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+}

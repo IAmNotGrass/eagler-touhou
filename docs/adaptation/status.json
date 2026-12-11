@@ -6022,6 +6022,268 @@
       ]
     },
     {
+      "game": "th175",
+      "variant": "normal",
+      "directory": "ports/th175",
+      "sourceDigest": "c710f7b71d8f2515dd3d1861eecbc86cd21127a821bdc00f94a25d29e4373bb5",
+      "sourceSelection": "build-entrypoint",
+      "dependencies": [],
+      "translationUnits": 2,
+      "features": {
+        "thcrap": false,
+        "thprac": false
+      },
+      "command": [
+        "node",
+        "tools/build-eagler.mjs",
+        "--print-inputs"
+      ],
+      "gates": [
+        {
+          "id": "source-inputs",
+          "status": "passed",
+          "level": "source-inputs",
+          "complete": true,
+          "checks": [
+            "BUILD-01"
+          ],
+          "files": [
+            "ports/th175"
+          ]
+        },
+        {
+          "id": "runtime-protocol",
+          "status": "passed",
+          "level": "source-contract",
+          "checks": [
+            "RUNTIME-01",
+            "RUNTIME-02",
+            "RUNTIME-03"
+          ],
+          "files": [
+            "web/eagler-shell.mjs"
+          ],
+          "complete": true
+        },
+        {
+          "id": "touch-sensitivity",
+          "status": "failed",
+          "level": "source-contract",
+          "checks": [
+            "TOUCH-14"
+          ],
+          "files": [
+            "web/eagler-shell.mjs"
+          ],
+          "complete": true,
+          "error": "The expression evaluated to a falsy value:\n\n  assert.ok(source.includes(`Math.max(${TOUCH_SENSITIVITY_MIN},Math.min(${TOUCH_SENSITIVITY_MAX},`))\n"
+        },
+        {
+          "id": "native-gamepad",
+          "status": "failed",
+          "level": "source-contract",
+          "checks": [
+            "INPUT-04"
+          ],
+          "files": [],
+          "complete": true,
+          "error": "Compiled native source must read normalized gamepad buttons"
+        },
+        {
+          "id": "held-touch-continuity",
+          "excludeGames": [
+            "th01",
+            "th02",
+            "th03",
+            "th04",
+            "thsss"
+          ],
+          "level": "module",
+          "complete": false,
+          "checks": [
+            "TOUCH-09"
+          ],
+          "files": [
+            "tools/ports/touch-continuity.test.mjs"
+          ],
+          "status": "failed",
+          "error": "Executable checks failed; see held-touch-continuity.log"
+        },
+        {
+          "id": "immediate-sfx-routing",
+          "excludeGames": [
+            "th01",
+            "th02",
+            "th03",
+            "th04",
+            "thsss"
+          ],
+          "level": "source-contract",
+          "complete": false,
+          "checks": [
+            "AUDIO-07"
+          ],
+          "files": [
+            "tools/ports/sfx-routing.test.mjs"
+          ],
+          "status": "failed",
+          "error": "Executable checks failed; see immediate-sfx-routing.log"
+        },
+        {
+          "id": "package-store",
+          "level": "module",
+          "runner": "vitest",
+          "project": "repository",
+          "checks": [
+            "PACKAGE-01",
+            "PACKAGE-02",
+            "PACKAGE-03",
+            "PACKAGE-04",
+            "PACKAGE-06"
+          ],
+          "files": [
+            "launcher/tests/test-package-store-contract.mjs",
+            "launcher/tests/test-package-generation-conditions.mjs",
+            "launcher/tests/test-runtime-preparation.mjs"
+          ],
+          "complete": true,
+          "status": "passed"
+        },
+        {
+          "id": "launcher-input-owners",
+          "level": "module",
+          "runner": "vitest",
+          "project": "unit",
+          "checks": [
+            "INPUT-02",
+            "INPUT-03",
+            "INPUT-05"
+          ],
+          "files": [
+            "launcher/tests/react-main/player-keyboard.test.mjs",
+            "launcher/tests/react-main/keyboard-mapping.test.mjs",
+            "launcher/tests/react-main/gamepad-mapping.test.mjs",
+            "launcher/tests/react-main/gamepad-matrix.test.mjs"
+          ],
+          "complete": true,
+          "status": "passed"
+        },
+        {
+          "id": "shared-touch-controls",
+          "level": "module",
+          "runner": "vitest",
+          "project": "unit",
+          "checks": [
+            "TOUCH-17",
+            "TOUCH-18",
+            "TOUCH-19"
+          ],
+          "files": [
+            "launcher/tests/react-main/player-touch.test.mjs",
+            "launcher/tests/react-main/touch-native.test.mjs",
+            "launcher/tests/react-main/touch-editor-selects.test.mjs"
+          ],
+          "complete": true,
+          "status": "passed"
+        },
+        {
+          "id": "normal-presentation",
+          "excludeGames": [
+            "th01",
+            "th02",
+            "th03",
+            "th04",
+            "th05"
+          ],
+          "level": "source-contract",
+          "runner": "vitest",
+          "project": "workspace",
+          "variants": [
+            "normal"
+          ],
+          "checks": [
+            "DISPLAY-01",
+            "DISPLAY-02",
+            "DISPLAY-03"
+          ],
+          "files": [
+            "launcher/tests/test-native-frame-pacing.mjs",
+            "launcher/tests/test-mobile-frame-pacing.mjs",
+            "launcher/tests/test-presentation-contract-coverage.mjs"
+          ],
+          "complete": true,
+          "status": "failed",
+          "error": "Executable checks failed; see normal-presentation.log"
+        },
+        {
+          "id": "production-build",
+          "status": "passed",
+          "level": "build",
+          "complete": true,
+          "checks": [
+            "BUILD-02",
+            "BUILD-03",
+            "BUILD-04"
+          ],
+          "command": [
+            "node",
+            "launcher/scripts/build-runtime.mjs",
+            "--game=th175",
+            "--variant=normal",
+            "--emsdk=<sdk>"
+          ],
+          "environment": "Arch Linux x64; Node 24.22.3; Python 3; Emscripten 7.0.1; Bun 1.4.4; TH175_VENDOR=<vendor>",
+          "evidence": {
+            "path": "archive/th175-integration-20261211/production-build.json",
+            "sha256": "66697d13cc05e90e2a8bf769bd066c2f234e5d1b89e736fbc64d0efc820aa63b"
+          }
+        },
+        {
+          "id": "launcher-run",
+          "status": "passed",
+          "level": "build",
+          "complete": true,
+          "checks": [
+            "BUILD-05"
+          ],
+          "command": [
+            "node",
+            "archive/th175-integration-20261211/launcher-run.mjs",
+            "<playwright>",
+            "<chromium>",
+            "http://127.0.0.1:8130/",
+            "<game-directory>",
+            "<output>"
+          ],
+          "environment": "Arch Linux x64; Node 24.22.3; Python 3; Emscripten 7.0.1; Bun 1.4.4; Chromium (Playwright 1243) headless; EAGLER_DEVELOPMENT_GAMES=th175",
+          "evidence": {
+            "path": "archive/th175-integration-20261211/launcher-run.json",
+            "sha256": "00888edaf252c63e83911c9437019c5e2677edc1aca00812c89e765a1c6891da"
+          }
+        },
+        {
+          "id": "source-provenance",
+          "status": "passed",
+          "level": "build",
+          "complete": true,
+          "checks": [
+            "BUILD-06"
+          ],
+          "command": [
+            "python",
+            "tools/ports/check-history.py",
+            "--subtree",
+            "ports/th175"
+          ],
+          "environment": "Arch Linux x64; Node 24.22.3; Python 3; Emscripten 7.0.1; Bun 1.4.4",
+          "evidence": {
+            "path": "docs/migration/th175-eagler-20261211.json",
+            "sha256": "227134723f4e3934e9c25297b29b1041189b891999d921677d57398fda0d987b"
+          }
+        }
+      ]
+    },
+    {
       "game": "th19",
       "variant": "multiplayer",
       "directory": "ports/th19",

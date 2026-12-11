@@ -804,6 +804,30 @@ export const PRODUCT_GAMES = Object.freeze({
         thpracRuntime: Object.freeze({session: "native"}),
         features: Object.freeze({thprac: true, languages: false, focusHitbox: false}),
     }),
+    th175: Object.freeze({
+        testOnly: true, importOnly: true,
+        localLanguageOptions: Object.freeze([Object.freeze({id: 'ja', title: '日本語', pack: null})]),
+        number: "17.5", title: "東方剛欲異聞", subtitle: "Sunken Fossil World",
+        cardArtwork: "th175-card.webp",
+        storage: Object.freeze({saveRoot: "/savesth175", scoreFile: "save.dat", configFiles: Object.freeze(["system.dat"])}),
+        runtime: "./runtime/th175/th175.html", runtimeFileLayout: "directory", runtimeFileTree: true,
+        runtimeAssets: Object.freeze(["th175.html", "manifest.json", "eagler-shell.mjs", "th175.mjs", "th175.wasm", "packages.mjs", "package-worker.mjs", "shader-runtime.mjs", "shader-compiler.mjs", "shader-compiler.wasm"]),
+        requiredShared: Object.freeze([]),
+        // The player's data.cga, data.cgb and game.exe, handed to the Runtime as they are; it
+        // decrypts the packages itself (ports/th175/web/packages.mjs).
+        dataProvider: "original-files", runtimeResourceTransport: "resources",
+        package: Object.freeze({
+            dataFileId: "game-data", dataTarget: "/data.cga", maxImportBytes: 512 * 1024 * 1024,
+            musicSourceDirectories: Object.freeze({ogg: "music"}), musicMounts: Object.freeze({ogg: "/music"}),
+        }),
+        // BGM is in data.cga (embeddedOgg) and played by the game; music "none" leaves it out of the output.
+        musicCapabilities: Object.freeze({midi: false}),
+        musicRuntime: Object.freeze({localOggConfigureMode: "runtime-selection", embeddedOgg: true}),
+        touchFire: TOGGLE_TOUCH_FIRE,
+        support: Object.freeze({highRefreshRate: false, sourceRepository: "https://github.com/IAmNotGrass/th175"}),
+        replay: Object.freeze({prefix: "th175", extensions: Object.freeze(["th175r"])}),
+        features: Object.freeze({thprac: false, languages: false, focusHitbox: false}),
+    }),
     th15: Object.freeze({
         number: "15",
         title: "東方紺珠伝",

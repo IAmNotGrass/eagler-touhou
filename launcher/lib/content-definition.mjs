@@ -458,6 +458,20 @@ export const PRODUCT_CONTENT = Object.freeze({
       preparedContent: Object.freeze({directory: "content", markerFiles: Object.freeze(["th143.dat", ...TH143_MUSIC_FILES.map(file => `music/${file}`)]), script: "scripts/prepare-th143-content.mjs"}),
     }),
   }),
+  // The player's own game: data.cga, data.cgb and game.exe go to the Runtime as they are
+  // (original-files), which decrypts the packages itself. importIdentity is the Steam
+  // release's data.cga; dataLayout is sha256(JSON.stringify({files:[{filename:"/data.cga"},
+  // {filename:"/data.cgb"},{filename:"/game.exe"}]})). BGM is inside data.cga.
+  th175: Object.freeze({
+    importIdentity: Object.freeze({bytes: 304856546, sha256: '15f05d7b06182458972fbe9f53303c6a4d149550da934cfabb3d379730033676'}),
+    original: Object.freeze({files: Object.freeze(["data.cga", "data.cgb", "game.exe"])}),
+    dataLayout: "sha256-a88a0e8aecce742e59a02f1a1b49430d0b5c44530cdc3120a7d361870429a876",
+    music: Object.freeze({ogg: Object.freeze({mount: "/music", files: Object.freeze([])})}),
+    hostPreparation: Object.freeze({
+      dataAssets: Object.freeze({kind: "original-file", source: "data.cga"}),
+      artwork: Object.freeze({kind: "retail-memory-title-no-reader", bundledSource: "app/components/launcher/book-covers/th175.webp"}),
+    }),
+  }),
   th15: Object.freeze({
     original: Object.freeze({
       files: Object.freeze(["th15.dat"]),

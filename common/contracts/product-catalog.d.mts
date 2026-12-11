@@ -928,6 +928,21 @@ export declare const PRODUCT_GAMES: Readonly<{
         thpracRuntime: Readonly<{session: "native"}>;
         features: Readonly<{thprac: true; languages: false; focusHitbox: false}>;
     }>;
+    th175: Readonly<{
+        testOnly: true; importOnly: true;
+        localLanguageOptions: readonly Readonly<{id: string; title: string; pack: null}>[];
+        number: "17.5"; title: "東方剛欲異聞"; subtitle: "Sunken Fossil World"; cardArtwork: "th175-card.webp";
+        storage: Readonly<{saveRoot: "/savesth175"; scoreFile: "save.dat"; configFiles: readonly string[]}>;
+        runtime: "./runtime/th175/th175.html"; runtimeFileLayout: "directory"; runtimeFileTree: true; runtimeAssets: readonly string[];
+        requiredShared: readonly string[]; dataProvider: "original-files"; runtimeResourceTransport: "resources";
+        package: Readonly<{dataFileId: "game-data"; dataTarget: "/data.cga"; maxImportBytes: number; musicSourceDirectories: Readonly<{ogg: "music"}>; musicMounts: Readonly<{ogg: "/music"}>}>;
+        musicCapabilities: Readonly<{midi: false}>;
+        musicRuntime: Readonly<{localOggConfigureMode: "runtime-selection"; embeddedOgg: true}>;
+        touchFire: Readonly<{mode: "toggle"; labelKey: "touch.tapToggle"}>;
+        support: Readonly<{highRefreshRate: false; sourceRepository: "https://github.com/IAmNotGrass/th175"}>;
+        replay: Readonly<{prefix: "th175"; extensions: readonly ["th175r"]}>;
+        features: Readonly<{thprac: false; languages: false; focusHitbox: false}>;
+    }>;
     th15: Readonly<{
         number: "15";
         title: "東方紺珠伝";
