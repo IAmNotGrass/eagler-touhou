@@ -27,7 +27,7 @@
 4. **音频**：每帧 `ProbeAudio::mix(800)`（48 kHz 立体声 float，800 帧 = 1/60 秒）交给 SDL 音频流（第 15 篇）。
 5. **文件**：资源经挂载表读 `data.cga`/`data.cgb` 解出的文件（`run_entry_probe.py` 的 `mount_table`）；存档在 `--user-data`（`save.dat`、`system.dat`）；`--play` 时录像自带的起始存档写到 `<user-data>/playback/`，玩家自己的存档不读不写。
 
-eagler-touhou `build.md` 里的 BUILD-01…06 是它自己仓库的工具链（`workspace.mjs`、`runtime-builds.json`），移进启动器时再按那边的格式登记；交付记录按 `record-template.md` 的字段（提交、构建、环境、操作、结果、附件）写。
+eagler-touhou `build.md` 里的 BUILD-01…06 已按那边的格式登记，见下面"接入启动器"。
 
 ## 验收项
 
@@ -218,6 +218,25 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 
 按 reconstruction.md，这批样本已经用过，之后只能当回归样本；再做一轮验收要重新录一批未见的样本。
 
+## 接入启动器
+
+2026-12-11，eagler-touhou 的分支 `feat/th175`（从上游 `main` 的 `49f4b1e` 开出）用 `git subtree add --prefix=ports/th175` 接入本仓库，来源登记在那边的 `docs/migration/th175-subtree-20261211.md`。
+
+- **作品登记**：`testOnly`、`importOnly`，数据提供方式 `original-files`，资源走 `resources` 命令。
+  - 玩家在安装窗口选自己的 `data.cga`、`data.cgb`、`game.exe`。导入时只检查文件大小上限，以及 `game.exe` 是否以 `MZ` 开头；包的索引由 Runtime 自己读取和核对。
+  - 音乐声明为 `embeddedOgg`（BGM 在 `data.cga` 里），存档根目录 `/savesth175`。
+- **构建**：配方是 `runtime-builds.json` 的 node 构建，入口是 `tools/build-eagler.mjs`。依赖源码由 `TH175_VENDOR` 指定，产出 21 个文件，启动器自带的 Runtime 检查（文件名、功能声明、数据外壳、协议源码）全部通过。
+- **开发服务器**：用 `EAGLER_DEVELOPMENT_GAMES=th175` 启动，脚本按真实页面操作。
+  - 导入用 5 秒，约 23 秒出首帧，第 1,800 帧到标题。
+  - 启动器转发的 Z 键能从标题进入角色选择。
+  - "退出游戏"会先 `sync` 再返回；文件管理里列出 `save.dat` 和 `system.dat`。
+- **真实启动器才发现的问题**（协议模拟页面没有暴露）：
+  - 启动器每次启动都会发触摸层状态，外壳原先把它当错误，游戏停在首帧。
+  - 画布铺满了 iframe，SDL 按 iframe 的比例分配绘制缓冲，画面被拉伸。现在画布框固定为 16:9。
+  - 协议要求的 `transfer` 事件之前没有发，现在解包原版文件时报告进度。
+  - 依赖源码在仓库外时，网页构建给源码命名会出错。
+- **适配表**：在那边的 `ports/th175/ADAPTATION.md`。BUILD-01～06 已验证，记录在 `archive/th175-integration-20261211/`。另有 5 项共享检查没过：触摸映射、手柄接口、画面呈现、即时音效（见 PLAN 的 G）。
+
 ## 下一步
 
-1. 移进启动器时按那边 `build.md` 的格式登记构建（上面"底层登记"）。
+1. 适配表里没过的共享检查（PLAN 的 G）：先定触摸层怎么对应 th175 的操作。

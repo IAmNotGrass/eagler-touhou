@@ -4,7 +4,7 @@
 
 原版资源由玩家自己提供：浏览器在本机读取 `game.exe`、`data.cga`、`data.cgb`，仓库和构建产物里没有原版资源，也没有由它导出的内容。
 
-[开发与构建](docs/DEVELOPMENT.md) · [移植计划](PLAN.md) · [启动器验收](notes/30-launcher-gate.md) · [交接记录](HANDOFF.md)
+[开发与构建](docs/DEVELOPMENT.md) · [启动器适配表](ADAPTATION.md) · [移植计划](PLAN.md) · [启动器验收](notes/30-launcher-gate.md) · [交接记录](HANDOFF.md)
 
 ## 与原版逐帧相同
 

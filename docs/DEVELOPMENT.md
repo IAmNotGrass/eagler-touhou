@@ -57,6 +57,7 @@ python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 - **数据**：产品声明 `dataProvider: "original-files"`。启动器把玩家导入的 `data.cga`、`data.cgb`、`game.exe` 以同源地址交给 Runtime（`configure`/`resources`），它们保持为 Blob，启动时在 worker 里解密进 `/assets`，与独立页面相同。
 - **启动**：`ready`（存档目录已挂载）→ `configure` → `launch` → `runtime-info` → `first-frame`（宿主画完第 1 帧）。之后每秒报告 `frame-health`、`audio-health`。
 - **输入**：页面获得焦点时 SDL 直接读键盘；启动器持有焦点时转发的 `keyboard` 命令作为同样的键盘事件交给 SDL。
+- **触摸**：启动器的触摸层按射击游戏设计（射击、慢速、炸弹、摇杆），th175 的移动、跳跃、攻击、擦弹、吸水怎么对应到它还没定。`touch-controls`、`direct-touch` 照常接受，状态不用；手机上暂时只能接手柄或键盘。
 - **声音**：`ogg` 照常播放原版 BGM；`none` 只把 BGM 从输出里去掉，脚本看到的播放状态不变（`th175_mute_bgm`）。
 - **存档**：`/savesth175` 下的 `save.dat`、`system.dat`，IndexedDB 持久化；`list`、`read`、`write`、`remove`、`sync` 只访问这两个文件。
 - **退出**：`exit` 命令或游戏自己退出时暂停帧循环（`th175_pause`），写回存档，报告 `exit`。

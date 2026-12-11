@@ -47,7 +47,10 @@ async function importOriginals(){
           if(data.type==='batch'){
             for(const row of data.entries){core.FS.writeFile('/assets/'+row.hash,row.bytes,{canOwn:true});hashes.push(row.hash);}
             worker.postMessage({type:'ack'});
-          }else if(data.type==='progress')loading.textContent='正在准备游戏数据… '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
+          }else if(data.type==='progress'){
+            loading.textContent='正在准备游戏数据… '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
+            emit('transfer',{mode:'runtime',loaded:data.loadedBytes,total:data.totalBytes});
+          }
           else if(data.type==='done')resolve(data.result);
           else if(data.type==='error')reject(Error(data.error));
         }catch(error){reject(error);}
@@ -123,7 +126,9 @@ async function command(m){switch(m.command){
   case 'keyboard':if(launched&&!stopping)key(m.code,!!m.down);return {};
   case 'keyboard-clear':clearKeys();return {};
   case 'touch-cancel':return {};
-  case 'touch-controls':case 'direct-touch':throw Error('TH175 has no touch controls');
+  // The launcher sends its touch overlay state with every launch. th175 is not mapped to it
+  // yet (keyboard and gamepad only), so the state is accepted and left unused.
+  case 'touch-controls':case 'direct-touch':return {};
   case 'exit':await stop();return {};
   case 'sync':if(launched)await sync(false);return {};
   case 'list':{

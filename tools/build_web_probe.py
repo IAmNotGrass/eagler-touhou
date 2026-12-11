@@ -82,6 +82,8 @@ def main():
     # the launcher's build of ports/th175 (tools/build-eagler.mjs).
     vendors=Path(os.environ.get('TH175_VENDOR') or project/'work/vendor').resolve()
     vendor=vendors/'squirrel-3.1';gif=vendors/'giflib-6.1.3'
+    # Dependency sources are named from the vendor directory, wherever it is.
+    source_name=lambda path:('vendor/'+path.relative_to(vendors).as_posix()) if path.is_relative_to(vendors) else path.relative_to(project).as_posix()
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     from run_entry_probe import squirrel_as_original
     squirrel_as_original(vendor)
@@ -131,7 +133,7 @@ def main():
     from build_web_shaders import build as build_shaders
     build_shaders(project,sdk,output)
     if args.assets!='none':stage(project,output,args.assets,args.trace_log)
-    metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={str(path.relative_to(project)):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
+    metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={source_name(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
     (output/'build.json').write_text(json.dumps(metadata,indent=2)+'\n');print(json.dumps({key:metadata[key] for key in ('architecture','wasmBytes','embeddedGameAssets')}))
     return 0
 
