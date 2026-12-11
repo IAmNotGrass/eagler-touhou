@@ -1,0 +1,86 @@
+{
+  "_liquid_clear_dynamics": {
+    "calls": 42,
+    "first_call": 0,
+    "first_nonzero_return": null,
+    "last_call": 36785,
+    "nonzero_returns": 0
+  },
+  "_liquid_clear_statics": {
+    "calls": 42,
+    "first_call": 0,
+    "first_nonzero_return": null,
+    "last_call": 36785,
+    "nonzero_returns": 0
+  },
+  "_liquid_external_velocity": {
+    "calls": 3922,
+    "first_call": 3135,
+    "first_nonzero_return": null,
+    "last_call": 41371,
+    "nonzero_returns": 0
+  },
+  "_liquid_generate_dynamic": {
+    "calls": 1914,
+    "first_call": 7345,
+    "first_nonzero_return": null,
+    "last_call": 40904,
+    "nonzero_returns": 0
+  },
+  "_liquid_generate_static": {
+    "calls": 47664,
+    "first_call": 2899,
+    "first_nonzero_return": null,
+    "last_call": 36785,
+    "nonzero_returns": 0
+  },
+  "_liquid_get_dynamiccount": {
+    "calls": 1939,
+    "first_call": 7345,
+    "first_nonzero_return": 7348,
+    "last_call": 40903,
+    "nonzero_returns": 1895
+  },
+  "_liquid_hitcount": {
+    "calls": 21105,
+    "first_call": 3087,
+    "first_nonzero_return": 7404,
+    "last_call": 41471,
+    "nonzero_returns": 4223
+  },
+  "_liquid_kill": {
+    "calls": 1467,
+    "first_call": 3382,
+    "first_nonzero_return": 7513,
+    "last_call": 40732,
+    "nonzero_returns": 182
+  },
+  "_liquid_plot": {
+    "calls": 38460,
+    "first_call": 2899,
+    "first_nonzero_return": null,
+    "last_call": 41471,
+    "nonzero_returns": 0
+  },
+  "_liquid_set_activearea": {
+    "calls": 41473,
+    "first_call": 0,
+    "first_nonzero_return": null,
+    "last_call": 41471,
+    "nonzero_returns": 0
+  },
+  "_liquid_set_pause": {
+    "calls": 14,
+    "first_call": 2899,
+    "first_nonzero_return": null,
+    "last_call": 41334,
+    "nonzero_returns": 0
+  },
+  "_liquid_setworldmetrics": {
+    "calls": 20,
+    "first_call": 0,
+    "first_nonzero_return": null,
+    "last_call": 36785,
+    "nonzero_returns": 0
+  }
+}

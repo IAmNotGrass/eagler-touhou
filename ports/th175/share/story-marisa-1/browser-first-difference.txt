@@ -1,0 +1,7 @@
+first divergence at script record 8163853 (frame 7348 vs 7348)
+    {"t": "nret", "frame": 7348, "native": "step", "r": 0, "value": null}
+    {"t": "ncall", "frame": 7348, "native": "_liquid_get_dynamiccount", "depth": 1, "args": [{"ref": "table", "id": 2}]}
+ A: {"t": "nret", "frame": 7348, "native": "_liquid_get_dynamiccount", "r": 1, "value": 2}
+ B: {"t": "nret", "frame": 7348, "native": "_liquid_get_dynamiccount", "r": 1, "value": 0}
+(65 call runs matched only after reordering, 0 floats within 0 ulp)
+reordered runs by native: {'_audio_set_volume': 64, '_audio_stop': 1}

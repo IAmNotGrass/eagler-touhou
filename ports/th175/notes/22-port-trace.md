@@ -1,0 +1,446 @@
+# 22 · 移植版 trace 与原版逐条对照
+
+2026-11-26。用原版录像驱动移植版宿主，输出与录制器（第 21 篇）同格式的 trace，再逐条比较脚本可见行为。第一次对照就找出并修正了 9 处移植版与原版的差异。用真人录像 `human-3` 驱动宿主，前 10 帧 12,323 条脚本记录与原版一致；第一处剩余差异是还没实现的 GIF 动画资源。
+
+## 组成
+
+| 文件 | 作用 |
+| --- | --- |
+| `tools/probe_trace.hpp` | 宿主侧 trace。宏把宿主代码里的 `sq_newclosure`/`set`/`rawset`/`newslot`/`arrayappend`/`call`/`wakeupvm` 接到记录器，对应录制器在原版里改写的 SquirrelAPI 槽位。原生函数通过模板生成的跳板包装，不占用闭包的自由变量。编码和固定规则（脚本时钟、fps、音频与液体流、加载计数）与录制器相同 |
+| `tools/entry_probe.cpp` | 新增 `--trace`、`--replay`、`--startup`（下文的启动配置），并修正了下表各项行为 |
+| `tools/run_entry_probe.py` | 新增 `--trace`、`--replay`、`--saves-from`（每次从同一份存档 fixture 开始）。带 `--trace` 时自动使用 `--startup` |
+| `tools/run_port_oracle.py` | 一条命令完成：用 `work/oracle/inputs/<名称>.txt` 驱动宿主，再与 `work/oracle/runs/<名称>/trace.bin` 比较 |
+| `tools/rectrace.py compare --port` | 移植版对照模式（规则见下） |
+
+Squirrel 改用 `SQ_EXCLUDE_DEFAULT_MEMFUNCTIONS` 编译，由 `probe_trace.hpp` 提供内存函数。对象一释放，它的编号就作废，和录制器用 HeapFree 的做法一致。Linux 构建改用 C++17，网页构建原本就是。
+
+## 对照规则（`--port`）
+
+- 从第一次深度 0 的闭包调用（启动脚本）开始比较。在此之前是各插件和宿主的初始化，两边注册顺序不同，这部分只用来学习原生函数的名字。
+- 原生函数按名字比较。原版名字后面的 `@模块+地址` 去掉；值里出现的原生函数按注册时的槽名比较。
+- "把原生函数写进类或表"的注册记录不比较：宿主可能是第一次用到时才注册，原版是在初始化时注册。
+- 返回 0 和返回 1 并压入 null，对脚本是一样的，视为相同。
+- 同一原生函数的一串连续调用只是顺序不同：原来接受并计数（`setposition`、音量等，长录像里上万串）。原因是宿主的新表从 4 个节点开始，原版从 32 个开始，`foreach` 的顺序不同（第十三轮）；改正之后全部录像都没有这种情况，这条放宽改为 `--allow-reorder` 才打开，默认把换序当作差异。
+- lang_squirrel 自己的原生函数（`_copy_table`、`_dump`、`_exec`、`_force_release`、`_get_refcount`、`newthread`、`_restore`）在原版里没有被包装，所以宿主里对应的实现也是透明的：不记录调用，但它们内部的 API 调用照常记录。宿主里代替 sqstdio 的 `file` 类和 CRT 的 `rand`/`srand` 也按这条处理（`th175_trace::TransparentScope`）。
+
+## 对照中发现并修正的差异
+
+| # | 原版行为 | 宿主原来 |
+| --- | --- | --- |
+| 1 | 入口是 game.exe 内嵌包里的启动配置（哈希 `ac407cde`）：按优先级加载插件，然后执行一段 SqFunction，依次是 `_system_enable_vsync(true)`、定义空的 `::main`、`_exec("lib/script/boot.nut")`、若 main 被替换则调用 `::main()`。宿主 `--startup` 读取这份配置并原样执行其中代码 | 直接执行 boot.nut，再从 C++ 调用 main |
+| 2 | 启动完成、VM 挂起后，内核在第一次 tick 之前先唤醒一次协程 | 没有 |
+| 3 | 每次 tick 唤醒前：newslot `is_skipframe`；rawset `_CLIENT_WIDTH/HEIGHT`、`_SCREEN_WIDTH/HEIGHT`；`_vpad1`–`_vpad4` 各 newslot 32 个字段（right、left、down、up、lt/rt/lx/ly/rx/ry 的正负、button1–16，即动作 0–31），值为按住帧数 | 只 rawset `_vpad1` 的 12 个字段，还多了原版没有的 `bottom` |
+| 4 | `_system_enable_vsync(bool)`，无返回值 | 未注册，脚本跳过调用 |
+| 5 | `_system_get_fileattributesraw("system.dat")` 返回 0x20（ARCHIVE） | 0x80 |
+| 6 | `_vspace_set_viewport`/`_vspace_set_worldmetrics` 返回整数 0（液体的同类函数不返回值） | 无返回值 |
+| 7 | 加载状态表依次 rawset total、active、finished；按录制器规则 total = finished = 自上次清零以来 `_composition_create_resource` 的调用次数，active = 0 | newslot，顺序为 total、finished、active，计数包含 sprite 等其他资源 |
+| 8 | `_restore` 用 newslot 建表槽 | rawset |
+| 9 | 脚本的 `rand()` 是 lang_squirrel 静态 CRT 的 MSVC LCG：`s = s*214013+2531011`，返回 `(s>>16)&0x7fff`，`RAND_MAX` 为 32767。另有两个隐蔽行为：lang_squirrel 加载 `data/script/scene/battle_stage.nut` 时会多调用一次 `rand()` 并丢弃结果（`0x5deb1ca` 处的字符串比较）；随机状态按线程保存，启动和第一次唤醒在内核主线程，之后的 tick 在游戏线程，从种子 1 重新开始 | glibc `rand`，`RAND_MAX` 为 2³¹−1 |
+
+第 3、9 项正常游玩时也生效，第 1、2 项只在 `--startup` 下生效。加载画面的光点位置是 `rand() % 700 - 60`，绘制时再加 `rand() % 5` 的抖动，第 9 项就是靠它逐步定位出来的。
+
+## 第二轮：推进到第 1,222 帧
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 10 | 每个 GIF 资源都会创建一个动画实例，并用 `sq_set` 挂到资源对象的 `animation` 成员上（本局 301/301；PNG 和 def 都没有）。这局里动画实例之后再没出现在任何原生调用中 | 资源类声明 `animation` 成员，GIF 创建最小动画实例并挂上。动画方法留给 FramePointer |
+| 11 | 宿主每建一个 canvas 都新建类并重新注册方法，到第 975 帧把 2,048 个跳板用完，之后的方法调用不再记录，看起来像脚本走了另一条分支 | 同一函数指针加同一名字只包装一次；表满时在 stderr 报警 |
+| 12 | 故事菜单的关卡列表在一段文字里用了多种颜色（`\C[220,0,0]操作練習` 加两行白色），宿主报 "mixed textbox colors are not implemented" | 逐字记录颜色；出现多种颜色时按颜色拆成同尺寸、同原点的几层纹理，绘制时逐层乘各自颜色。单色文字走原路径 |
+| 13 | 标题缓动的 `blend` 透明度与原版差 1 ULP。脚本用了 `sin`/`cos`，原版是 32 位 MSVC CRT（SSE2 版 Intel libm），宿主是 glibc，个别输入下结果最后一位不同 | Linux 构建改为 `-msse2 -mfpmath=sse`，与原版和 wasm 的单精度语义一致，但这处差异仍在。比较工具加 `--ulps`（`run_port_oracle.py` 默认 1），被容忍的浮点单独计数。要逐位一致，需要让宿主用原版的 libm 实现 |
+
+比较工具新增：写入目标是类的记录不比较（建类过程）；浮点 ULP 容忍；报告按函数名列出被重排的调用串。
+
+## 第三轮：进入第一关加载
+
+证据来自 composition.avs 的 RTTI 类（`AnimationSet_GIF`、`TimeLine`、`FramePointer`）、tilemap.avs 与 regex.avs 的反编译，报告留在 work 下。
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 14 | `_tilemap_restorefile` 返回的是表：newslot `layer`、`chip`，委托表里 `_get` 提供 cols/rows/gridsize/numlayer，其余键报 "index not found"；`_set` 一律报 "can't set value"。地下关卡用到 Frameset（多帧）图块 | 宿主改为表加委托，接受 Frameset 图块（目前只画第 0 帧） |
+| 15 | `_composition_create_framepointer(resource[, name])`：资源是 GIF 时返回 FramePointer 实例，并在函数内用 `sq_set` 把一个 keyframe 对象写进它的 `keyframe` 成员；不是 GIF 的资源不返回值。本局脚本对 FramePointer 只调用 `step()`（60,237 次），再交给 `canvas.plot`（69,110 次）和 `canvas.blit`（963 次） | 新增 `tools/probe_animation.hpp`（不依赖 SDL）与宿主绑定：`_get`（frame、total_frame、width、height、tall、key_count、key_index）、`seek`、`step` |
+| 16 | 时间轴：GIF 延迟（1/100 秒）换成 60 Hz 帧数为 `floor(d×0.6)`，换回毫秒对不上时再加 1；延迟为 0 的帧与下一帧同起点，图像被下一帧替换（游戏 GIF 里 5,012 帧中有 851 帧延迟为 0）。`step()` 让计数加 1 并对总长取模；当前关键帧从 `tick % 总长 + 1` 起逐段扣除时长得到 | 同上，`tools/test_animation.cpp` 覆盖这些规则 |
+| 17 | 关键帧参数：读取帧之前先找 `<gif>.timeline`，没有再找 `<gif>.ini`（游戏里有 1,084 个 ini、0 个 timeline，本局 290 个 GIF 中 262 个带 ini）。`[N]` 节写 offset.x/y 和 collision.K.{shape,left,top,width,height,angle}；没写的节读取时复制第 0 节；某节第一次出现键时先继承第 0 节的 offset；只处理以换行结尾的行，9 个文件最后一行没有换行，这一行被忽略 | 解析并保存；碰撞参数尚未接到 vspace |
+| 18 | 绘制：`plot`/`blit` 记下 FramePointer 当时的计数，渲染时按这个计数取关键帧，把对应 GIF 帧当作整帧 Sprite 画出，中心设为 −offset；之后脚本调用 `center(x,y)` 实际得到 `(x−offset.x, y−offset.y)` | canvas 命令增加帧号与偏移 |
+| 19 | 原版 GIF 解码每帧独立：不处理 disposal，忽略 Left/Top，透明索引保留调色板颜色、alpha 为 0；没有图形控制扩展的帧沿用上一帧的延迟和透明索引。游戏里 1,805 个 GIF 全是整幅帧，但有 13 帧依赖"透明处露出上一帧"，GIFLIB 式合成会显示上一帧像素，原版不会 | 宿主解码改为原版规则 |
+| 20 | `_regex_match` / `_regex_search`（regex.avs）是 MSVC `std::regex`（ECMAScript）的整串匹配和搜索，返回 bool | 用 `std::regex` 实现，按模式缓存 |
+| 21 | 液体：原版内部状态本身不可逐位复现（第 21 篇），回放时用录像里的查询结果 | 仅回放模式注册替身：动作类返回 0，查询类返回录像流里的值 |
+
+未确认：时间轴的循环标志来自 GIF 帧记录 +0x318，全模块找不到写入它的指令，按 0（不循环）处理。若为 1，三帧以上的时间轴在构建时会被打乱，所以实际应为 0；`step()` 本身总是取模，这个标志只影响构建。keyframe 对象和 `animation` 对象的方法、FramePointer 的 `create_keyframe`/`remove_keyframe` 未实现，本局没有调用。
+
+## 第四轮：第一段剧情对话
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 22 | 剧情脚本 VM（plang）由 game.exe、plang.avs、lang_squirrel 三处合作实现，规则见第 23 篇 | `tools/probe_plang.hpp`、`tools/test_plang.cpp` |
+| 23 | `talk.nut` 把 VM 实例交给 `canvas.plot`，VM 是 composition 的可绘制对象 | 接受并排入队列，暂不绘制 |
+| 24 | `canvas.line(x0,y0,x1,y1,r,g,b,a)` 排入一条 kind 2 命令，队列满时静默失败，并清掉修饰目标。加载画面的光点就是长度为 0 的线 | 排入队列，暂不绘制 |
+| 25 | `_input_wait_release(手柄×32[, 帧数])` 立即把该手柄 32 个字段 newslot 为 0。此后除四个方向外的字段都读 0，直到没有任何非方向键按住，或帧数用完（帧数默认 −1，即一直到松开） | 实现 |
+| 26 | `_system_get_renderfps` 返回 60 | 实现 |
+| 27 | `_gameobject_overload` 的方法名为 null（或找不到）时清除对应槽位 | 实现 |
+| 28 | vspace 的 `lookup_collisions`（bool）和 `direction_test`（int）宿主还没实现 | 和液体一样，回放时用录像里的结果（`rectrace.py input` 输出这两个流，录制器忽略不认识的流名） |
+
+比较报告里 `setposition` 有 1,107 串调用只是顺序不同。`talk.nut` 遍历以对象为键的表来更新说话对象的位置，顺序随堆地址变化，和音频那几串是同一类情况。
+
+## 第五轮：vspace 碰撞与输入保持
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 29 | vspace 查询：接触收集、单向 barrier、形状测试、四叉树候选顺序、推回、方向探测、接触列表，以及提交时由动画关键帧生成的子形状。规则见第 24 篇 | `tools/probe_vspace.hpp` 重写。306,913 次 `lookup_collisions`、20,840 次 `direction_test` 与原版全部一致后，去掉了这两个回放流 |
+| 30 | 输入的"保持"：游戏对象的保持组（`_input_set_hold_groupmask`，这里是 1）不活动时（例如 `_gameobject_limit_group(10, 24)` 冻结 10 帧），开启了保持的动作在冻结期间按下并按住不到 hold max 帧的，冻结结束时计数从 1 重新开始。宿主原来按"超过 30 帧后每 5 帧重复"猜测，是错的 | 照 input.avs 012f1a40 实现 |
+| 31 | vspace 的句柄参数不是整数时，原版以默认值 0 读取，找不到实体，静默返回 | 改为静默返回 |
+| 32 | 关闭 VM 时 plang 的 SqFunction 任务在引用表销毁后才释放线程，触发断言 | 关闭时跳过释放 |
+
+## 第六轮：浮点逐位一致，human-3 全部一致
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 33 | 脚本的数学函数（lang_squirrel 的 sin、cos、sqrt、pow、atan2 等 15 个）把 float 参数转成 double，调用 MSVC CRT 的 double 版本，再用 FSTP 舍入成 float。宿主的 sqstdmath 按 C++ 编译，选中了 float 重载（sinf 等），个别输入下最后一位不同，每帧累积，在第 3,139 帧放大到 3 ULP（第二轮第 13 项） | 宿主在标准数学库之后重新注册这 15 个函数，按 double 计算再转 float。glibc 的 double 结果舍入成 float 后与原版完全相同：整份录像 0 个浮点差异，`run_port_oracle.py` 的 `--ulps` 默认改为 0。网页版（emscripten/musl 的 double libm）还需要在浏览器里对照确认 |
+| 34 | 数学修正后，第一处差异移到第 8,274 帧（之前 11,844,151 条一致）：结算画面多行文字 `char_spacing` 为 2 时原版宽 142，宿主 140。布局（composition 0f375b10）中每个字符块，除行末最后一个外，都给行宽加 `char_spacing`；`\n` 也是一个块（没有字形，宽 0），它的间距记在下一行行首。所以换行之后的每一行都比按字符算出的宽 `char_spacing`。这只影响行宽和按行宽的对齐，不影响字形位置。自动换行产生的行没有这一项 | 宿主加行首量 `lead` |
+| 35 | 建块时（0f375460）`\r` 和 `\t` 的块直接释放，不进入布局 | 宿主跳过，不再报"未实现" |
+| 36 | 录像的帧号从 0 开始，最后一帧号为 N 的录像需要宿主跑 N+1 帧；原来的默认值少跑一帧，最后一帧（含一次唤醒）没有对照 | `run_port_oracle.py` 默认帧数改为最后帧号加 1 |
+
+## 当前对照结果
+
+用真人录像 `human-3`（当前版本录制，帧号 0–9,004，覆盖标题、故事模式、第一段剧情、第一关战斗和结算画面）驱动 Linux 宿主：
+
+- **12,591,449 条脚本记录与原版全部一致**，9,005 帧，浮点容忍为 0。vspace 碰撞全部由宿主自己计算。
+- 2,145 段同一原生函数的连续调用只在顺序上不同（音频和 `setposition`，见 PLAN 的 C 项），按规则视为相同。
+- 液体由宿主自己求解（第八轮、第 27 篇）。human-3 是异步调度下录的，这里按录像里的液体结果走；关闭结果流、对固定调度基准时，human-3 和 Marisa 都逐位一致。
+
+回归（第六轮）：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；不带 trace 的标题运行 543/543 完成；网页版重新编译通过（wasm 2,948,914 字节）。plang 与时间轴的单元检查这一轮没有改动相关代码，未重跑。
+
+## 第七轮：Marisa 录像
+
+### 液体查询复测
+
+从 Marisa 的 `.rpy` 副本移除 `_liquid_hitcount`、`_liquid_kill` 和 `_liquid_get_dynamiccount` 三条结果流，重算校验码。保留输入、存档、其他流和同步哈希。用 Windows 原版在隔离目录回放至第 3600 帧开始，分别逐条对照原 trace（`rectrace.py compare --until 3599`）。两个进程的 2,746,124 条脚本记录都与原录像一致，互相比对也一致，两个进程各通过 60/60 个同步检查。该段有 513 次 `_liquid_hitcount` 和 174 次 `_liquid_kill`，原录像的返回值全为 0。
+
+同一副本延长至第 11200 帧开始，经过第 7345 帧的第一次动态液体生成。原录像的这一段包含 1,021 次非零 `_liquid_get_dynamiccount` 和 589 次非零 `_liquid_hitcount`。同步检查报告第一个不同区间是 7440–7499。逐条对照定位到第 7459 帧，前 8,433,257 条脚本记录一致，接下来的 `_liquid_hitcount@liquid.avs+0x4b90` 返回值从原录像的 12 变为 11。总计 186 个同步检查中有 62 个区间不同。
+
+该差异在 Windows 原版自身的两次运行之间即可出现。现有证据将首次脚本可见差异收窄到动态液体生成后 114 帧，尚需直接观测粒子状态才能定位更早的内部变化。
+
+#### 关闭浏览器液体结果流
+
+`tools/run_web_oracle.mjs --no-liquid-streams` 将诊断开关传给宿主。液体接口继续执行宿主本地实现，比较器记录实际返回值。当前液体动作和查询仍是占位实现，动态粒子计数返回 0。
+
+Chrome 原速脚本对照跑到第 7999 帧，退出码 0。与录制时的 Windows trace 和新录的 Windows 无液体结果流 trace 对比，前 8,163,853 条脚本记录均按现有规则匹配，首差都是第 7348 帧的 `_liquid_get_dynamiccount`，两个 Windows 参考值均为 2，浏览器返回 0。原版在第 7345 帧首次调用 `_liquid_generate_dynamic`。
+
+隔离 Windows 原版又用同一份去掉液体结果流的 `.rpy` 回放了 8000 帧，记录器报告 0 次遗漏的按键或焦点变化。它与录制时的 trace 首次分歧仍在第 7459 帧，`_liquid_hitcount` 由 12 变为 11。将本次与上一次 Windows 无液体结果流的回放直接比较，前 8,444,734 条脚本记录逐条一致；第 7463 帧同一参数 `(4113, 227, 40, 60)` 的 `_liquid_hitcount` 分别返回 12 和 11。录像保存了输入、存档、结果和同步哈希，缺少用于区分这两条液体状态轨迹的内部状态。浏览器独立计算并同步至第 41471 帧仍待验证。
+
+#### Windows 粒子状态采样
+
+Windows 诊断开关 `--liquid-diagnostic-from 7345` 在脚本帧开头只读采样到 `liquid-state.bin`。比较工具是 `tools/compare_liquid_state.py`。采样记录队列读写游标、主线程请求和工作线程处理进度、粒子计数与位置和速度的原始位模式。遇到液体锁被持有、采样前后计数变化或无效粒子链时，该帧不用于粒子逐字比较。
+
+同一份 `marisa-liquid-unforced.rpy` 在隔离 Windows 原版回放两遍，均正常停止于第 7800 帧。第 7345–7799 帧全部采到稳定快照。两遍最早在第 7346 帧分叉，写游标均为 637，读游标分别是 635 和 634。首个粒子快照差异在第 7361 帧，上一帧脚本都提交了两次相同的粒子生成请求，第一遍读游标已到 651、有 12 个动态粒子，第二遍还在 649、只有 10 个。第 7362 帧两遍都回到 12 个粒子，但位置和速度已不同。脚本首差在第 7416 帧，同一个 `_liquid_hitcount(4212, 227, 40, 60)` 分别返回 2 和 1。
+
+`liquid.avs` 的 `avs_interactive` 增加请求计数并唤醒由内核创建的专用线程。线程运行后处理命令队列，按积压的更新请求推进模拟，再释放液体锁。第 7361 帧两遍的请求和处理计数都等于 7360，只有队列进度不同，因此这些计数也不能单独重建粒子生成时机。历史录像没有记录当时的命令消费边界。当前采样证明了调度分叉，浏览器独立模拟仍待完成。
+
+#### 固定 Windows 液体线程的消费边界
+
+Windows 诊断运行器的 `--liquid-frame-sync` 在 `liquid.avs` 正常发出帧更新信号时等待工作线程处理队列、完成更新并回到等待点。脚本初始化、世界大小变更和队列塞满时已有的唤醒也等待相应批次结束。同步只作用于液体线程自己的事件，依赖受支持版本的原版布局。启用时要求输入 `.rpy` 已移除液体查询结果流。
+
+用 `--frames 41472 --trace --no-record --liquid-frame-sync --liquid-diagnostic-from 1` 回放 Marisa 两遍，分别保留 `liquid-state.bin` 与 `trace.bin`。先用 `tools/compare_liquid_state.py` 比较第 1–41471 帧的快照，再用 `tools/rectrace.py compare --until 41471` 严格比较这两份脚本 trace。旧 `.rpy` 的同步哈希来自异步调度，验证新基准时应直接比较新跑出的两份数据。
+
+新实验使用的 `.rpy` 保留了原录像的起始存档及 15,287 条帧内按键和焦点变化，移除三条液体结果流。第一遍在第 41472 帧进入时正常退出。与历史 trace 前 8,301,863 条脚本记录一致，首差在第 7404 帧，`_liquid_hitcount(4233, 227, 40, 60)` 从历史录像里的 0 变为 1。第 7345 帧的两次动态粒子生成都发生在当帧液体更新之后，由第 7346 帧的液体更新消费，在第 7347 帧开头的快照中采到两个粒子。
+
+`marisa-liquid-sync-a` 和 `marisa-liquid-sync-b` 都正常完成第 41471 帧，15,287 条键盘和焦点变化均完整消费。两份 50,556,116 字节的状态文件逐字节一致，覆盖第 1–41471 帧，动态粒子字段、队列进度和静态粒子计数均匹配。两份 trace 严格对照得到 74,623,895 条一致的脚本记录。用第一遍的 trace 和粒子快照作为固定调度基准，第二遍独立验证其可复现性。
+
+Chrome 用同一份帧内按键记录与起始存档，关闭液体结果流后跑到第 7799 帧。与固定调度基准做 `--port` 对照，前 8,163,853 条脚本记录匹配，65 组音频调用按原规则重排，浮点容忍为 0。首差在第 7348 帧的 `_liquid_get_dynamiccount`，Windows 返回 2，浏览器液体占位函数返回 0。浏览器端仍缺本地液体求解。
+
+`run_web_oracle.mjs --no-liquid-streams` 现在会在写入浏览器虚拟文件系统前移除 `_liquid_` 的 `S` 行，并报告移除数量。Marisa 样本移除 22,353 条结果后再次运行到第 7799 帧，生成的浏览器 trace 与上次关闭结果流时逐字节一致。
+
+固定调度基准中有 25,967 帧包含动态粒子，单帧最多 130 个。该路线已覆盖 1,914 次动态粒子生成、4,223 次非零命中计数和 182 次非零清除结果。样本中未调用 `_liquid_hittest` 和 `_liquid_get_staticcount`。当前第 7348 帧的差异可用这份录像稳定复现。
+
+## 第八轮：液体求解器
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 37 | 液体引擎（liquid.avs）是带压力迭代的粒子流体：粘性、积分、删除、重新入格、密度与右端项、Gauss–Seidel 压力迭代、压力梯度、速度修正，计数网格供 `_liquid_hitcount`/`_liquid_kill` 采样。规则见第 27 篇 | 新增 `tools/probe_liquid.hpp`，每帧在脚本前执行一批（固定调度，等同录制器的 `--liquid-frame-sync`），14 个原生函数全部实现，替换原来的回放替身 |
+| 38 | 每一步的系数由积压决定，动态粒子为 0 的帧不推进"已处理"，所以第一批水出现时积压被截成 3（dt 4、重力 0.135），之后每帧 1，请求计数为 3 的倍数的帧走两步 | 照原版实现，粒子快照确认 |
+| 39 | `_system_sleep` 只在 trace 回放时注册，正常运行调用会失败 | 总是注册，参数检查与报错文字同原版，立即返回 |
+| 40 | 宿主构建允许 FMA 合并 | Linux 构建加 `-ffp-contract=off`（网页版本来就有）；`run_entry_probe.py` 的重建检查改为覆盖全部 `probe_*.hpp` |
+
+验证：宿主关闭液体结果流（`--no-liquid-streams`），与原版固定调度基准逐帧比较粒子快照（`--liquid-diagnostic`，与录制器同格式）和脚本 trace：
+
+- `story-marisa-1`：第 1–41,471 帧粒子状态逐位一致，脚本 74,622,031 条一致。
+- `human-3`：第 1–9,003 帧粒子状态逐位一致，脚本 13,274,970 条一致。
+- 网页版：Chrome（无头，`tools/run_web_oracle.mjs --script-only --no-liquid-streams`）跑 Marisa 全部 41,472 帧，trace 与 Linux 宿主的 trace 逐字节相同（1,426,722,253 字节），所以 wasm 的数学函数（musl 的 double 结果舍入成 float）和液体也与原版逐位一致。
+
+不关闭液体结果流时（例如 `run_port_oracle.py human-3`），脚本照录像里的结果走，宿主算出的结果只做影子对照。human-3 是异步调度下录的，影子对照会显示不一致（第一处在第 2,729 帧），这是原版调度的不确定性，不是求解器的问题。
+
+回归（第八轮）：宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；human-3 带结果流仍为 12,591,449 条全部一致；不带 trace 的标题运行 543/543；网页版重新编译通过（wasm 2,965,701 字节）。
+
+## 第九轮：灵梦故事模式录像
+
+用户在 Linux 上用录像 mod 录了两份灵梦故事模式。
+
+**reimu-1**（115,544 帧，录制时没开固定调度）：去掉液体结果流、原版加固定调度回放时，第 4,308 帧出现第一批动态水，第 4,380 帧起就和用户的实际操作分开了（同步检查 1,925 个中 1,804 个不同）：重新计算的水和录制时异步调度下的水不同，之后的输入落在不同的局面上。按键本身逐个按原位置读回，没有遗漏。这份基准与宿主的对照仍然有效（两边走的是同一条确定的路线）：粒子状态全部 115,543 帧逐位一致，脚本 177,497,562 条一致。
+
+**录制时开固定调度**：录制器原来只允许回放时用 `--liquid-frame-sync`，现在录制时也可以（`run_recorder.py`、`run_recorder_windows.py`），这样录下的水本身就是可复现的那一种。验证：用 human-3 的输入合成录制一份（开固定调度），去掉液体结果流后固定调度回放，150/150 同步检查通过。
+
+**reimu-2**（93,616 帧，开固定调度录制）：去掉液体结果流后原版回放，1,560/1,560 同步检查全部通过，完全跟随用户的实际操作。宿主对照中补了：
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 41 | 关卡副标题用了注音 `\R[湿地|シメジ]`（第 7,859 帧）。注音块用自己的样式（大小 8、同一字体、粗细 0，构造函数 0f373b30 设定，没有 setter），只有第一个基字块带注音，所在行的行高取 `(int)注音高 + 字高 + 1`；绘制（0f374440）时注音按基字跨度平均分布或整体居中，y 为基字顶部减注音高减 1 | `probe_text.hpp` 实现解析、行高和绘制；粗细 0 按常规粗细绘制（未截图核对） |
+| 42 | trace 超过 2 GB 时宿主写不下（32 位无大文件支持） | Linux 构建加 `-D_FILE_OFFSET_BITS=64`；`rectrace.py` 改为内存映射读取 |
+| 43 | 像素着色器读取了没有绑定纹理的槽位，宿主报错停止。Direct3D 11 读未绑定的槽位得到全 0 | 绑定一张 1×1 全 0 纹理 |
+| 44 | `_input_get_asyncstate(code)`（012f88b0）：窗口不在前台时为 false，否则让对应设备临时启用后查询（012f2100）。设备 0 是键盘（与每帧轮询同一个查询 012f34b0），1–4 是 XInput 手柄（012f3720），之后是被录制器隐藏的 DirectInput 设备。脚本查询 280（手柄 1 的 0x18）和 12 | 键盘查询与每帧轮询共用 `key_query`；没有手柄数据时手柄查询为 false，回放里有手柄数据时报"未实现" |
+| 45 | `_input_invalid_period(VPAD_ID, 帧数)`（012f9160）：计数不为 0 时该手柄的键都按松开处理、计数从 0 重来，正数每帧减 1；立即把 32 个字段写 0 | 实现 |
+| 46 | `_random_create_generator(算法[, 种子])`（random.avs 0f8c1b70）：算法 1 为 MT19937（默认种子 5489），其余为 std::minstd_rand（初值 1）；`srand` 返回 0，`rand`/`_call` 返回 `next() & 0x7fffff` | 用标准库的 `std::mt19937` 和 minstd 算式实现 |
+
+目前宿主跑 reimu-2 到第 47,771 帧，此前 71,449,273 条脚本记录与原版一致；下一处缺口是 `_fileparser_opencsv`（fileparser_sq.avs，调试版构建，自带 CSV 解析）。
+
+## 第十轮：reimu-2 后半
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 47 | `_fileparser_opencsv(path)`（fileparser_sq.avs 0fa31410，调试版构建）包装 game.exe 的 `AVS::FileFormat::CSV`，即 `probe_plang::Table` 重建的表。文件不存在时不返回值。实例：`get(列, 行)`、`set(列, 行, 文字)`、`_get`（`row`、`column`、`codepage`，整数下标得到行对象）、`_nexti`（行 0..row−1）；行对象 `_nexti`（列 0..column−2）、`_get(列)`；另有插入、删除、交换行列和格子的方法 | 实现读取部分；编辑方法报"未实现"；`codepage` 只在有 UTF-8 BOM 时给 65001，否则报"未实现"（原版会检测编码） |
+| 48 | 第 51,588 帧：`image.height` 读 GIF 资源（fire_ball.gif，64×32、4 帧）得到 128。资源报告第一个关键帧精灵的纹理大小（0f37e790 → 0f381960），各帧在同一张纹理里竖向排列 | 多帧图像的高度为帧高 × 帧数；超过 16,384（D3D11 纹理上限，原版会换列排）时报"未实现" |
+| 49 | `canvas.plot` 画 tilemap 的格子（`map.chip[id]`）和多帧图像（动画格子） | 格子画它的精灵（格子图像和区域），多帧图像画第 0 帧（动画帧属于绘制工作，PLAN A2），脚本看不到区别 |
+| 50 | canvas 的 `set_clippingarea(l, t, r, b)`、`default_clipping(i, 6 个数)`、`default_color(i, r, g, b)`、`default_blend(i, mode, alpha)`（composition 0f388530/0f3886b0/0f3887f0/0f3888e0）先检查参数个数（报错文字同原版），结束修饰链，不返回值 | 实现脚本可见的部分；对绘制的效果还没做 |
+| 51 | `_gameobject_capture_interface(h)` 重新读取对象的 7 个回调方法，表里没有的键保留原来的回调 | 实现 |
+| 52 | 第 55,787 帧的"rand 不同"是对照的误报：宿主的 vspace 句柄是从 1 开始的小整数，和脚本里的普通整数（rand 结果）相同，对照把那个整数当成句柄重新编号。原版的句柄是堆地址 | 句柄从 0x40000000 开始 |
+| 53 | 第 62,134 帧：新登记的实体（一根竖直的长矩形）第一次查询，原版没有碰到单向平台，宿主碰到了。构造函数不初始化当前边界，前两次查询的单向 barrier 判断用的是这块堆内存原来的内容（第 24 篇"新实体的边界没有初始化"） | 录制器 `--vspace-log` 记下原版的值，宿主 `--vspace-memory` 按创建顺序使用；没有记录时用第一次算出的边界 |
+| 54 | 第 66,267 帧：玩家攻击判定的子形状移到世界上沿之外、被摘出四叉树之后，原版仍然碰到了对手。原版收集候选时不检查层级，摘出的节点（层级、码为 −1）按 64 位下标回绕，把根格和低层格子重复走一遍（第 24 篇"四叉树与候选顺序"）。录制器 `--vspace-queries FROM TO` 记下每次查询前后节点的层级、码、缓存和结果，才看清这一点。顺带补上了候选缓存（第 24 篇"查询"第 3 步，原来文档里有、宿主没有实现）：先误以为空间版本只在销毁时变，human-3 和 Marisa 随即在第 2,720、3,178 帧出现差异；+0x3d8 就是四叉树的 +0xa8，入格、摘出都会变 | 摘出的节点照原版收集；按四叉树版本实现候选缓存 |
+| 55 | 网页版跑 reimu-2，第 35,960 帧 `_audio_play` 失败：wasm 堆上限 1 GB，播 BGM 时分配不到内存。Linux 宿主跑完这份录像峰值常驻 1,529 MiB（含 SDL 和 GL 驱动），资源缓存最后有 17,533 项，宿主看来没有像原版那样释放资源 | 网页版上限改为 2 GB；内存占用本身另行处理 |
+| 56 | 网页版第 73,557 帧：结算画面的一个数字原版是 0，网页版是 23000，中间没有原生调用，是脚本里浮点转整数的结果。x86 的 cvttss2si 对 NaN 和超出范围的值都给 INT_MIN（−2147483648），emscripten 默认的饱和转换给 +∞ → INT_MAX、NaN → 0，脚本再把它限制到 0..23000 | 网页版编译加 `-mno-nontrapping-fptoint`，越界转换与 x86 相同 |
+
+另外两处工具问题：
+
+- `run_entry_probe.py --saves-from` 原来把存档放在固定的 `work/entry-probe/userdata-oracle`，每次运行先删掉重建，同时跑的几份对照会互相删换存档（一份 Marisa 因此在第 0 帧读存档时就不同）。现在每次运行用自己的临时文件夹（存档和挂载表），结束后删除，可以并行跑。
+- 宿主不带 `--trace` 时是另一种配置（屏幕 1280×720、没有对照用的固定项），帧号和原版对不上，`--vspace-memory` 因此要求同时给 `--trace`。
+- 同时启动的几份运行会同时重建宿主，争用同一个临时文件；构建现在加了文件锁。
+- 非 SDL 版宿主从液体那一轮起编译不过（`liquid_diagnostic`、`delayload_requests` 和 `system_renderfps` 只在 SDL 版里有）；文字检查的测试程序按 C++11 编译，第九轮注音的写法需要 C++14。两处都已修好。
+
+第 53 项是原版自身的不确定性：两次原版回放里，30,610 个新实体中有 2,812 个起始边界不同（多是指针一类的值，看进程堆里东西落在哪里）。所以带 `--vspace-memory` 的宿主要对照同一次原版运行的 trace。reimu-2 的基准因此换成 `reimu-2-sync2`（原版固定调度回放，同时写 trace、粒子快照和 vspace 内存记录，1,560/1,560 同步检查通过）。
+
+两次原版回放的脚本 trace 本身逐条相同（135,319,540 条），粒子状态也相同：这份录像里起始边界的差别没有影响到脚本。
+
+**结果**：宿主带 `reimu-2-sync2` 的 vspace 记录、关闭液体结果流，跑完整份 reimu-2：
+
+- **135,319,540 条脚本记录与原版全部一致**（93,616 帧，浮点容忍 0；17,899 段同一原生函数的连续调用只在顺序上不同）。
+- 粒子状态 93,615 帧逐位一致（第 4,855 帧开始有水）。
+- 网页版（Chrome 无头，`run_web_oracle.mjs --script-only --no-liquid-streams --vspace-memory …`）跑完 93,617 帧，trace 与 Linux 宿主逐字节相同（2,630,808,898 字节；第 55、56 项之后）。
+- 40,125 个新实体的起始边界全部按序用上。前两次查询里的单向 barrier 判断共 653 次，按"第一次算出的边界"与原版不同的有 43 次，按 0 算有 610 次。
+
+回归（第十轮）：human-3 12,591,449 条、Marisa 74,622,031 条、reimu-1 177,497,562 条仍全部一致（这三份没有 vspace 内存记录，新实体用第一次算出的边界）；宿主检查 52 项、canvas 31 项、文字 32 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过。
+
+## 第十一轮：autoplay 分支的录像（2026-11-29）
+
+另一台设备在 `autoplay` 分支交回两类录像（`AUTOPLAY.md`）：
+
+- **原版录像**（`share/easy-native-20261129/`）：自动游玩控制器在 Windows 原版上录的两份 Easy 故事模式通关，芙兰朵露 50,267 帧（录像格式 1），村纱 69,204 帧（格式 2，多一个 `VBND` 块，存原版新实体未初始化的碰撞边界）。
+- **宿主录像**（`recordings/`）：在网页版宿主上带 agent 录的按键脚本和起始存档，`menus-1`、`pause-marisa-1`、`practice-marisa-1`、`practice-marisa-2`、`story-kanako-1`（神奈子）、`story-marisa-1`。
+
+**基准**：
+
+- 原版录像用 `run_recorder.py --play … --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log` 在 Proton 下回放：芙兰 837/837、村纱 1,153/1,153 个同步检查通过。
+- 我们的录制器只读格式 1。村纱这份先去掉 `VBND`、格式号改回 1、重算校验（写 `VBND` 和按它回放的录制器改动不在仓库里）。去掉后同步检查仍全部通过：这条路线在 Proton 下不依赖那些边界。宿主照常用同一次运行的 `vspace-memory.bin`。
+- 宿主录像用 `run_recorder.py --input <input.txt> --saves <saves> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --frames N`。
+- 宿主一律用原版 trace 转出的输入（`rectrace.py input`，带 `getevent` 等结果流），加 `--no-liquid-streams --vspace-memory --liquid-diagnostic`。
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 57 | 村纱第 17,374 帧：对话气泡的文字是 `\S[14]\C[40,40,40]…`，宿主的 textbox 对 `\S` 报"未实现"，`plot` 失败 | 按建块函数 0f375460 实现富文本命令：`\S`、`\W` 改此后字形的字号和粗细，其他字母的命令吞掉，没有 `]` 时丢掉反斜杠；行高仍从 textbox 自己的字号起算（第 7 篇） |
+| 58 | 村纱第 53,401 帧：一个实体的接触列表里两个敌人的先后对调。原版第 4 关（`_vspace_set_worldmetrics(1600, 384, 4, 128)`）建树的层数循环跑满而结束，p2 停在最后一轮的值，格子单位是 116，宿主算成 58，每个节点都深了一层，候选的遍历顺序因此不同 | 改正单位（第 24 篇）。录制器 `--vspace-queries` 在 'R' 之后加记候选缓存（'K'）和接触（'C'）的实体指针，按创建顺序对应宿主的句柄：改正后该帧 22 个候选列表、7 个接触列表与原版逐项相同 |
+| 59 | 截图对照（第 28 篇）：芙兰的存档不调 `_system_set_clientrect`，宿主窗口停在 1280×720，画布按窗口尺寸算，1920×1080 的画面只画出左上角 | composition 的屏幕是游戏配置的分辨率（`_SCREEN_*`），客户区只是窗口。见第 28 篇第四轮 |
+| 60 | 截图对照：村纱的符卡立绘以 blend alpha 11.7 画，原版保留图片自己的渐隐，宿主整块不透明 | 原版内置像素着色器先 `mov_sat` 顶点颜色（第 28 篇第四轮） |
+
+`getevent` 的影子对照在芙兰有 87 处、村纱有 138 处不一致。这是 plang 读未初始化事件字节的已知情况，按录像结果走。
+
+**结果**（浮点容忍 0；液体为逐帧粒子快照）：
+
+| 录像 | 帧数 | 脚本记录 | 液体 | 网页版 trace |
+| --- | ---: | ---: | --- | --- |
+| 芙兰 Easy 通关 | 50,267 | 66,745,475 一致 | 50,266 帧逐位一致 | 与 Linux 宿主逐字节相同（1,312,836,523 字节） |
+| 村纱 Easy 通关 | 69,204 | 94,004,005 一致（vspace 21,503 个全部用上） | 逐位一致 | 相同（1,860,678,558；改正后的构建） |
+| menus-1 | 3,900 | 2,519,097 一致 | 一致 | 相同（49,419,212） |
+| practice-marisa-1 | 4,530 | 3,676,710 一致 | 一致 | 相同（72,527,880） |
+| pause-marisa-1 | 6,900 | 5,843,973 一致 | 一致 | 相同（112,340,965） |
+| story-kanako-1 | 7,100 | 7,425,612 一致 | 一致 | 相同（139,939,986） |
+| story-marisa-1 | 11,100 | 11,405,698 一致 | 一致 | 相同（217,172,565） |
+| practice-marisa-2 | 11,450 | 15,913,392 一致 | 一致 | 相同（297,596,428） |
+
+宿主录像和芙兰的网页版 trace 是在第 58 项之前的构建上跑的。改正之后，这七份在 Linux 宿主上重跑，脚本记录数不变、仍然一致。
+
+回归（第十一轮）：human-3 12,591,449 条、Marisa 74,622,031 条、reimu-1 177,497,563 条（多跑一帧）、reimu-2 135,319,540 条仍全部一致；宿主检查 52 项、canvas 31 项、文字（含新的富文本检查）34 项、tilemap 26 项、gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项全部通过；网页版重新编译通过（wasm 3,070,224 字节）。
+
+## 第十二轮：音乐室、按键设置、暂停后重新开始（2026-11-29）
+
+`AUTOPLAY.md` 的"接口需求"列了 autoplay 进不去的三个画面缺的原生函数。按原版实现后，用 autoplay 分支的 agent 在宿主上录了三段，再与原版对照：
+
+| # | 原生函数（原版位置） | 原版行为 |
+| --- | --- | --- |
+| 61 | `_audio_enable_analyze(b)`（audio_xa2 08d97a50） | 一个 bool，设全局开关，不返回值；参数个数不对时报错文字是 `_audio_is_playing` 的用法（原版照抄错了） |
+| 62 | `_audio_get_freqamount(i)`（08d97880，分析在流式解码回调 08d92e60） | i 按无符号比较，小于 56 返回表里的值（double 转 float），否则 0。开关打开且 BGM 是 16 位立体声时，每解码一块（N 帧）就算 8 个八度 × 7 段：f0 = 55·2^o，f = f0 + b·(f0/7)，值 = 0.9 ·（f ? 2 : 1）/ N · Σ x[i]·cos((f / (N / rate)) · (2π / N) · i)，x 是第一声道的 16 位样本（`f / (N / rate)` 是原版的写法，不是 DFT 的频点）；开关关着时整表清零。对照运行里固定为 −100.0（录制器的 audio 固定项），宿主同样；原版每次给 XAudio2 补一块缓冲就 `ov_read` 一次（最多 0x8000 字节、16 位），所以 N 是一个 Vorbis 包的输出，常见的长块是 1,024 帧，rate 是文件自己的采样率，表大约每帧变一次，算的是正在播放的下一块（两块缓冲）。宿主普通运行按同样的块：从自己 48 kHz 解码的 BGM 里按源采样率的间隔取 1,024 帧、取播放位置的下一块，块变了才重算整张表（2026-12-04；原来固定取播放位置之前 8,192 帧，值小得多，音乐室右下的频谱块几乎不动）。网页版不保留 PCM，返回 0 |
+| 63 | `_input_get_char([设备])`（input.avs 012f8a70 → 管理器 012f2020） | 返回按下的键或按钮码 \| 设备 << 8，没有按下返回 0。设备 −1（不给参数）依次问键盘和四个 XInput 设备（问的时候临时启用）。键盘（012f3630）先报滚轮标志（0xd9/0xd8），再从 VK 0 到 0xb7 找第一个 GetAsyncKeyState 按着的，跳过 Alt（0x12、0xa4、0xa5，不查询），不看窗口是否在前台；手柄（012f2da0）找第一个按下的按钮 0..31 |
+| 64 | `_input_get_devicename([设备])`（012f8cb0 → 设备 +0x24） | 键盘 "Keyboard"，XInput "XInput Device #1".."#4"；设备 −1 或列表之外返回 null（`xor eax,eax`，不是报错）。宿主原来对什么都返回 "Keyboard" |
+| 65 | `_input_assign(动作, 键)`（012f86c0 → 012f3140） | 动作取低 8 位（`pad << 5 \| 字段`，四个 `_vpad`），键取 16 位；每个动作按顺序最多 15 个键，重复也记，第 16 个被拒绝但原生函数照样不返回值。宿主原来只收 0..31（"prototype supports pad 1"），按键设置给 2–4 号 pad 赋默认键时就停了；也原来会去掉重复的键 |
+| 66 | `_input_getstate(动作)`（012f87e0 → 012f3270） | 该动作现在按着的键的个数（逐个问设备，与每帧更新同一个查询），不是按住的帧数。宿主原来返回帧数 |
+| 67 | 每帧更新（012f1a40） | 四个 pad 各 32 个动作，依次查询、计帧，作废期和等待松开按 pad 分开。宿主原来只算 1 号 pad，其余写 0 |
+| 68 | `_composition_hold_resourcecache()` / `_unhold_…`（composition 0f386ce0/0f386d00） | 调资源缓存的 +0x1c/+0x20，不检查参数，不返回值。宿主的缓存本来就不释放（BGM 解码除外），什么都不用做 |
+
+另外，网页版以 4 倍速试跑时 `audio voice limit reached`：Web Audio 按真实时间结束声音，比实时快的运行里声音堆满 256 个。原版没有脚本碰得到的上限，宿主改为到上限时停掉最早的音效。
+
+**对照**（宿主录：`run_entry_probe.py --autoplay <agent> --record`；原版：`run_recorder.py --input --saves --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`；宿主用原版 trace 转出的输入、`--vspace-memory`）：
+
+| 录像 | 帧数 | 内容 | 脚本记录 | 网页版 |
+| --- | ---: | --- | ---: | --- |
+| menus-2 | 4,800 | 设置 → 按键设置（`_input_get_char` 25 次，其中一次 27），说明书 | 3,092,333 一致 | 逐字节相同（60,665,372） |
+| musicroom-1 | 3,600 | 音乐室，放一首曲子（`_audio_enable_analyze` 2 次、`_audio_get_freqamount` 5,618 次） | 2,482,479 一致 | 相同（48,514,866） |
+| pause-marisa-2 | 9,600 | 魔理沙教程：暂停 → 继续，暂停 → 重新开始（hold/unhold），暂停 → 回标题 | 7,919,455 一致 | 相同（152,295,067） |
+
+三段的粒子状态都逐位一致。录像在仓库的 `recordings/` 下（按 `AUTOPLAY.md` 的格式）。
+
+录像格式 2：录制器现在把 vspace 新实体未初始化的边界记进录像（`VBND`）、回放时写回，格式与另一台设备的实现相同（第 25 篇"实体边界"）。
+
+回归（第十二轮，输入改动之后）：human-3 12,591,449 条、Marisa 74,622,031 条、reimu-1 177,497,563 条、reimu-2 135,319,540 条、芙兰 66,745,475 条、村纱 94,004,005 条，以及第十一轮六份宿主录像（2,519,097 / 3,676,710 / 5,843,973 / 7,425,612 / 11,405,698 / 15,913,392 条）仍全部一致；宿主检查 57 项（含新增的原生函数检查）通过；网页版重新编译通过（wasm 3,073,405 字节）。
+
+## 第十三轮：表的初始大小（2026-11-29）
+
+对照一直有一条放宽：同一个原生函数的一串连续调用只在顺序上不同时算一致（`setposition`、`_audio_set_volume`、`_audio_stop`，村纱一份就有一万多串）。PLAN 的 C 项推测是"遍历以对象为键的表，顺序随堆地址变化"。查下来不是。
+
+menus-1 第 0 帧的 `_audio_set_volume`：`200_sound.nut` 的 `setvolume` 用 `foreach` 遍历 `se.contents` 和 `bgm.contents`，键是文件名去掉扩展名的字符串，表都是 `{}`（NEWOBJ 大小 0）建的，再按 `_system_find_file` 的顺序一个个加。文件顺序、创建顺序两边相同，SE 的 160 个两边遍历顺序也相同，只有 BGM 的 26 个不同。按 Squirrel 3.1 的表（`sqtable.cpp`：主位置、空闲节点从末尾取、满了 rehash 成两倍并按旧节点顺序重新插入）模拟：从 4 个节点开始（4 → 8 → 16 → 32），得到的就是宿主的顺序；直接从 32 个节点开始，得到的正是原版的顺序。
+
+原版 lang_squirrel3.1.avs 的 SQTable 构造函数（05db0000 镜像的 0x5dddc40）在把容量翻倍到所要求的大小之前先装入 0x20：新表从 32 个节点开始，而 Squirrel 3.1 源码是 `MINPOWER2`（4）。rehash（0x5dddef4 起）照旧：容量至少按 4 算，大于 4 时才缩小。所以原版改的只是构造时的初始大小。
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 69 | 原版的新表从 32 个节点开始（宿主是 4），表的布局和 `foreach` 的顺序因此不同：键超过 3 个的表在宿主上要 rehash，链的顺序随之改变 | 构建时把本地 Squirrel 的 `sqtable.cpp` 改为从 32 开始（`run_entry_probe.squirrel_as_original`，宿主和网页版的构建都先调用它；`work/vendor` 不在仓库里） |
+
+结果：全部 16 份录像（human-3、Marisa、reimu-1、reimu-2、芙兰、村纱、menus-1、menus-2、musicroom-1、pause-marisa-1/2、practice-marisa-1/2、story-kanako-1、story-marisa-1）都与原版一致，而且**没有一串调用需要换序**（改正前，例如 reimu-2 有 17,899 串、村纱 14,590 串、human-3 2,145 串）。所以 `rectrace.py compare --port` 不再默认放过换序，要 `--allow-reorder` 才打开（"对照规则"）。网页版重新编译，musicroom-1 的 trace 仍与 Linux 宿主逐字节相同。
+
+
+## 第十六轮：依神姐妹、神奈子、饕餮的录像（2026-11-30）
+
+另一台设备在 `autoplay` 分支的 `share/autoplay-stop-20261130/` 交来四份 Windows 原版录像（格式 2，带 `VBND`）：依神姐妹 Easy 通关 95,072 帧、神奈子 Easy 通关 92,143 帧、饕餮推进最远的一局（第 8 关失败）123,169 帧、饕餮第 8 关练习通关 22,948 帧。按第十一轮的做法：原版加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8` 回放得到基准（同步检查 1,584 / 1,535 / 2,052 / 382 次全部通过），宿主用原版 trace 转出的输入、录像内嵌的存档和那次运行的 vspace 记录回放。
+
+饕餮两份一开始就全部一致（184,098,488 条、40,478,200 条，粒子状态逐位一致，网页版逐字节相同）。另外两份各查出一处：
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 70 | 对象的回调出错时原版不中止：依神姐妹第 43,877 帧，紫苑的 `p_jyoon_a3fire.interactive` 调 `check.nut` 的 `raytest_terrain`，读 `world.mapdata.gridsize` 报错（这时的 mapdata 没有这个键，原版同样报错，trace 里是 `callret -1`）。gameobject.avs 调 construct / destruct / interactive / determination / plot / message / kill 都不看结果：`_gameobject_interactive` 照样返回 0、继续下一个对象，出错的对象留在树里，下一帧照常调用（`_gameobject_spawn` 也不看 construct 的结果，0f3c4970）。宿主原来把回调的错误当成原生函数的错误抛出，整个 VM 停下 | `probe_gameobject.hpp` 的 `call` 不再抛出（错误由 VM 的错误处理打印），工厂出错仍然抛出（没有对象）；gameobject 的接口检查改为原版的行为（构造失败的对象留下，析构失败的对象照样移除，interactive 出错不中断遍历） |
+| 71 | 四叉树格子的遍历快照：神奈子第 60,031 帧一次接触查询的接触顺序不同。逐条对照候选（录制器 `--vspace-queries` 加新的 setter 记录和 `--vspace-watch`，见第 24 篇"逐条对照候选"），最早的差别在第 60,030 帧：原版的候选里少了几个刚被方向测试移到根格的子形状。01323f40 遍历一个格子时，如果这个格子一次取出了超过 48 个实体，就把这串记下来（格子 +0x2c、+0x30），以后再遍历这个格子直接复制记下的这串，不读链表。从格子里摘出实体（01323aa0）和把实体放进格子（01323800）会清掉记录；setter 和视野外的实体移到根格时直接插进根格的链表，不清根格的记录，所以根格这时很大时，之后移到根格的实体在别的实体查询时看不到 | `probe_vspace.hpp` 按原版保留每个格子的遍历快照（`snapshots_`），清除的时机与原版相同 |
+
+结果：四份都与原版逐条一致，粒子状态逐位一致：依神姐妹 164,672,688 条、神奈子 158,223,075 条、饕餮最远的一局 184,098,488 条、饕餮第 8 关 40,478,200 条。宿主改动之后全部旧录像重跑，仍全部一致（human-3 12,591,449 条、Marisa 74,623,191 条、reimu-1 177,497,562 条、reimu-2 135,319,539 条、芙兰 66,745,474 条、村纱 94,004,004 条和九份宿主录像；后四份比上次少一条，是这次 `--frames` 少跑了最后一帧的帧号，比到的都相同）；gameobject 28 项、vspace 原版指令对照 512 组加脚本检查 23 项通过。网页版（改动后重新编译）的依神姐妹、神奈子 trace 与 Linux 宿主逐字节相同；饕餮两份在改动之前跑过网页版，也逐字节相同。
+
+截图（第 28 篇的做法，每 600 帧一张）：依神姐妹 158 张、神奈子 152 张、饕餮最远的一局 205 张、饕餮第 8 关 38 张，完全相同的分别 24、20、26、6 张。大差异集中在用 `steam_fluctuation.fx` 的两关（瀑布 `stage_waterhell`、温泉街 `stage_town`），属于第 28 篇的 `int frame` 着色器。
+
+## 第十七轮：灵梦、魔理沙 Normal 通关（2026-12-01）
+
+`autoplay` 分支的 `share/normal-native-20261201/` 交来两份 Windows 原版录像：灵梦 Normal 通关 73,351 帧、魔理沙 Normal 通关 69,175 帧（格式 2，带 `VBND`，零败北零续关，到结局）。第一次有 Normal 难度。原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`，同步检查 1,222 / 1,152 次全部通过。
+
+灵梦一开始就全部一致（99,928,243 条，粒子状态逐位一致）。魔理沙查出一处：
+
+| # | 发现 | 处理 |
+| --- | --- | --- |
+| 72 | 画布参数不检查是不是有限数：魔理沙第 45,714 帧，脚本对一个画布对象 `translate(NaN, NaN)`，原版照样返回对象（这个对象就画到没有位置的地方），宿主原来要求画布的数值参数都是有限数，报错后 trace 从这里分开 | 画布的 color/blend/center/scale/rotate/translate/clipping、blit、精灵区域只检查是数，照存原值；vspace 的世界尺寸（原版对 NaN 的处理没查）仍要求有限数。canvas 检查里把原来"1e100 报错"的一项改成接受非有限数 |
+
+结果：两份都与原版逐条一致，粒子状态逐位一致：灵梦 99,928,243 条、魔理沙 106,042,943 条。网页版（改动后重新编译）的两份 trace 与 Linux 宿主逐字节相同（1,982,572,991 和 2,090,196,893 字节）。改动之后的回归（两份 Normal 已加入 `regress_all.sh`）：全部 20 份录像和 human-3 仍与原版一致；canvas 检查 31 项通过。
+
+截图（每 600 帧一张，原版用 `--capture` 加 `--speed 8`，截图前后自动降到 1 倍速，每份约 6 分钟）：灵梦 122 张，完全相同 30 张、少于 5,000 像素 115 张；魔理沙 115 张，完全相同 28 张、少于 5,000 像素 109 张（修改前后相同：那个位置是 NaN 的对象本来就看不见）。合计 307,476 个不同像素，多数差值不超过 4，没有新的大差异。
+
+## 第十八轮：剛欲な挑戦（2026-12-02）
+
+PLAN 的录像覆盖里，挑战模式（「剛欲な挑戦」）一直缺一份能进去的存档。解锁条件从脚本里查到：`story_select.nut` 进场时设 `is_gouyoku_selectable = "toutetu" in savedata.current.ending_count`（同一处 `is_toutetsu_selectable = "flandreC" in ending_count`），`session_data.nut` 的 `on_gameclear` 在 `character_clear_count` 里第一次出现饕餮时提示"MODE「強欲な挑戦」が解放されました"——也就是用饕餮通关一次。现有的录像都没有饕餮的通关（autoplay 只到第 8 关）。
+
+做法：
+
+1. 原版把灵梦 Normal 通关录像放到底，取回放写出的存档（`work/oracle/rn-endsave-saves`）。通关只改了灵梦的通关、使用、结局次数和 BGM 计数，没有单独的解锁标记。
+2. 在这份存档副本的 `ending_count` 里补上 `toutetu = 1`（`tools/save_codec.py` 读写，三个槽位都补），得到 `work/oracle/challenge-saves`。
+3. 宿主上用 autoplay 的 `story_route.nut`（`autoplay_profile <- "challenge"`）录 15,000 帧（`work/recordings/challenge-1`）：标题 → 进入挑战，灵梦 `gouyoku_reimu_stage1` → `gouyoku_battle`（第 2,654 帧起，对魔理沙）→ 第 4,100 帧暂停再继续 → 这一场没有赢，第 13,332 帧结算 → 回到标题。
+4. 原版用同一份按键和存档跑基准（`--input … --saves … --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`），宿主带那次的 vspace 记录回放。
+
+结果：宿主一开始就与原版全部一致，22,390,720 条，不用改。原版 trace 转成的输入（`rectrace.py input`，带原版的机器状态流）在网页版回放，trace 与 Linux 宿主逐字节相同（443,556,138 字节；直接用宿主录的按键时，网页版的 `_system_get_systemmetrics` 是浏览器的 1920，不是这台机器的 3120，所以要用转换后的输入）。截图 25 张：完全相同 4 张、少于 5,000 像素 16 张，合计 95,292 个像素，最多的第 5,100 帧 12,555 个，是星星精灵和光点上零散的小块（第 28 篇的旋转精灵一类）。已加入 `regress_all.sh`。
+
+还没有覆盖的：赢下一场之后的流程（`update_gouyoku_win_01`–`04` 进下一场）和挑战的通关；这份 agent 打不赢。另外 agent 在挑战输了回到标题后，结算画面的 `state` 仍是 2，agent 把场景一直当作结算；`story_route.nut` 改为标题优先（改前改后录到的按键在前 6,000 帧完全相同）。自由对战：`freebattle.nut` 这个场景存在，但别的脚本里都没有出现 `freebattle` 这个名字，标题菜单里也没有入口。
+
+## 第十九轮：神奈子、村纱 Normal 通关（2026-12-02）
+
+`autoplay` 分支的 `share/normal-native-20261202/` 交来两份 Windows 原版录像：神奈子 Normal 通关 81,819 帧、村纱 Normal 通关 88,257 帧（格式 2，带 `VBND`，第一话到第七话零败北零续关，到结局）。原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`，同步检查 1,363 / 1,470 次全部通过。
+
+结果：两份宿主一开始就与原版全部一致，不用改：神奈子 145,243,555 条、村纱 129,332,859 条，粒子状态逐位一致。网页版两份 trace 与 Linux 宿主逐字节相同（2,851,333,865 和 2,582,131,061 字节）。已加入 `regress_all.sh`；宿主没有改，没有重跑回归。
+
+截图（每 600 帧一张）：神奈子 136 张，完全相同 30 张、少于 5,000 像素 127 张，合计 223,353 个像素；村纱 147 张，完全相同 31 张、少于 5,000 像素 137 张，合计 231,453 个像素。最多的两张：神奈子第 14,100 帧 39,474 个像素，几乎都在画面左边的蓝色光柱上（约 130 像素宽的渐变），差值多不超过 3（超过 4 的约 1,700 个），没有逐条查；村纱第 58,500 帧 50,364 个像素，在「世界の在り方を変える黒い水」的气泡高光上（缩放的精灵，第 28 篇的旋转精灵和 bloom 一类）。
+
+## 第二十轮：手柄（XInput、DirectInput）（2026-12-02）
+
+PLAN 的 E 里一直写着端口宿主不模拟手柄，手柄录的录像只能在原版上回放。这一轮按原版 input.avs 在宿主里还原两种手柄。
+
+**原版的读法**（input.avs）：
+
+- 设备表：0 是键盘，1–4 是 XInput 槽位 0–3（类 012f3720，虚表 0130a358），5 起是 DirectInput 控制器（构造 012f21f0，虚表 0130a2b0）。每帧 012f1a40 先按顺序更新全部设备，再对四个 pad 的 32 个动作逐个询问全部绑定键（012f3270）。
+- XInput 更新（012f3cf0）：启用时 XInputGetState 读进清零的结构（没连接就是全零，返回值不看），保存按钮、扳机、摇杆；启用后的第一次更新同时记下扳机和摇杆的静止位置。码（012f3840）：0–3 十字键右、左、下、上；4–7 左、右扳机相对静止位置 > 200 / < −200；8–15 摇杆相对静止位置 > 8000 / < −8000（LX+、LX−、LY+、LY−、RX+、RX−、RY+、RY−）；0x10–0x19 依次是 A、B、X、Y、LB、RB、左摇杆按下、右摇杆按下、Back、Start；其余的码不算按下。
+- DirectInput 更新（012f2a60）：Acquire、Poll、GetDeviceState 任一失败就保留上次的状态；按钮 0–15 是字节不为 0。第一次更新记下静止位置，并放宽死区：静止读数绝对值超过 999 的轴，死区取读数的十分之一（至少 500；读数为负时得 500），然后 X 与 Rx、Y 与 Ry 各取两者较大的。码（012f24f0）与第 25 篇相同。构造时依次 SetDataFormat、SetCooperativeLevel（都要 S_OK，否则没有这台设备）、两次 SetProperty、Acquire、GetDeviceInfo（名字取 `tszProductName`）、Acquire、Poll、GetDeviceState。
+- `_input_get_activedevice`（manager +0x2308）：012f3270 和 012f3300 每看到一个绑定键按下，就记下它的设备。宿主原来固定返回 0；`input_guide.nut` 和 `config.nut` 用它决定提示里写键盘还是手柄的按钮名。
+- `_input_get_char(-1)` 逐个设备启用后询问（DirectInput 设备原来没启用时还要先更新一次）。`_input_get_asyncstate` 对手柄键码先看焦点，再启用、更新、询问（`pause.nut` 用它问 Back，0x118）。
+- 内核在第 0 帧、任何脚本之前就跑一次 012f1a40：查焦点、更新全部设备，手柄的静止位置就在这时取。宿主原来第一次输入更新在第 1 帧，键盘精确回放里第 0 帧的那次焦点读数一直被带到第 1 帧（`KEY_REPLAY carried=1`）。现在宿主在主脚本之前也做这一次，carried 变为 0。
+
+**宿主**（`tools/entry_probe.cpp`）：XInput 四个槽位和 DirectInput 控制器按上面的规则实现。回放时读输入脚本的 `PAD`、`PAD1`–`PAD3` 行（录制器在帧号递增时才套用脚本的状态，所以第 0 帧总是未连接，宿主也一样），以及新的 `DIDEV`、`DI` 行（`.th175r` 的 `DINP`，按控制器和方法分别数调用序号取结果，与录制器的回放相同）。实时运行时 XInput 槽位读 SDL 的手柄（`ProbeSDL::gamepad`），网页版是同一份代码。`rectrace.py input` 现在写出四个槽位的 PAD 行，`--dinput REPLAY` 附上录像的 DirectInput 结果；`replay-input` 也写 DI 行。`tools/pad_script.py` 把键盘输入脚本按存档里的按键设置改成手柄输入，还能加摇杆、扳机和拔出事件。
+
+**验证**（原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`）：
+
+| 录像 | 内容 | 结果 |
+| --- | --- | --- |
+| xpad-menus | menus-2 的按键全部改成 XInput 槽位 0：菜单，按键设置里第一下手柄键把设备锁定为「XInput Device #1」 | 3,636,183 条一致 |
+| xpad-assign | 用 LY±、LX±、RT、B、Y、LT 给 8 个动作重新分配（LT 正好 200 不算按下，所以 BUTTON1 成了 B，PAUSE 是后来按到底的 LT），回标题进教程：摇杆移动、各个按钮、LT 暂停、暂停中按 Back、拔出 90 帧、按一次键盘 Z（当前设备切回键盘）。摇杆一直偏在 LX 6000 | 改第 0 帧之前在第 4,260 帧分开：原版第 0 帧槽位还没连接，静止位置是 0，所以 13,900 也算向右。改后 4,727,781 条一致 |
+| dinp-assign-base | 第 25 篇的 DirectInput 按键设置录像（POV 上下左右、按钮 0–3），原版重新回放出基准 | 2,745,049 条一致 |
+| dinp-axes-base | 新录（`vpad joystick`，原版实录）：上下左右绑到 Y−、Y+、X−、X+，BUTTON0–3 绑到按钮 0、1、Rx+、Ry+ | 3,650,397 条一致。Wine 把 RX 映射为 Z、RY 映射为 Rx；Rx 静止在 32767 附近，死区放宽到 3,276，X 也取这个值，所以 X 推到 ±1000 也不触发左右。原版就是这样，宿主也一样 |
+
+网页版（重新编译）四份 trace 与 Linux 宿主逐字节相同（92,703,964、72,320,323、53,446,313、73,804,316 字节）。实时 SDL 手柄：宿主开窗口跑 2,400 帧，虚拟手柄（普通模式）按 A 16 次、十字键右 1 次都进了 `_vpad1`，`_input_get_activedevice` 为 1。改动之后的回归（xpad-menus、xpad-assign、dinp-assign-base 已加入 `regress_all.sh`，dinp-axes-base 随后也加入）：全部 26 份录像和 human-3 仍与原版一致。
+
+还没有覆盖的：DirectInput 的 Z、Rz 码（这次 Z 没有绑定）；XInput 震动（012f3de0 的 XInputSetState，脚本没用到）和 manager +0x18 的取值接口（脚本没用到）；Steam Input 仍不录。
+
+## 第二十一轮：依神姐妹 Normal 通关（2026-12-03）
+
+`autoplay` 分支的 `share/normal-native-20261203/` 交来依神姐妹 Normal 通关的 Windows 原版录像（83,182 帧，格式 2，带 `VBND`，第一话到第七话零败北零续关，到结局；起始存档与神奈子 Normal 那份相同）。原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`，同步检查 1,386 次全部通过。
+
+结果：宿主一开始就与原版全部一致，不用改：133,504,169 条，粒子状态逐位一致，vspace 记录的 28,694 个新实体边界全部用上。网页版 trace 与 Linux 宿主逐字节相同（2,578,432,690 字节）。已加入 `regress_all.sh`；宿主没有改，没有重跑回归。
+
+截图（每 600 帧一张，宿主是第十四轮之后的代码）：139 张，完全相同 62 张，其余都在 1,500 像素以下，合计 6,561 个像素。超过 1,000 像素的两张（第 14,700、23,700 帧，各约 1,300）是瀑布关卡上只差 1 的一行，当时按形态归为"水块内部的 ±1"，后来查明（第 28 篇第十五轮）：第 14,700 帧来自 DXVK 自己的 sincos，第 23,700 帧来自液体折射坐标的运算融合，宿主改了之后分别降到 18 和 0。第 23,700 帧原版逐条截图的那一趟与宿主第 23,702 帧逐像素相同，一度以为是截图时机；其实整帧截图对的是宿主第 23,701 帧，那一行只落在这一帧。其次的第 31,500 帧（306，太阳符卡的放大精灵上）、第 38,100 帧（261）、第 60,300 帧（252，体力槽）是少数几个采样点，归为点采样门槛一类，没有逐条查。
+
+## 用法
+
+```bash
+# 录像 → 回放脚本（第 21 篇）
+python3 -I tools/rectrace.py input work/oracle/runs/human-3/trace.bin work/oracle/inputs/human-3.txt
+# 宿主回放并对照
+python3 -I tools/run_port_oracle.py human-3
+# 或分步
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames 9005 --replay work/oracle/inputs/human-3.txt \
+  --trace work/port/human-3/trace.bin --saves-from work/oracle/fixture --timeout 900
+python3 -I tools/rectrace.py compare work/oracle/runs/human-3/trace.bin work/port/human-3/trace.bin --port
+```
+
+## 在宿主上录、在原版上对照
+
+宿主可以记下游玩时的按键，交给原版回放，用来对照宿主上实际玩过的内容（人玩或 autoplay 程序）。
+
+```bash
+# 宿主上玩并录下（窗口按对照配置 1920×1080；关窗口结束）
+python3 -I tools/run_entry_probe.py --title --record            # 默认 work/recordings/<时间>/
+# 原版回放同一份按键，得到基准（固定液体调度，记 vspace 内存）
+python3 -I tools/run_recorder.py <名字> --input work/recordings/<时间>/input.txt --saves work/recordings/<时间>/saves \
+  --no-record --liquid-frame-sync --vspace-log --frames <帧数>
+# 宿主带那次的 vspace 记录回放，对照
+python3 -I tools/run_entry_probe.py --mode sdl --main --frames <帧数> --replay work/recordings/<时间>/input.txt \
+  --saves-from work/recordings/<时间>/saves --trace work/port/<名字>.bin --no-liquid-streams \
+  --vspace-memory work/oracle/runs/<名字>/vspace-memory.bin --timeout 14400
+python3 -I tools/rectrace.py compare work/oracle/runs/<名字>/trace.bin work/port/<名字>.bin --port
+```
+
+- `--record [DIR]`：开始前把当前存档（`work/entry-probe/userdata`）复制到 `DIR/saves`，按键写进 `DIR/input.txt`，并按对照配置运行（带 trace，默认写到 `/dev/null`）：时间、帧率、音频位置都按录制器的固定值给，否则同样的按键在原版里会走出不同的局面。对照配置跑一局约 220 帧/秒，实时游玩够用。
+- `--record-input PATH`（宿主 `entry_probe`）：每帧记下游戏读到的按键，格式就是 `run_recorder.py --input` 和宿主 `--replay` 的按键脚本（`<帧号> <按键> <按住帧数>`，按住的是 [帧号, 帧号+帧数)；窗口不在前台的帧记为 `UNFOCUS`）。按键松开时写一行，结束时补上还按着的。精确回放（带 K 行的录像）不再记录：多查一次按键会打乱它的样本。
+- 按键脚本回放（没有 K 行）时，宿主的"窗口在前台"改为由脚本决定（没有 UNFOCUS 就在前台），与录制器的 `--input` 相同；原来取的是宿主窗口的实际焦点。human-3 仍全部一致。
+- `run_recorder.py --saves DIR`：原版从这份存档开始，而不是 `work/oracle/fixture`。
+- 音乐室的频谱（`_audio_get_freqamount`）在对照配置里固定为 −100，频谱块不画。`--record` / `--record-input` 时宿主改为用自己算的值，并把每个值写成按键脚本里的 `S _audio_get_freqamount f <位>` 行，原版回放时按调用顺序送回同样的值（2026-12-04）：宿主录音乐室 3,600 帧，16,856 个值，原版读进后 2,495,279 条逐条一致。音频位置和循环次数仍是固定值。
+- `--autoplay agent.nut`：Squirrel 写的自动游玩程序（`AUTOPLAY.md`）。宿主在游戏 VM 上为它开一个线程、给它一张自己的表，每帧在读按键之前调用它的 `frame(n)`，返回的键代替键盘。它运行时 trace 关闭（`th175_trace` 的原生调用在 trace 关闭时不再记录，不占对象编号），所以它录下的按键不带它回放，trace 逐条相同：`tools/autoplay/example_mash.nut` 跑 6,000 帧，5,127,151 条 identical。
+
+验证：宿主回放 `story-mash`（4,000 帧）同时记录，再回放记下的按键，两份 trace 逐条相同（3,363,154 条）；原版用 `--input` 回放这份记下的按键，与宿主的 trace 一致（3,282,319 条，原版多出最后一帧的帧号）。
+
+## 下一步
+
+1. 换下一份录像（PLAN 的 B 项；第十一轮的八份已全部一致）：用录像 mod 在 Windows 或 Linux 上录覆盖更多内容的真人录像，用 `tools/replay_without_liquid.py` 去掉液体结果流，原版加 `--liquid-frame-sync` 回放得到基准，再对照宿主。
+2. ~~网页版对照~~ 完成：Chrome 里 Marisa 全程与 Linux 宿主逐字节相同。以后每份新录像也在浏览器里跑一遍。
+3. 绘制：用截图对照（第 28 篇）。液体、`canvas.line`、plang 气泡与立绘已完成；tilemap 的 Frameset 图块原版只画第 0 帧。
