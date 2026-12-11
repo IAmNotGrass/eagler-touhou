@@ -83,8 +83,9 @@ try{
       const state=await page.evaluate(()=>window.th175Module.th175Status);if(state.phase==='failed')break;
     }
     const tutorialLogs=logs.slice(logStart),firstError=tutorialLogs.find(line=>line.includes('AN ERROR HAS OCCURED'));
-    report.tutorial={completeGame:false,status:await page.evaluate(()=>window.th175Module.th175Status),spawned: tutorialLogs.filter(line=>line.includes('GAMEOBJECT spawn ')),firstError,mapRestored:tutorialLogs.find(line=>line.includes('TILEMAP restored ')),spaceCommitted:tutorialLogs.find(line=>line.includes('VSPACE commit ')),expectedBlocker:'_liquid_generate_static'};
-    if(!report.tutorial.spawned.some(line=>line.includes('class=draw_effect '))||!report.tutorial.mapRestored?.includes('cols=200 rows=12 grid=32 layers=5 chips=35 textures=2')||!report.tutorial.spaceCommitted?.includes('flags=651 pos=800,160 rect=0,0,128,32 shape=4 mask=16 barrier=15')||!firstError?.includes("'_liquid_generate_static'"))throw Error('Tutorial static-entity milestone failed: '+JSON.stringify(report.tutorial));
+    report.tutorial={completeGame:false,status:await page.evaluate(()=>window.th175Module.th175Status),spawned: tutorialLogs.filter(line=>line.includes('GAMEOBJECT spawn ')),firstError,mapRestored:tutorialLogs.find(line=>line.includes('TILEMAP restored ')),spaceCommitted:tutorialLogs.find(line=>line.includes('VSPACE commit '))};
+    // The tutorial used to stop at the then-missing _liquid_generate_static; it now runs on.
+    if(!report.tutorial.spawned.some(line=>line.includes('class=draw_effect '))||!report.tutorial.mapRestored?.includes('cols=200 rows=12 grid=32 layers=5 chips=35 textures=2')||!report.tutorial.spaceCommitted?.includes('flags=651 pos=800,160 rect=0,0,128,32 shape=4 mask=16 barrier=15')||firstError||report.tutorial.status.phase!=='running')throw Error('Tutorial milestone failed: '+JSON.stringify(report.tutorial));
     await page.screenshot({path:resolve(output,'tutorial-boundary.png')});
   }
   // Verify the real save can be synchronized into IndexedDB, then read by a

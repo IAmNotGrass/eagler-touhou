@@ -78,7 +78,10 @@ def main():
     compiler=sdk/'upstream/emscripten/em++.py';config=sdk/'.emscripten'
     if not compiler.is_file() or not config.is_file():p.error('Install and activate Emscripten in --sdk first')
     env=os.environ.copy();env.update(EMSDK=str(sdk),EM_CONFIG=str(config),EMCC_CORES='4')
-    vendor=project/'work/vendor/squirrel-3.1';gif=project/'work/vendor/giflib-6.1.3'
+    # TH175_VENDOR: where the pinned dependency sources are (default work/vendor), e.g. for
+    # the launcher's build of ports/th175 (tools/build-eagler.mjs).
+    vendors=Path(os.environ.get('TH175_VENDOR') or project/'work/vendor').resolve()
+    vendor=vendors/'squirrel-3.1';gif=vendors/'giflib-6.1.3'
     sys.path.insert(0,str(Path(__file__).resolve().parent))
     from run_entry_probe import squirrel_as_original
     squirrel_as_original(vendor)
@@ -88,7 +91,7 @@ def main():
     # (+inf -> INT_MAX, NaN -> 0); reimu-2 frame 73,557 depends on it (notes/22).
     # FreeType 2.10.4 from source, as the original font_ft (tools/prepare_freetype.py), not Emscripten's port.
     from prepare_freetype import prepare as prepare_freetype, objects as freetype_objects
-    freetype=prepare_freetype(project/'work/vendor')
+    freetype=prepare_freetype(vendors)
     common=['-O2','-g2','-ffp-contract=off','-mno-nontrapping-fptoint','-fno-strict-aliasing','-fwasm-exceptions','--use-port=sdl3','--use-port=vorbis','-I',str(freetype/'include')]
     objects=freetype_objects(freetype,output/'freetype',[sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-fwasm-exceptions'],env=env,jobs=4)
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
@@ -112,7 +115,7 @@ def main():
     shader_check_command[shader_check_command.index('-sEXPORTED_RUNTIME_METHODS=callMain,requestFullscreen')]='-sEXPORTED_RUNTIME_METHODS=FS,callMain,requestFullscreen'
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
-    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs'):shutil.copyfile(project/'web'/name,output/name)
+    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs','th175.html','eagler-shell.mjs'):shutil.copyfile(project/'web'/name,output/name)
     config=dict(localAssets=args.assets!='none')
     if config['localAssets']:
         # A replay names the game files it was recorded with (size, SHA-256); with prepared

@@ -2383,13 +2383,20 @@ struct BrowserSession {
         :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts),frame_hashes(hashes){}
     ~BrowserSession(){if(frame_hashes)fclose(frame_hashes);}
 };
+// Set by the page (web/eagler/shell.mjs): the launcher's exit and "no music" setting.
+static bool browser_paused=false;
+static probe_audio::Mixer *browser_audio=nullptr;
+static bool browser_bgm_muted=false;
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;}
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on!=0;if(browser_audio)browser_audio->bgm_muted=browser_bgm_muted;}
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
     constexpr int max_ticks=4;
     const double step=1000.0/60.0,now=emscripten_get_now();
     if(!session.last)session.last=now-step;
     session.remaining=std::min(max_ticks*step,session.remaining+std::max(0.0,now-session.last));session.last=now;
-    if(EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
+    if(browser_audio!=&h.audio){browser_audio=&h.audio;h.audio.bgm_muted=browser_bgm_muted;}
+    if(browser_paused || EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
     try{
       // Keep game time at 60 Hz across display refresh rates and RAF jitter.
       // Bound catch-up after browser suspension instead of replaying lost minutes.

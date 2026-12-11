@@ -131,6 +131,9 @@ class Mixer {
     }
 public:
     uint64_t frames=0;float bgm_position=0;int bgm_loops=0;
+    // A player setting outside the game (the launcher's "no music"): BGM still plays and
+    // advances as the scripts see it, it is only left out of the output.
+    bool bgm_muted=false;
     // _audio_enable_analyze / _audio_get_freqamount (audio_xa2 08d97a50/08d97880,
     // analysis in the streaming callback 08d92e60). The original refills its two
     // XAudio2 buffers with one ov_read each (up to 0x8000 bytes, 16-bit), so a block
@@ -197,7 +200,7 @@ public:
         for(auto &v:voices_){auto &s=*v.sound;size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
             for(size_t i=0;i<count;i++){
                 if(v.position>=end){if(v.repeats==1 || s.loop_begin>=end){v.position=total;break;}if(v.repeats>1)--v.repeats;v.position=s.loop_begin;if(s.type==4)++bgm_loops;}
-                for(int c=0;c<2;c++)out[i*2+c]+=s.pcm[v.position*2+c]*s.volume;
+                if(s.type!=4 || !bgm_muted)for(int c=0;c<2;c++)out[i*2+c]+=s.pcm[v.position*2+c]*s.volume;
                 ++v.position;
             }
             if(s.type==4)bgm_position=(float)v.position/48000;

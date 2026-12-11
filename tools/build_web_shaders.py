@@ -28,7 +28,7 @@ def windows_tar_member(member, path):
 
 
 def build(project,sdk,output):
-    root=project/'work/vendor/shader-sources';root.mkdir(parents=True,exist_ok=True)
+    root=Path(os.environ.get('TH175_VENDOR') or project/'work/vendor').resolve()/'shader-sources';root.mkdir(parents=True,exist_ok=True)
     directories=[]
     for name,commit,digest,archive_name in SOURCES:
         archive=root/(archive_name+'.tar.gz')

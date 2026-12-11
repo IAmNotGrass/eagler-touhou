@@ -1,0 +1,85 @@
+# 开发与构建
+
+[README](../README.md) · [移植计划](../PLAN.md) · [启动器验收](../notes/30-launcher-gate.md)
+
+## 依赖
+
+| 依赖 | 版本与来源 | 准备 |
+| --- | --- | --- |
+| Emscripten | 7.0.1 | `EMSDK` 指向已激活的 SDK |
+| Python | 3.10 以上 | 构建脚本，均用 `python3 -I` 运行 |
+| CMake、Ninja | 3.20 以上 | 编译浏览器里的着色器编译器 |
+| Squirrel | 3.1（上游 `v3.1` 标签） | 源码放在 `squirrel-3.1/`；构建时按原版改哈希表的初始大小（`run_entry_probe.squirrel_as_original`，第 22 篇第十三轮） |
+| FreeType | 2.10.4，与原版 font_ft 相同 | `tools/prepare_freetype.py`，归档 SHA-256 固定 |
+| GIFLIB | 6.1.3 | `tools/prepare_giflib.py`，归档 SHA-256 固定 |
+| glslang、SPIRV-Tools、SPIRV-Headers、SPIRV-Cross | `tools/build_web_shaders.py` 里固定的提交 | 首次构建时按固定 SHA-256 取归档 |
+| SDL3、libogg、libvorbis | Emscripten 的 port（SDL 3.4.2） | 随 SDK |
+
+这些源码默认在 `work/vendor/`；`TH175_VENDOR` 可指向别处，例如另一份工作树已经准备好的目录。
+
+## 浏览器构建
+
+```bash
+EMSDK=/path/to/emsdk node tools/build-eagler.mjs
+```
+
+`tools/build_web_probe.py` 编出宿主 `th175.wasm` 和着色器编译器 `shader-compiler.wasm`，再组装 `build-eagler/`：
+
+| 文件 | 作用 |
+| --- | --- |
+| `th175.html`、`eagler-shell.mjs` | 启动器里的页面与协议外壳 |
+| `th175.mjs`、`th175.wasm` | 宿主：Squirrel 3.1 执行原版字节码，SDL3 + WebGL 2 |
+| `packages.mjs`、`package-worker.mjs` | 在 worker 里解密三个原版资源包 |
+| `shader-runtime.mjs`、`shader-compiler.mjs`、`shader-compiler.wasm` | 把原版 HLSL 着色器在浏览器里翻译成 ESSL 3.00 |
+| `manifest.json`、`runtime-files.json` | 启动器读取的身份与文件清单（大小、SHA-256） |
+| `licenses/` | 本作与第三方库的许可 |
+
+在 eagler-touhou 里从仓库根目录构建：
+
+```bash
+npm run build:runtime -- --game=th175 --variant=normal --emsdk=/path/to/emsdk
+EAGLER_DEVELOPMENT_GAMES=th175 npm start
+```
+
+第一条运行同一个 `tools/build-eagler.mjs`，并执行启动器的 Runtime 检查（文件集合、数据提供方式声明、协议外壳）；`--print-inputs` 列出编译输入与编译选项，供源码身份检查使用。
+
+独立页面（选择原版文件、录像、原版着色器）：
+
+```bash
+python3 -I tools/build_web_probe.py --assets none --work work/web-standalone
+python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
+```
+
+## 启动器里的 Runtime
+
+`web/eagler-shell.mjs` 实现 eagler-touhou 的 `eagler-touhou/1` 协议：
+
+- **数据**：产品声明 `dataProvider: "original-files"`。启动器把玩家导入的 `data.cga`、`data.cgb`、`game.exe` 以同源地址交给 Runtime（`configure`/`resources`），它们保持为 Blob，启动时在 worker 里解密进 `/assets`，与独立页面相同。
+- **启动**：`ready`（存档目录已挂载）→ `configure` → `launch` → `runtime-info` → `first-frame`（宿主画完第 1 帧）。之后每秒报告 `frame-health`、`audio-health`。
+- **输入**：页面获得焦点时 SDL 直接读键盘；启动器持有焦点时转发的 `keyboard` 命令作为同样的键盘事件交给 SDL。
+- **声音**：`ogg` 照常播放原版 BGM；`none` 只把 BGM 从输出里去掉，脚本看到的播放状态不变（`th175_mute_bgm`）。
+- **存档**：`/savesth175` 下的 `save.dat`、`system.dat`，IndexedDB 持久化；`list`、`read`、`write`、`remove`、`sync` 只访问这两个文件。
+- **退出**：`exit` 命令或游戏自己退出时暂停帧循环（`th175_pause`），写回存档，报告 `exit`。
+
+`tools/test_web_eagler.mjs` 用一个同源父页面按协议驱动它：交出三个原版文件、启动、等首帧，只用转发的按键从标题进入角色选择，读写存档，退出。
+
+## 平台接入点
+
+宿主的帧循环在 `tools/entry_probe.cpp`（浏览器是 `browser_frame`，顺序相同）：
+
+1. **逻辑帧**：每个逻辑帧唤醒一次脚本主协程，即原版一次 `avs_pre_interactive`…`avs_post_interactive`。逻辑固定 60 Hz，与显示刷新率无关；脚本看到的时间是 1000000 + 帧号 × 1000 / 60。
+2. **输入**：唤醒之前采样 SDL 键盘与手柄（XInput、DirectInput 按原版 input.avs 的规则）；回放时读录像。
+3. **呈现**：`composition.flush` 画上一逻辑帧排下的命令，然后提交。
+4. **音频**：每帧混 800 个采样（48 kHz 立体声 float）交给 SDL 音频流。
+5. **文件**：资源经挂载表读解密后的文件；存档在 `--user-data` 目录。
+
+## 检查
+
+```bash
+node tools/test_web_eagler.mjs --game /path/to/th175
+node tools/test_web_probe.mjs --import-dir /path/to/th175 --story --tutorial
+node tools/test_web_replay.mjs --game /path/to/th175 --replay 录像.th175r
+node tools/test_web_original_shaders.mjs --game /path/to/th175
+```
+
+都需要 `serve_web_probe.py` 在 8176 端口提供 `work/web-standalone`，以及 Playwright 和 Chromium（`--playwright`、`--browser`）。与原版逐帧对照的方法见 [PLAN.md](../PLAN.md) 和[第 30 篇](../notes/30-launcher-gate.md)。
