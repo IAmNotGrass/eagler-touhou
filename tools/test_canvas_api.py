@@ -26,7 +26,7 @@ def main():
             if message:assert message in result.stdout,(message,result.stdout,result.stderr)
             count+=1
         run('local c=_composition_create_canvas(8);c.clear();c.publish();c.clear();c.publish();c=null;collectgarbage();',message='CANVAS rendered submissions=2',flags=('--sdl','--canvas-flush'),gpu=True)
-        run('local c=_composition_create_canvas(2);c.clear();c.clear();',1,'canvas command queue is full')
+        run('local c=_composition_create_canvas(2);c.clear();c.clear();if(c.plot(_composition_create_dot())!=c)throw "chain";',message='CANVAS queue full capacity=2')
         for n in (0,1,1048577,2147483647):run(f'_composition_create_canvas({n});',1,'queue size must be between')
         run('_composition_create_canvas(4).clear(1);',1,'canvas.clear()')
         run('_composition_create_canvas(4).publish(1);',1,'canvas.publish()')

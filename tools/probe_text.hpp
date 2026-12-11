@@ -202,8 +202,10 @@ class Fonts {
 public:
     ~Fonts(){faces_.clear();if(library_)FT_Done_FreeType(library_);}
     Fonts()=default;Fonts(const Fonts&)=delete;Fonts& operator=(const Fonts&)=delete;
+    unsigned generation=0;   // counts add(): a render may resolve a face differently afterwards
     void add(const std::string &alias,const std::vector<char> &bytes){
         if(alias.empty() || bytes.empty() || bytes.size()>64*1024*1024)throw std::runtime_error("invalid font alias/data");
+        ++generation;
         if(!library_)ft_check(FT_Init_FreeType(&library_),"FT_Init_FreeType");
         std::shared_ptr<Face> face(new Face);face->bytes=bytes;
         ft_check(FT_New_Memory_Face(library_,(const FT_Byte*)face->bytes.data(),face->bytes.size(),0,&face->handle),"FT_New_Memory_Face");

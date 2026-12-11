@@ -18,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class ProbeGL {
@@ -69,11 +70,22 @@ class ProbeGL {
 #undef GL_FN
     SDL_Renderer *renderer_;SDL_GLContext context_;
     GLuint vao_=0,vbo_=0,ubo_=0,fbo_=0,sampler_=0,default_sampler_=0,default_mip_sampler_=0;
+    // Canvas outputs whose framebuffer has been checked once (an SDL target texture keeps its
+    // format), and the count of batch error checks: both queries wait for the GPU process.
+    std::unordered_set<GLuint> complete_;unsigned error_checks_=0;
     GLuint pack_[2]={};int pack_frame_[2]={-1,-1},pack_w_[2]={},pack_h_[2]={};
     SDL_Texture *zero_=nullptr;  // 1x1 (0,0,0,0) for shader slots no texture is bound to
     std::array<int32_t,4> scissor_={{0,0,0,0}};std::array<int,2> scissor_screen_={{1,1}};bool scissor_on_=false;
+    // What raw GL hands back to SDL's renderer. Bindings, the viewport and the enables are read
+    // back: WebGL answers those from its own bookkeeping. Nothing else is, since any other query
+    // waits for the GPU process (0.2-0.7 ms each in Chrome, ~30 per batch). The scissor box,
+    // blend function and equation and clear colour need no restoring: SDL_FlushRenderer, which
+    // starts every batch (activate), marks SDL's copies stale and SDL sets them again before
+    // it next draws. The colour mask and pack state go back to the only values they hold
+    // outside a batch (SDL sets pack alignment 1 when it starts and never changes either), and
+    // uniform buffers are only ever bound whole.
     struct State {
-        ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer,packalignment,packrow,packrows,packpixels;GLboolean mask[4];GLint uniformbuffer,uniformslot;GLint64 uniformstart,uniformsize;GLint blend[6];GLint scissor[4];
+        ProbeGL &g;GLint program,draw,read,viewport[4],vao,array,active,texture[4],sampler[4],packbuffer;GLint uniformbuffer,uniformslot;
 #ifdef TH175_GLES
         const GLenum caps[4]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE};
 #else
@@ -82,8 +94,8 @@ class ProbeGL {
         GLboolean enabled[sizeof(caps)/sizeof(*caps)];
         State(ProbeGL &gl):g(gl) {
             g.GetIntegerv(GL_CURRENT_PROGRAM,&program);g.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);g.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
-            g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_SCISSOR_BOX,scissor);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
-            g.GetIntegerv(GL_PACK_ALIGNMENT,&packalignment);g.GetIntegerv(GL_PACK_ROW_LENGTH,&packrow);g.GetIntegerv(GL_PACK_SKIP_ROWS,&packrows);g.GetIntegerv(GL_PACK_SKIP_PIXELS,&packpixels);g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
+            g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
+            g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
             for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.GetIntegerv(GL_TEXTURE_BINDING_2D,&texture[i]);
 #ifdef TH175_GLES
                 // WebGL2 queries sampler binding on the active texture unit;
@@ -93,19 +105,15 @@ class ProbeGL {
                 g.GetIntegeri_v(GL_SAMPLER_BINDING,i,&sampler[i]);
 #endif
             }
-            g.GetIntegerv(GL_UNIFORM_BUFFER_BINDING,&uniformbuffer);g.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING,0,&uniformslot);g.GetInteger64i_v(GL_UNIFORM_BUFFER_START,0,&uniformstart);g.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE,0,&uniformsize);
-            g.GetBooleanv(GL_COLOR_WRITEMASK,mask);
-            const GLenum blend_names[6]={GL_BLEND_SRC_RGB,GL_BLEND_DST_RGB,GL_BLEND_SRC_ALPHA,GL_BLEND_DST_ALPHA,GL_BLEND_EQUATION_RGB,GL_BLEND_EQUATION_ALPHA};
-            for(int i=0;i<6;++i)g.GetIntegerv(blend_names[i],&blend[i]);
+            g.GetIntegerv(GL_UNIFORM_BUFFER_BINDING,&uniformbuffer);g.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING,0,&uniformslot);
             for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i)enabled[i]=g.IsEnabled(caps[i]);
         }
         ~State() {
-            g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);g.Scissor(scissor[0],scissor[1],scissor[2],scissor[3]);
-            g.BindVertexArray(vao);g.BindBuffer(GL_ARRAY_BUFFER,array);g.BindBuffer(GL_PIXEL_PACK_BUFFER,packbuffer);g.PixelStorei(GL_PACK_ALIGNMENT,packalignment);g.PixelStorei(GL_PACK_ROW_LENGTH,packrow);g.PixelStorei(GL_PACK_SKIP_ROWS,packrows);g.PixelStorei(GL_PACK_SKIP_PIXELS,packpixels);
-            if(uniformslot && uniformsize>0)g.BindBufferRange(GL_UNIFORM_BUFFER,0,uniformslot,(GLintptr)uniformstart,(GLsizeiptr)uniformsize);else g.BindBufferBase(GL_UNIFORM_BUFFER,0,uniformslot);g.BindBuffer(GL_UNIFORM_BUFFER,uniformbuffer);
+            g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+            g.BindVertexArray(vao);g.BindBuffer(GL_ARRAY_BUFFER,array);g.BindBuffer(GL_PIXEL_PACK_BUFFER,packbuffer);g.PixelStorei(GL_PACK_ALIGNMENT,1);g.PixelStorei(GL_PACK_ROW_LENGTH,0);g.PixelStorei(GL_PACK_SKIP_ROWS,0);g.PixelStorei(GL_PACK_SKIP_PIXELS,0);
+            g.BindBufferBase(GL_UNIFORM_BUFFER,0,uniformslot);g.BindBuffer(GL_UNIFORM_BUFFER,uniformbuffer);
             for(int i=0;i<4;++i){g.ActiveTexture(GL_TEXTURE0+i);g.BindTexture(GL_TEXTURE_2D,texture[i]);g.BindSampler(i,sampler[i]);}g.ActiveTexture(active);
-            g.BlendFuncSeparate(blend[0],blend[1],blend[2],blend[3]);g.BlendEquationSeparate(blend[4],blend[5]);
-            g.ColorMask(mask[0],mask[1],mask[2],mask[3]);for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i){if(enabled[i])g.Enable(caps[i]);else g.Disable(caps[i]);}
+            g.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i){if(enabled[i])g.Enable(caps[i]);else g.Disable(caps[i]);}
         }
     };
     GLuint stage(GLenum type,const std::string &source) {
@@ -222,7 +230,10 @@ public:
                 output_=texture(target);
                 gl_.BindFramebuffer(GL_FRAMEBUFFER,gl_.fbo_);
                 gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output_,0);
-                if(gl_.CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("canvas framebuffer incomplete");
+                if(!gl_.complete_.count(output_)){
+                    if(gl_.CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("canvas framebuffer incomplete");
+                    gl_.complete_.insert(output_);
+                }
             }else{
                 if(!has_window_target_)throw std::runtime_error("canvas batch started without a window target");
                 gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,state_.draw);
@@ -245,6 +256,11 @@ public:
             gl_.ClearBufferfv(GL_COLOR,0,transparent);
         }
         void check_error() const {
+#ifdef __EMSCRIPTEN__
+            // The error flag stays set until read, so looking once a second (60 batches) still
+            // reports an error, a little after the draw that raised it.
+            if(gl_.error_checks_++%60)return;
+#endif
             GLenum error=gl_.GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
         }
     };
