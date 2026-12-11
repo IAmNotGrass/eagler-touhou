@@ -8,7 +8,7 @@
 | 列全验收项 | 已列（下面"验收项"） |
 | 正常入口直接播放原始 Replay | 宿主 `run_entry_probe.py --play`、原版 `th175rec.exe` 都直接读 `.th175r`；网页版的页面能选录像文件播放（下面"直接播放"） |
 | 逻辑逐帧一致 | 现有 28 份录像全部逐条一致（第 22 篇）；`--play` 直接播放 11 份 Windows 原版录像也逐条一致；35 份验收样本逐条一致 |
-| 画面逐帧一致 | 13 份回归录像逐帧相同（第 28 篇第二十轮）；35 份验收样本逐帧相同（下面"验收结果"） |
+| 画面逐帧一致 | 13 份回归录像逐帧相同（第 28 篇第二十轮）；35 份验收样本逐帧相同（下面"验收结果"）；网页版在这 35 份上也逐帧相同（下面"网页的画面"） |
 | 每项 5 份未见 Replay | 通过：35 份登记样本在冻结的候选 `fcc49e2` 上一次全部通过，逻辑和画面都逐帧一致（2026-12-11，下面"验收结果"）。这批样本已经用过 |
 
 ## 底层登记
@@ -16,7 +16,7 @@
 | 项 | 桌面 | 网页 |
 | --- | --- | --- |
 | SDL | 3.4.16（Arch `lib32-sdl3-3.4.16`，32 位，`work/vendor/sdl3-32`，第 04 篇） | Emscripten 的 SDL3 port 3.4.2（`--use-port=sdl3`） |
-| 渲染 API | SDL 的 GLES 2 渲染器（`opengles2`）上的 OpenGL ES 3.2 上下文，着色器 ESSL 3.20；本机 Mesa iris（Intel Arc） | WebGL 2（`-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2`），请求 GLES 3.0，ESSL 3.00 |
+| 渲染 API | SDL 的 GLES 2 渲染器（`opengles2`）上的 OpenGL ES 3.2 上下文，着色器 ESSL 3.20；本机 Mesa iris（Intel Arc） | WebGL 2（`-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2`），请求 GLES 3.0，ESSL 3.00；有 DXVK 那份着色器时用它的 WebGL 2 版本（`th175_x`、`th175_fma`，下面"网页的画面"），没有时页面自己翻译 |
 | 构建入口 | `python3 -I tools/run_entry_probe.py --mode sdl --build-only`：g++ `-m32 -O2 -msse2 -mfpmath=sse -ffp-contract=off`，Squirrel 3.1（`squirrel_as_original` 补丁）、FreeType 2.10.4、giflib 6.1.3；着色器运行前由 SPIRV-Cross 1.4.357 翻译（`probe_shaders.py`） | `tools/build_web_probe.py`（emsdk，`--use-port=sdl3 --use-port=vorbis`） |
 
 接入点（`tools/entry_probe.cpp` 的帧循环，网页是 `browser_frame`，顺序相同）：
@@ -56,7 +56,7 @@ eagler-touhou `build.md` 里的 BUILD-01…06 是它自己仓库的工具链（`
 
 验证（`work/autoplay-in/play_all.sh`）：11 份 Windows 原版录像用 `--play` 直接播放，与各自的原版基准 trace 严格比较全部一致，条数与原来转换成按键脚本的回放相同（饕餮第 8 关 40,478,200 条……饕餮最远 184,098,488 条），包括不带 `VBND` 的芙兰 Easy。损坏的、版本不同的、内嵌存档被改的、只有存档哈希的录像都在启动前拒绝。
 
-网页验证（2026-12-11，`work/web-play/run_all.sh`）：35 份验收样本逐份由 `run_web_oracle.mjs --play` 在无头 Chromium 里经页面的选择框播放（选三个原版文件和录像、点"播放录像"，带 trace），和桌面宿主 `--play --trace` 的 trace 逐字节比较，**35 份全部相同**（共 381,000 帧、8,795,817,458 字节；桌面宿主在验收里与原版逐条一致，所以网页版也与原版一致）。每份约 4 分钟（导入十几秒，之后按 60 Hz 播放），3 份同时跑共 62 分钟。`tools/test_web_replay.mjs` 检查页面本身：录像记的 data.cga 哈希改一个字节的被拒绝、游戏没有启动、选择框仍可用；改一个按键字节的报 "checksum mismatch (damaged file)"，状态栏不会被之后的刷新盖掉；正常的录像开始播放、状态栏显示进度。画面没有在网页上比：网页的帧循环（`browser_frame`）还不写逐帧哈希，网页版的着色器也仍是自己的翻译（WebGL 2 没有 `precise` 和 `fma`，第 28 篇第十七轮），预计有 ±1 的帧。
+网页验证（2026-12-11，`work/web-play/run_all.sh`）：35 份验收样本逐份由 `run_web_oracle.mjs --play` 在无头 Chromium 里经页面的选择框播放（选三个原版文件和录像、点"播放录像"，带 trace），和桌面宿主 `--play --trace` 的 trace 逐字节比较，**35 份全部相同**（共 381,000 帧、8,795,817,458 字节；桌面宿主在验收里与原版逐条一致，所以网页版也与原版一致）。每份约 4 分钟（导入十几秒，之后按 60 Hz 播放），3 份同时跑共 62 分钟。`tools/test_web_replay.mjs` 检查页面本身：录像记的 data.cga 哈希改一个字节的被拒绝、游戏没有启动、选择框仍可用；改一个按键字节的报 "checksum mismatch (damaged file)"，状态栏不会被之后的刷新盖掉；正常的录像开始播放、状态栏显示进度。画面见下面"网页的画面"。
 
 ## 逐帧画面
 
@@ -97,6 +97,21 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 第一份全程逐帧结果（`work/autoplay-in/frame_compare.sh`，饕餮第 8 关练习 22,948 帧）：原版画了第 11 帧和第 17–22,947 帧，共 22,932 帧，没有超时，同步检查 382/382；宿主 11,289 帧相同、11,643 帧不同，第一处不同是第 11 帧（第一帧画面）。不同的帧分成 1,593 段，多是短段，与以前截图统计里大量"零散 ±1"的那几类相符（第 28 篇末），要逐帧截图分类。比较工具把原版启动时没有画面的第 12–16 帧列为"原版缺"，这几帧原版任何一次运行都不画。
 
 点采样的坐标截断改对之后（第 28 篇第十六轮），同一份录像 21,935 帧相同、997 帧不同，没有一帧变差；剩下的抽查全是 ±1 的零散像素，另有关卡标题的线段圆和第 14,614 帧的光柱两类。灵梦 Normal 全程（73,351 帧）：原版画了 73,329 帧（启动的 5 帧之外，有 6 帧因为同时在跑别的任务超时没画），宿主 71,903 帧相同（98.1%）、1,426 帧不同；神奈子 Normal 全程（81,819 帧）：原版画了 81,798 帧，宿主 80,044 帧相同（97.9%）、1,754 帧不同。
+
+## 网页的画面
+
+2026-12-11。浏览器的帧循环（`browser_frame`）也写 `--frame-hashes`：每个 tick 画完、提交之前用 `SDL_RenderReadPixels` 读回（WebGL 提交后不保留绘图缓冲），算法和编号与桌面相同（第 r 个渲染帧记为第 r − 1 逻辑帧）；`--capture-frames`、`--capture-dir` 在浏览器里也能用。`run_web_oracle.mjs` 加了 `--frame-hashes`、`--capture-frames`/`--capture-dir`（从浏览器的文件系统取回）和 `--shaders`（见下）。
+
+页面自己翻译的着色器（浏览器里 glslang → SPIRV-Cross ESSL 3.00）：`marisa-practice` 原版画的 8,983 帧里只有 4,622 帧相同。桌面逐帧相同靠的是 DXVK 为原版生成的那份着色器（第 28 篇第二十轮），它的 `precise` 照 DXVK 的语义加满，fxc 的 mad 是 `fma`。WebGL 2 的 ESSL 3.00 两样都没有，做法如下：
+
+- `dxvk_shaders.py build` 给每份着色器多写一个 `.webgl.frag`，另写 `cache.webgl.tsv`。SPIRV-Cross 加 `--force-temporary`，每个 SPIR-V 结果单独一条语句。每个 float 临时值都套 `th175_x`：与一个宿主从不设置、所以为 0 的 uniform `th175_zero` 做整数异或。编译器看不穿这一步，也就不能把它和用到它的运算融合或改写，作用相当于单个运算上的 `precise`。`fma` 换成 `th175_fma`。桌面用的 `.dxvk.frag` 一字不变：44 份都与改动前的工具生成的逐字相同。
+- `th175_fma`（`tools/probe_gl_exact.hpp`）用整数按位算 a·b + c，只舍入一次。乘积用 12 位分段算出 48 位，加数对齐时移出的位记为粘滞位，规格化后就近取偶。非规格化的输入和结果冲成带符号的 0；Inf/NaN、零或非规格化的操作数走普通运算，那里两者结果相同。它写成没有分支的直线代码。第一版带分支和提前返回，内联几十次后，驱动编译最慢的 bloom 着色器（57 次 fma）要 9.9 秒，网页开头在第 1 帧停一分多钟；直线代码只要 1.9 秒。播 120 帧的整段用时从 21.3 秒变为 27.1 秒（含导入），也就是开头多出约 6 秒。
+- 核对用 `tools/test_gl_exact.cpp`，跑在本机 Mesa 的无表面 EGL 上下文（GLES 3.2）上。六组共 629 万组操作数：任意位、指数相近、几乎抵消、结果靠近下溢、结果靠近上溢、短尾数。GPU 自己的 `precise fma` 与 C 库的 `fmaf`（输入和结果冲零）逐位相同，`th175_fma` 与 GPU 的逐位相同。同一检查还表明，本机 Mesa 对不带 `precise` 的 `a*b+c` 并没有融合，结果就是先舍入乘积；所以 `th175_x` 在本机不是必需的，是给别的驱动和 ANGLE 后端的保证。44 份 `.webgl.frag` 全部按 ESSL 3.00 编译通过（同一工具加文件参数）。
+- 页面自己翻译的着色器里的 `sin`/`cos`（第 28 篇第十五轮的 `th175_sincos`）在网页上也改用 `th175_x` 和 `th175_fma`，运算与桌面的 `precise`、`fma` 版本相同。`marisa-practice` 因此从 4,622 帧变为 4,628 帧相同。剩下的差别来自 glslang 与 fxc 的编译方式，与桌面改用 DXVK 那份之前一样。
+
+和桌面一样，DXVK 那份着色器由玩家自己的游戏经录制器生成，只放在 `work/`。页面本身没有导入它的入口：`run_web_oracle.mjs --shaders work/dxvk-shaders/cache.webgl.tsv` 在启动前把它写进浏览器的文件系统，并加一个 `--shader-map`；不在其中的着色器仍由页面自己翻译。
+
+结果（`work/web-pic/run_all.sh`；无头 Chromium，`--enable-gpu`，Intel Arc / Mesa 26.3）：35 份验收样本经页面的选录像播放，用这份着色器，把逐帧哈希与验收时桌面宿主的比较。桌面宿主的哈希存在 `work/gate/run-fcc49e2/*.port-hashes.txt`，在原版画的每一帧上都与原版相同。**35 份全部逐帧相同**：从第 1 帧到最后共 380,965 帧，原版画的 380,453 帧都在其中，所以网页的画面在这些帧上与原版相同。每份约 7–11 分钟（带读回，3 份同时跑时每份约 17–19 帧/秒），共 1 小时 57 分。这一批用的是带分支的第一版 `th175_fma`；改成直线代码后，`marisa-practice` 重跑 8,999 帧仍全部相同，两版在上面的 629 万组操作数上也都与 GPU 逐位相同。
 
 ## 样本
 
@@ -200,5 +215,5 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
 
 ## 下一步
 
-1. 网页的画面：浏览器的帧循环写逐帧哈希，和原版比较；着色器在 WebGL 2 上怎么做到与 DXVK 那份逐位相同（没有 `precise`、`fma`）。
-2. 移进启动器时按那边 `build.md` 的格式登记构建（上面"底层登记"）。
+1. 移进启动器时按那边 `build.md` 的格式登记构建（上面"底层登记"）。
+2. 网页页面导入 DXVK 那份着色器的入口（现在只有 `run_web_oracle.mjs --shaders`），让已经用录制器生成过它的玩家在浏览器里也得到与原版相同的画面。

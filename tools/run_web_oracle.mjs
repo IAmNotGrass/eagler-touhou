@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Replay a recorded input script in the local browser host and write a TH175REC trace.
-import {closeSync, mkdirSync, openSync, readFileSync, readSync, writeSync} from 'node:fs';
+import {closeSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync, writeSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
@@ -14,6 +14,15 @@ const {values: options} = parseArgs({options: {
   // --play REPLAY.th175r: chosen in the page's replay picker, as a player does; it brings
   // its own keys, saves, streams and frame count (no --input, --saves, --frames).
   play: {type: 'string'},
+  // --frame-hashes OUT: the host's "<frame> <hash>" picture hashes (tools/frame_hashes.py).
+  'frame-hashes': {type: 'string'},
+  // --shaders MAP: shaders to use instead of the page's own translation, as the desktop
+  // host uses the original's (tools/dxvk_shaders.py writes cache.webgl.tsv: "<hash>\t<entry>\t
+  // <profile>\t<file>" for the WebGL 2 versions of the shaders DXVK made for the original).
+  shaders: {type: 'string'},
+  // --capture-frames SPEC --capture-dir DIR: frame-NNNNNN.png of those rendered frames, as
+  // the desktop host's options of the same name write them.
+  'capture-frames': {type: 'string'}, 'capture-dir': {type: 'string'},
 }});
 const play = options.play ? resolve(options.play) : null;
 for (const key of play ? ['game', 'out'] : ['game', 'input', 'saves', 'out', 'frames']) {
@@ -60,6 +69,10 @@ if (options['vspace-memory']) {
   }
   vspaceMemory = Buffer.concat(kept).toString('base64');
 }
+const shaders = options.shaders ? readFileSync(options.shaders, 'utf8').split('\n').filter(Boolean).map(row => {
+  const at = row.lastIndexOf('\t');
+  return [row.slice(0, at), readFileSync(row.slice(at + 1), 'utf8')];
+}) : [];
 const saves = {};
 for (const name of play ? [] : ['save.dat', 'system.dat']) {
   try {
@@ -105,7 +118,7 @@ try {
     }
     written += chunk.length;
   });
-  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory, play}) => {
+  await page.addInitScript(({input, saves, frames, scriptOnly, liquidStreams, vspaceMemory, play, frameHashes, shaders, capture}) => {
     let queue = Promise.resolve(), writeError;
     window.th175DrainTrace = async () => {
       await queue;
@@ -129,6 +142,17 @@ try {
       }});
       core.FS.mkdev('/oracle-trace.bin', 0o666, device);
       const result = [...args];
+      if (frameHashes) result.push('--frame-hashes', '/oracle-frames.txt');
+      if (capture) {
+        core.FS.mkdirTree('/oracle-captures');
+        result.push('--capture-frames', capture, '--capture-dir', '/oracle-captures');
+      }
+      if (shaders.length) {
+        core.FS.mkdirTree('/oracle-shaders');
+        shaders.forEach(([, text], i) => core.FS.writeFile(`/oracle-shaders/${i}.frag`, text));
+        core.FS.writeFile('/oracle-shaders.tsv', shaders.map(([key], i) => `${key}\t/oracle-shaders/${i}.frag\n`).join(''));
+        result.push('--shader-map', '/oracle-shaders.tsv');
+      }
       if (play) {
         // The page put --play in place of --frames; an explicit --frames cuts it short.
         if (!result.includes('--play')) throw Error('the page did not start the replay');
@@ -143,7 +167,8 @@ try {
       if (vspaceMemory) result.push('--vspace-memory', '/oracle-vspace.bin');
       return result;
     };
-  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory, play: !!play});
+  }, {input, saves, frames, scriptOnly: options['script-only'] ?? false, liquidStreams, vspaceMemory, play: !!play,
+    frameHashes: !!options['frame-hashes'], shaders, capture: options['capture-frames'] ?? null});
   await page.goto(site.href);
   await page.locator('#packages').setInputFiles(
     ['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
@@ -168,6 +193,20 @@ try {
     await window.th175DrainTrace();
     return window.th175Module?.th175Status ?? {error: document.querySelector('#status')?.textContent};
   });
+  if (options['frame-hashes']) {
+    const hashes = await page.evaluate(() => window.th175Module.FS.readFile('/oracle-frames.txt', {encoding: 'utf8'}));
+    mkdirSync(dirname(resolve(options['frame-hashes'])), {recursive: true});
+    writeFileSync(resolve(options['frame-hashes']), hashes);
+  }
+  if (options['capture-frames']) {
+    const dir = resolve(options['capture-dir'] ?? 'captures');
+    mkdirSync(dir, {recursive: true});
+    const names = await page.evaluate(() => window.th175Module.FS.readdir('/oracle-captures').filter(n => n.endsWith('.png')));
+    for (const name of names) {
+      const data = await page.evaluate(n => window.th175Module.FS.readFile('/oracle-captures/' + n).toBase64(), name);
+      writeFileSync(join(dir, name), Buffer.from(data, 'base64'));
+    }
+  }
   const magic = Buffer.alloc(8);
   readSync(stream, magic, 0, magic.length, 0);
   if (!magic.equals(Buffer.from('TH175REC'))) throw Error(`trace did not start: ${JSON.stringify(state)}`);

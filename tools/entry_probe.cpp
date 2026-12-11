@@ -2377,8 +2377,11 @@ EM_JS(void,browser_error,(const char *message),{
 });
 struct BrowserSession {
     std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0;
-    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts)
-        :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts){}
+    FILE *frame_hashes;   // --frame-hashes, numbered as the desktop loop numbers them
+    std::vector<std::array<unsigned,3>> capture_ranges;std::string capture_dir;   // --capture-frames, --capture-dir
+    BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts,FILE *hashes)
+        :host(std::move(owner)),vm(v),limit(count),startup(from_startup),script_only(trace_scripts),frame_hashes(hashes){}
+    ~BrowserSession(){if(frame_hashes)fclose(frame_hashes);}
 };
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
@@ -2400,6 +2403,12 @@ static void browser_frame(void *argument){
         } else {
             h.composition.flush(*h.sdl);
             drew=true;
+            // The picture of this tick, read before it is submitted (the drawing buffer is
+            // not kept after a present): the trace frame whose commands it drew, as on the desktop.
+            if(session.frame_hashes && session.frames>=1)fprintf(session.frame_hashes,"%u %s\n",session.frames,h.sdl->frame_hash().c_str());
+            const unsigned rendered=session.frames+1;
+            if(!session.capture_dir.empty())for(auto &r:session.capture_ranges)if(rendered>=r[0]&&rendered<=r[1]&&(rendered-r[0])%r[2]==0){
+                char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered);h.sdl->capture(session.capture_dir+leaf);break;}
         }
         h.sdl->queue_audio(h.audio.mix(800));
         // Submit after the final draw, before the next script can resize the window.
@@ -2669,7 +2678,8 @@ int main(int argc,char **argv) {
         result=sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse);
     }
     if(SQ_SUCCEEDED(result) && frame_limit && h.sdl && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED){
-        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only);
+        h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only,frame_hashes);frame_hashes=nullptr;
+        session->capture_ranges=capture_ranges;session->capture_dir=capture_dir;
         browser_report(0,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
         emscripten_set_main_loop_arg(browser_frame,session,0,1);
     }

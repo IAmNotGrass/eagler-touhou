@@ -8,6 +8,7 @@
 #define TH175_GLES 1
 #include <SDL3/SDL.h>
 #include <GLES3/gl3.h>
+#include "probe_gl_exact.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -408,7 +409,7 @@ public:
     // about 2e-4, so the liquid's refraction coordinate lands on the other side of a
     // 1/256 filter step for whole rows. The desktop's GLES 3.2 gets the same operations with
     // `precise` and fma (core in ESSL 3.20), so the driver neither fuses nor rewrites them; WebGL 2
-    // has neither and gets plain arithmetic.
+    // has neither and gets th175_x and th175_fma instead (probe_gl_exact.hpp).
     static std::string fxc_intrinsics(const std::string &fragment_in){
         std::string fragment=fragment_in;
 #ifndef __EMSCRIPTEN__
@@ -489,11 +490,21 @@ public:
             "highp vec4 th175_atan2(highp vec4 y,highp vec4 x){return vec4(th175_atan2(y.xy,x.xy),th175_atan2(y.zw,x.zw));}\n";
         if(trig){
 #ifdef __EMSCRIPTEN__
-            const std::string precise="",fma="th175_fma";
-            definitions+="highp float th175_fma(highp float a,highp float b,highp float c){return a*b+c;}\n";
+            // WebGL 2: one operation per value, each through th175_x, and th175_fma.
+            auto exact=[](const char *name,const std::string &value){return std::string("highp float ")+name+"=th175_x("+value+");\n";};
+            definitions+=
+                "highp vec2 th175_sincos(highp float x){\n"
+                +exact("xs","abs(x)*1.27323949")
+                +exact("fr","fract(xs)")+
+                "uint q=xs>4294967296.0?0xffffffffu:uint(max(xs,0.0));\n"
+                +exact("t1","1.0-fr")+exact("t","(q&1u)==0u?fr:t1")
+                +exact("t2","t*t")+exact("t4","t2*t2")+exact("t6","t4*t2")
+                +exact("p6","t6*-3.65762025e-05")
+                +exact("p4","th175_fma(t4,0.00249039452,p6)")+exact("p2","th175_fma(t2,-0.0807455108,p4)")+exact("p","p2+0.785398185")
+                +exact("s","p*t")+exact("ns","-s")+exact("c2","th175_fma(ns,s,1.0)")
+                +exact("r","inversesqrt(c2)")+exact("c","c2*r")+
 #else
             const std::string precise="precise ",fma="fma";
-#endif
             definitions+=
                 "highp vec2 th175_sincos(highp float x){\n"
                 +precise+"highp float xs=abs(x)*1.27323949;\n"
@@ -506,6 +517,7 @@ public:
                 +precise+"highp float s=p*t;\n"
                 +precise+"highp float c2="+fma+"(-s,s,1.0);\n"
                 +precise+"highp float c=c2*inversesqrt(c2);\n"
+#endif
                 "bool swap=((q+1u)&2u)==0u;highp float a=swap?s:c;highp float b=swap?c:s;\n"
                 "bool negative=(floatBitsToInt(x)<0)!=((q&4u)!=0u);\n"
                 "return vec2(negative?-a:a,((q+2u)&4u)==0u?b:-b);}\n"
@@ -536,6 +548,10 @@ public:
         auto essl=[version](std::string &source){if(source.compare(0,12,"#version 330")==0)source.replace(0,12,std::string(version)+"\nprecision highp float;\nprecision highp int;");};
         essl(vertex_source);essl(fragment_source);
 #endif
+#ifdef __EMSCRIPTEN__
+        // th175_x / th175_fma: the DXVK shaders' WebGL 2 versions and the sincos above.
+        fragment_source=th175_exact::with_definitions(fragment_source);
+#endif
         GLuint vs=stage(GL_VERTEX_SHADER,vertex_source),fs=0;
         try {fs=stage(GL_FRAGMENT_SHADER,fragment_source);}catch(...){DeleteShader(vs);throw;}
         std::unique_ptr<Shader> shader(new Shader(this));shader->program=CreateProgram();AttachShader(shader->program,vs);AttachShader(shader->program,fs);LinkProgram(shader->program);DeleteShader(vs);DeleteShader(fs);
@@ -560,6 +576,7 @@ public:
                 shader->samplers.push_back(location);shader->sampler_units.push_back(unit);
             }
             else if(!strcmp(name,"th175_tie"))shader->tie=location;
+            else if(!strcmp(name,"th175_zero")){}   // never set: 0, unknown to the compiler (probe_gl_exact.hpp)
             else throw std::runtime_error(std::string("unsupported shader uniform: ")+name);
         }
         return shader;

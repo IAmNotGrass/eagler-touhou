@@ -41,9 +41,10 @@ HOST_VARYING = {1: ('vec4', 'input_color'), 2: ('vec2', 'input_texcord')}
 NFUNC = {79: 'min', 80: 'max'}
 
 
-def convert(spv):
-    src = subprocess.run([str(CROSS), str(spv), '--vulkan-semantics'], capture_output=True, text=True, check=True).stdout
+def convert(spv, extra=()):
+    src = subprocess.run([str(CROSS), str(spv), '--vulkan-semantics', *extra], capture_output=True, text=True, check=True).stdout
     out, defines, samplers, nfuncs, scalar_members = [], [], set(), set(), []
+    heap_names = set()   # --force-temporary: the sampler-heap index and sampler as temporaries
     lines = src.splitlines()
     i = 0
     while i < len(lines):
@@ -121,11 +122,14 @@ def convert(spv):
             out.append(line.replace('demote;', 'discard;')); i += 1; continue   # HLSL discard (demote to helper)
         if re.match(r'uint _\d+ = uint\(push_data\.s\w+\);$', s):
             i += 1; continue   # a hoisted sampler-heap index; the sampler comes from the texture unit
+        m = re.match(r'(?:uint16_t (_\d+) = push_data\.s\w+|uint (_\d+) = uint\((_\d+)\)|sampler (_\d+) = sampler_heap\[(_\d+)\]);$', s)
+        if m and (m.group(1) or m.group(3) in heap_names or m.group(5) in heap_names):
+            heap_names.add(m.group(1) or m.group(2) or m.group(4)); i += 1; continue
         # GLES has only dFdx/dFdy (coarse on this driver, as fxc's deriv_rt*_coarse asks)
         line = re.sub(r'\b(dFd[xy])Coarse\b', r'\1', line)
         def sampler(mt):
             samplers.add(mt.group(1)); return f'SPIRV_Cross_Combined{mt.group(1)}s'
-        line = re.sub(r'sampler2D\((t\d+), sampler_heap\[[^\]]*\]\)', sampler, line)
+        line = re.sub(r'sampler2D\((t\d+), (?:sampler_heap\[[^\]]*\]|_\d+)\)', sampler, line)
         if 'sampler_heap' in line or 'push_data' in line or 'uint16_t' in line:
             raise ValueError(f'{spv}: cannot rewrite: {s}')
         out.append(line)
@@ -163,6 +167,28 @@ def convert(spv):
     return '\n'.join(head + out) + '\n'
 
 
+def webgl(spv):
+    """The same shader for WebGL 2 (ESSL 3.00), which has neither precise nor fma
+    (tools/probe_gl_exact.hpp). SPIRV-Cross gives every SPIR-V result its own temporary
+    (--force-temporary), so each statement is one operation; each float temporary's value
+    passes through th175_x, which keeps the compiler from fusing or rewriting it together
+    with the operations that use it, and fma becomes th175_fma, the integer fma that
+    matches the GPU's. The browser host adds both definitions when it compiles it."""
+    out = []
+    for line in convert(spv, ('--force-temporary',)).split('\n'):
+        if line == '#version 330':
+            out += ['#version 300 es', 'precision highp float;', 'precision highp int;']; continue
+        m = re.match(r'(\s*)precise (float|vec[234]) (\w+) = (.+);$', line)
+        if m:
+            line = f'{m.group(1)}{m.group(2)} {m.group(3)} = th175_x({m.group(4)});'
+        m = re.match(r'(\s*)\{ precise (float|vec[234]) _result = (.+); return _result; \}$', line)
+        if m:
+            line = f'{m.group(1)}{{ {m.group(2)} _result = th175_x({m.group(3)}); return _result; }}'
+        line = re.sub(r'\bfma\(', 'th175_fma(', line.replace('precise ', ''))
+        out.append(line)
+    return '\n'.join(out)
+
+
 def build(out, cache):
     """Convert the mapped shaders (only those whose SPIR-V or this tool changed) and write
     out/cache.tsv: the host's map from cache with their entries pointing at the conversions."""
@@ -174,8 +200,11 @@ def build(out, cache):
         if not spv.exists():
             missing.append(fx); continue
         target = out / (fx.replace('/', '_') + '.dxvk.frag')
+        web = out / (fx.replace('/', '_') + '.webgl.frag')
         if not target.exists() or target.stat().st_mtime < max(spv.stat().st_mtime, tool):
             target.write_text(convert(spv))
+        if not web.exists() or web.stat().st_mtime < max(spv.stat().st_mtime, tool):
+            web.write_text(webgl(spv))
         by_stem[fx[:-3] if fx.endswith('.fx') else fx] = str(target)
     merged, replaced = [], 0
     for row in cache.read_text().splitlines():
@@ -185,6 +214,11 @@ def build(out, cache):
                 frag = target; replaced += 1; break
         merged.append(f'{key}\t{frag}\n')
     (out / 'cache.tsv').write_text(''.join(merged))
+    # The browser's map: only the shaders DXVK made (the rest it translates itself), as
+    # their WebGL 2 versions (tools/run_web_oracle.mjs --shaders).
+    (out / 'cache.webgl.tsv').write_text(''.join(
+        f'{key}\t{frag[:-len(".dxvk.frag")]}.webgl.frag\n' for key, frag in (row.rstrip('\n').rsplit('\t', 1) for row in merged)
+        if frag.endswith('.dxvk.frag')))
     return out / 'cache.tsv', len(by_stem), replaced, missing
 
 
