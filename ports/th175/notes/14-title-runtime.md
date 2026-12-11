@@ -36,7 +36,7 @@ python3 -I tools/run_entry_probe.py --title --capture-frame 1800 --canvas-captur
 
 ## 长时间停留修正
 
-首次可见窗口的 `title-window.log` 在第 5,116 帧因未 publish 的 `layer_t0` 累积 camera.origin 命令而满队列，暴露了诊断宿主与原版包装的区别。原版 core `0f378160` 队列满返回 E_FAIL，不写入命令；SQ wrapper `0f388220` 忽略返回值。宿主现在仅在 origin 的 SQ 绑定保留该行为，满时不追加、不崩溃，未放大容量或修改原脚本。底层队列仍对其他诊断调用保留显式满队列错误。新增 2 槽队列 / 10,000 次 origin 调用及 publish/flush 回归；证据 `work/ghidra-reports/canvas-origin-full.txt`。修复后有限运行 **6,000 帧正常退出 0**，仍在标题，49 Canvas / 356 resources、543/543 执行完成；日志与截图为 `work/entry-probe/title-long.log` / `title-long.png`，截图已查看。最终窗口日志另存 `title-window-final.log`，保留首次失败记录。
+首次可见窗口的 `title-window.log` 在第 5,116 帧因未 publish 的 `layer_t0` 累积 camera.origin 命令而满队列，暴露了诊断宿主与原版包装的区别。原版 core `0f378160` 队列满返回 E_FAIL，不写入命令；SQ wrapper `0f388220` 忽略返回值。宿主当时仅在 origin 的 SQ 绑定保留该行为，满时不追加、不崩溃，未放大容量或修改原脚本，底层队列对其他调用仍报错；2026-12-11 起所有排入命令的调用都与原版一样丢掉（第 22 篇第二十二轮）。新增 2 槽队列 / 10,000 次 origin 调用及 publish/flush 回归；证据 `work/ghidra-reports/canvas-origin-full.txt`。修复后有限运行 **6,000 帧正常退出 0**，仍在标题，49 Canvas / 356 resources、543/543 执行完成；日志与截图为 `work/entry-probe/title-long.log` / `title-long.png`，截图已查看。最终窗口日志另存 `title-window-final.log`，保留首次失败记录。
 
 ## 本轮验证
 
