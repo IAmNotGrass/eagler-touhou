@@ -210,11 +210,14 @@ private:
         int level=q.level;uint64_t code=q.code;size_t stored=0;
         for(int l=level-1;l>=0;--l){if(stored>=total_)break;take(l,code>>(2*(level-l)));++stored;}
         take(level,code);++stored;
-        std::vector<uint64_t> frontier{code};
-        for(int l=level+1;l<=depth_;++l){
-            std::vector<uint64_t> next;
-            for(uint64_t c:frontier)for(uint64_t k=0;k<4;++k){if(stored>=total_)break;next.push_back(c<<2|k);take(l,c<<2|k);++stored;}
-            frontier.swap(next);
+        // Breadth-first Morton children at one level are consecutive, also
+        // across unsigned wrap. Keep the original total-cell visit budget.
+        uint64_t count=1;
+        for(int l=level+1;l<=depth_ && stored<total_;++l){
+            code<<=2;
+            count=std::min(count*4,total_-stored);
+            for(uint64_t k=0;k<count;++k)take(l,code+k);
+            stored+=count;
         }
     }
 
@@ -521,9 +524,8 @@ public:
             bounds(n,n.cur);
             if(n.unset_bounds&&!n.cur.dirty){n.older.b=n.cur.b;n.prev.b=n.cur.b;n.unset_bounds=false;}
             if(!n.parent&&n.lookups==1)n.first_b=n.cur.b;
-            std::vector<Node*> candidates;
-            if(cached)candidates=n.cache;
-            else if(in_view(n)){collect(n,candidates);n.cache=candidates;}
+            if(!cached && in_view(n))collect(n,n.cache);
+            const auto &candidates=n.cache;
             if(debugging()){
                 fprintf(stderr,"VSDEBUG lookup frame=%u id=%#x parent=%#x level=%d code=%llu mask=%#x cached=%d rev=%llu cands=%zu:",current_frame?current_frame():0,n.id,n.parent?n.parent->id:0,n.level,(unsigned long long)n.code,mask,(int)cached,(unsigned long long)revision_,candidates.size());
                 for(Node *e:candidates)fprintf(stderr," %#x@%d/%llu",e->id,e->level,(unsigned long long)e->code);fprintf(stderr,"\n");}

@@ -40,6 +40,7 @@ public:
         size_t frame_count()const{return frames.empty()?delays.size():frames.size();}
 #ifdef __EMSCRIPTEN__
         std::vector<char> pending_strip;
+        uint32_t pending_png_key=0;
 #endif
         // Live images, for the host's --memstat report.
         static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
@@ -59,24 +60,37 @@ public:
         result->frames.push_back(texture);result->delays.push_back(0);return result;
     }
 #ifdef __EMSCRIPTEN__
-    // The timeline stays synchronous. Only defer small combined GIFs, never
-    // render targets or single frames usable as auxiliary textures.
+    // Keep dimensions and timelines synchronous. Single frames can also
+    // be used as auxiliary textures; prepare those before binding the batch.
     std::deque<std::weak_ptr<Image>> pending_strips;
+    std::shared_ptr<Image> stage_png(std::vector<char> &bytes,uint32_t key){
+        if(!key || bytes.size()<33 || std::memcmp(bytes.data(),"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",16))return {};
+        const auto *p=(const unsigned char*)bytes.data();
+        const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
+        const uint32_t w=be32(p+16),h=be32(p+20);
+        if(!w || !h || w>2048 || h>2048 || w*h>512*1024)return {};
+        auto result=std::make_shared<Image>();
+        result->width=w;result->height=h;result->delays.push_back(0);
+        result->pending_strip.swap(bytes);result->pending_png_key=key;
+        if(pending_strips.size()<512)pending_strips.push_back(result);
+        return result;
+    }
     std::shared_ptr<Image> stage_strip(std::vector<char> &bytes,int w,int h,const std::vector<unsigned> &delays){
-        if(delays.size()<2 || w<=0 || h<=0 || delays.size()>16384u/h ||
+        if(delays.empty() || w<=0 || h<=0 || delays.size()>16384u/h ||
            (size_t)w*h*delays.size()>512*1024 || getenv("TH175_NO_GIF_STRIP"))return {};
         auto result=std::make_shared<Image>();
-        result->width=w;result->height=h;result->combined=true;
+        result->width=w;result->height=h;result->combined=delays.size()>1;
         for(auto delay:delays)result->delays.push_back((int)delay*10);
         result->pending_strip.swap(bytes);
         if(pending_strips.size()<512)pending_strips.push_back(result);
         return result;
     }
     void prepare_strip(Image &target){
-        auto decoded=image(target.pending_strip,true,0,true);
-        if(!decoded->strip || decoded->width!=target.width || decoded->height!=target.height ||
-           decoded->frame_count()!=target.frame_count())throw std::runtime_error("GIF frames disagree with timeline");
+        auto decoded=image(target.pending_strip,true,target.pending_png_key,target.combined);
+        if((target.combined && !decoded->strip) || decoded->width!=target.width || decoded->height!=target.height ||
+           decoded->frame_count()!=target.frame_count())throw std::runtime_error("decoded image disagrees with metadata");
         std::swap(target.strip,decoded->strip);
+        target.frames.swap(decoded->frames);
         std::vector<char>().swap(target.pending_strip);
     }
     void warm_strip(){

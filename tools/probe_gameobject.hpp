@@ -2,6 +2,18 @@
 #ifndef TH175_PROBE_GAMEOBJECT_HPP
 #define TH175_PROBE_GAMEOBJECT_HPP
 #include <squirrel.h>
+#include <cstdlib>
+
+// Per-resource / per-object diagnostics can dominate a browser frame when
+// developer tools are attached. Never suppress errors or replay summaries.
+inline bool probe_verbose(){
+#ifdef __EMSCRIPTEN__
+    static const bool enabled=std::getenv("TH175_VERBOSE")!=nullptr;
+    return enabled;
+#else
+    return true;
+#endif
+}
 #include <array>
 #include <map>
 #include <memory>
@@ -95,7 +107,8 @@ public:
             // Release it, while keeping the first failure as the caller error.
             try{remove(v,n->id);}catch(...){}throw;
         }
-        printf("GAMEOBJECT spawn class=%s handle=%u active=%u\n",name.c_str(),n->id,(unsigned)nodes_.size());sq_pushobject(v,instance.object);return 1;
+        if(probe_verbose())printf("GAMEOBJECT spawn class=%s handle=%u active=%u\n",name.c_str(),n->id,(unsigned)nodes_.size());
+        sq_pushobject(v,instance.object);return 1;
     }
     void remove(HSQUIRRELVM v,uint32_t id){
         auto n=get(id);if(!n||n->removing)return;n->removing=true;

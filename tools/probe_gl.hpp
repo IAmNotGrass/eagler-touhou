@@ -243,6 +243,11 @@ public:
         // ensure_mips restores the active texture and unit 3's binding.
         int width_=0,height_=0,blend_=-1,filter_=0,active_unit_=-1;
         GLuint program_=0,inputs_[4]={},samplers_[4]={};
+        // SDL properties are guarded by a lock. Source lifetimes span the
+        // batch, so reuse the last lookup per unit until SDL takes over.
+        SDL_Texture *sources_[4]={};
+        GLuint names_[4]={};
+        bool mips_[4]={};
         bool clipped_=false;
         std::array<GLint,4> clip_={};
         float tie_w_=0,tie_h_=0;
@@ -314,9 +319,10 @@ public:
         void check_error() {
             flush_quads();
 #ifdef __EMSCRIPTEN__
-            // The error flag stays set until read, so looking once a second (60 batches) still
-            // reports an error, a little after the draw that raised it.
-            if(gl_.error_checks_++%60)return;
+            // WebGL getError waits on the GPU. Check the first batch and
+            // periodically thereafter; diagnostic runs keep the short interval.
+            static const unsigned interval=getenv("TH175_VERBOSE")?60:600;
+            if(gl_.error_checks_++%interval)return;
 #endif
             GLenum error=gl_.GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
         }
@@ -738,12 +744,17 @@ private:
         batch->source_count_=sources.size();
 #endif
         for(size_t i=0;i<sources.size();++i){
-            GLuint input=texture(sources[i]);
+            bool changed=batch->sources_[i]!=sources[i];
+            GLuint input=changed?texture(sources[i]):batch->names_[i];
             if(input==batch->output_)throw std::runtime_error("canvas source/target feedback is invalid");
             // A new auxiliary input may create mip levels via a framebuffer
             // readback before bind_input. Existing inputs already have them.
             if(i && input!=batch->inputs_[i])batch->flush_quads();
-            bool mipmapped=i && ensure_mips(sources[i],input);
+            if(changed){
+                batch->sources_[i]=sources[i];batch->names_[i]=input;
+                batch->mips_[i]=i && ensure_mips(sources[i],input);
+            }
+            bool mipmapped=batch->mips_[i];
             batch->bind_input((int)i,input,!i?sampler_:mipmapped?default_mip_sampler_:default_sampler_);
         }
         if(batch->blend_<0){

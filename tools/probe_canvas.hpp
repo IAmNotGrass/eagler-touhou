@@ -78,7 +78,18 @@ struct Canvas {
         std::array<int32_t,4> clip_area={{-1,-1,-1,-1}};   // ClipArea: left, top, right, bottom (-1 if not an integer)
     };
     size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
-    std::vector<Command> commands;
+    // Large layer canvases reserve 25,600 slots each. Materialize pages on
+    // first write without moving existing commands or changing ring indices.
+    struct Pages {
+        static constexpr size_t slots=64;
+        std::vector<std::unique_ptr<Command[]>> pages;
+        explicit Pages(size_t n):pages((n+slots-1)/slots){}
+        Command &operator[](size_t i){
+            auto &page=pages[i/slots];
+            if(!page)page=std::make_unique<Command[]>(slots);
+            return page[i%slots];
+        }
+    } commands;
     std::shared_ptr<ProbeSDL::Image> target;
     size_t last=(size_t)-1;int filter=2;std::array<float,2> render_origin={{0,0}};
     // set_clippingarea (0f388530 -> Canvas +0x60, 0f378200) queues command type 9; the
@@ -107,7 +118,7 @@ struct Canvas {
             if(!reported_full){reported_full=true;printf("CANVAS queue full capacity=%u: commands dropped until it drains\n",(unsigned)capacity);}
             dropped=Command();dropped.kind=kind;last=(size_t)-1;return dropped;
         }
-        commands[write]=Command();commands[write].kind=kind;last=write;write=next;return commands[last];
+        auto &slot=commands[write];slot=Command();slot.kind=kind;last=write;write=next;return slot;
     }
     void clear(){append(Clear);}
     void origin(int x,int y){append(Origin).transform.translate={{(float)x,(float)y}};}
@@ -262,6 +273,7 @@ public:
                 // texture coordinate see too (notes/28 round 10).
 #ifdef __EMSCRIPTEN__
                 if(!image->pending_strip.empty()){finish_batch();backend.prepare_strip(*image);}
+                for(auto &extra:command.extra)if(!extra->pending_strip.empty()){finish_batch();backend.prepare_strip(*extra);}
 #endif
                 bool strip=image->strip && !command.text;
                 int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frame_count():0;

@@ -248,10 +248,17 @@ public:
 #endif
                 s.frame_count=s.pcm.size()/2;}
             size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
-            for(size_t i=0;i<count;i++){
+            // Mix a contiguous stereo run per loop boundary. Preserve voice
+            // order and sample arithmetic, including silent BGM advancement.
+            for(size_t i=0;i<count;){
                 if(v.position>=end){if(v.repeats==1 || s.loop_begin>=end){v.position=total;break;}if(v.repeats>1)--v.repeats;v.position=s.loop_begin;if(s.type==4)++bgm_loops;}
-                if(s.type!=4 || !bgm_muted)for(int c=0;c<2;c++)out[i*2+c]+=s.pcm[v.position*2+c]*s.volume;
-                ++v.position;
+                const size_t n=std::min(count-i,end-v.position);
+                if(s.type!=4 || !bgm_muted){
+                    const float *src=s.pcm.data()+2*v.position;
+                    float *dst=out.data()+2*i;
+                    for(size_t j=0;j<2*n;++j)dst[j]+=src[j]*s.volume;
+                }
+                v.position+=n;i+=n;
             }
             if(s.type==4)bgm_position=(float)v.position/48000;
         }
