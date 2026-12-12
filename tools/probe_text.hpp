@@ -199,11 +199,20 @@ class Fonts {
     };
     FT_Library library_=nullptr;
     std::map<std::string,std::shared_ptr<Face>> faces_;
+    // The original's glyph cache (0f37b7a0, reached from the run builder 0f375460 at settext):
+    // one glyph per glyph_key, rasterized the first time the key is laid out and never
+    // cleared. Its bitmap and size stay what that first face gave, so a key first laid out
+    // before its alias was registered keeps `_default`'s glyph: ending.nut's skip label is
+    // given "SKIP..." at boot before 200_font.nut adds genn_no_mincho-bold, and its letters
+    // and dots stay default.fnt (fixed pitch) while the countdown digit is the real face.
+    std::map<std::string,Glyph> cache_;
 public:
     ~Fonts(){faces_.clear();if(library_)FT_Done_FreeType(library_);}
     Fonts()=default;Fonts(const Fonts&)=delete;Fonts& operator=(const Fonts&)=delete;
+    unsigned generation=0;   // counts add(): a render may resolve a face differently afterwards
     void add(const std::string &alias,const std::vector<char> &bytes){
         if(alias.empty() || bytes.empty() || bytes.size()>64*1024*1024)throw std::runtime_error("invalid font alias/data");
+        ++generation;
         if(!library_)ft_check(FT_Init_FreeType(&library_),"FT_Init_FreeType");
         std::shared_ptr<Face> face(new Face);face->bytes=bytes;
         ft_check(FT_New_Memory_Face(library_,(const FT_Byte*)face->bytes.data(),face->bytes.size(),0,&face->handle),"FT_New_Memory_Face");
@@ -241,6 +250,11 @@ public:
             for(int x=0;x<g.width;++x)g.alpha[(size_t)y*g.width+x]=coverage(bitmap.pixel_mode==FT_PIXEL_MODE_MONO?(row[x/8]&(128>>(x%8))?255:0):row[x]);}
         return g;
     }
+    const Glyph &cached(uint32_t codepoint,unsigned utf8_bytes,const Options &o,int size,int weight){
+        std::string key=glyph_key(o.face,size,weight,o.margin,codepoint);
+        auto found=cache_.find(key);if(found!=cache_.end())return found->second;
+        return cache_.emplace(std::move(key),glyph(codepoint,utf8_bytes,o,size,weight)).first->second;
+    }
     Bitmap render(const std::string &text,const Options &o,float base_x=0.0f,float base_y=0.0f){
         if(o.size<1 || o.size>256 || o.weight<100 || o.weight>900 || o.margin<0 || o.margin>128)throw std::runtime_error("invalid textbox raster options");
         auto formatted=colored_text(text);auto codepoints=decode(formatted.text);Bitmap out;out.tint=formatted.tint;
@@ -274,7 +288,7 @@ public:
                 for(size_t ci=0;ci<cp_byte.size();++ci)if(cp_byte[ci]>=r.first && cp_byte[ci]<r.last){if(l.first_cp==SIZE_MAX)l.first_cp=ci;l.last_cp=ci;}
                 if(l.first_cp==SIZE_MAX)throw std::runtime_error("textbox ruby without base text");
                 Options ro=o;ro.face=Options().face;ro.size=8;ro.weight=0;
-                for(auto rc:decode(r.text)){l.glyphs.push_back(glyph(rc.value,rc.bytes,ro));l.codepoints.push_back(rc.value);}
+                for(auto rc:decode(r.text)){l.glyphs.push_back(cached(rc.value,rc.bytes,ro,ro.size,ro.weight));l.codepoints.push_back(rc.value);}
                 if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
                 l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
@@ -288,7 +302,7 @@ public:
             if(cp.value=='\n'){finish(true);continue;}
             if(cp.value=='\r'||cp.value=='\t')continue; // The run builder (0f375460) frees these runs.
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
-            Glyph g=glyph(cp.value,cp.bytes,o,glyph_sizes[ci],glyph_weights[ci]);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
+            Glyph g=cached(cp.value,cp.bytes,o,glyph_sizes[ci],glyph_weights[ci]);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
             int run_height=g.cell_height;
             for(auto &r:rubies){if(r.first_cp==ci){run_height=r.glyphs[0].cell_height+g.cell_height+1;r.first_glyph=placed.size();r.placed=true;}if(r.last_cp==ci)r.last_glyph=placed.size();}
             line_height=std::max(line_height,run_height);

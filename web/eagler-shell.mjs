@@ -117,7 +117,20 @@ async function command(m){switch(m.command){
     loading.textContent='正在准备图形编译器…';await prepareShaderRuntime(core);
     core._th175_mute_bgm(music==='none'?1:0);core._th175_pause(0);
     loading.textContent='正在启动…';canvas.focus();
-    core.callMain(['/mount.tsv','lib/script/boot.nut','--sdl','--invoke-main','--show-window','--frames','4294967295','--shader-map','/shaders.tsv','--user-data',saveRoot]);
+    const args=['/mount.tsv','lib/script/boot.nut','--sdl','--invoke-main','--show-window','--frames','4294967295','--shader-map','/shaders.tsv','--user-data',saveRoot];
+    // Development: with localStorage "th175.recordInput" set to "1", the session writes the keys
+    // the game reads to /record/input.txt (the format of tools/run_recorder.py --input) and keeps
+    // the saves it started from in /record/saves, so it can be played on the original.
+    if(localStorage.getItem('th175.recordInput')==='1'){
+      core.FS.mkdirTree('/record/saves');
+      for(const name of saveFiles){const path=saveRoot+'/'+name;if(core.FS.analyzePath(path).exists)core.FS.writeFile('/record/saves/'+name,core.FS.readFile(path));}
+      args.push('--record-input','/record/input.txt');
+    }
+    // Development: localStorage "th175.playReplay" holding a .th175r (base64) plays it instead,
+    // to its last frame, with the starting saves it carries (as the standalone page's --play).
+    const replay=localStorage.getItem('th175.playReplay');
+    if(replay){core.FS.writeFile('/replay.th175r',Uint8Array.from(atob(replay),c=>c.charCodeAt(0)));args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    core.callMain(args);
     if(!core.th175Status)throw Error('TH175 did not enter its frame loop');
     launched=true;firstFrame=false;
     emit('runtime-info',{renderer:'SDL3 / WebGL2 / C++',architecture:'wasm32-webgl2',...build});

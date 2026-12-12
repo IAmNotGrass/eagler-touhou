@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <vector>
@@ -35,12 +36,73 @@ struct Sound {
     std::vector<float> pcm; // F32 stereo at 48000 Hz, loaded on demand for BGM.
     // Length of the decoded sound in 48 kHz frames; kept when the PCM is released.
     size_t frame_count=0;
-    // Decoded and ready to play.
+    // Decoded and ready to play: `pcm` holds the start of the sound, and all of it once
+    // `complete`. The browser build decodes a BGM while it plays (decode_until); a whole
+    // track at once is half a second of the page's only thread, which stops the picture and
+    // underruns the audio output at every music change.
     bool ready()const{return !pcm.empty();}
+    bool complete=true;
     void release_pcm(){std::vector<float>().swap(pcm);}
     // Drop everything decoded; the next play decodes again.
     void unload(){
         release_pcm();
+#ifdef __EMSCRIPTEN__
+        stream_.reset();complete=true;
+#endif
+    }
+#ifdef __EMSCRIPTEN__
+    // An OGG decode in progress. It runs the same steps a whole-track decode does (4,096
+    // frames read, converted and drained at a time, then a final flush), so the samples are
+    // the same; it only stops between steps.
+    struct OggStream {
+        OggVorbis_File file{};bool opened=false;SDL_AudioStream *stream=nullptr;int channels=0,rate=0,section=0;std::vector<float> chunk;
+        ~OggStream(){if(stream)SDL_DestroyAudioStream(stream);if(opened)ov_clear(&file);}
+    };
+    std::unique_ptr<OggStream> stream_;
+    void open_ogg(){
+        auto s=std::make_unique<OggStream>();
+        if(ov_fopen(path.c_str(),&s->file))throw std::runtime_error("OGG open failed");
+        s->opened=true;
+        vorbis_info *info=ov_info(&s->file,-1);
+        if(!info || info->channels<1 || info->channels>8 || info->rate<=0)throw std::runtime_error("invalid OGG format");
+        source_rate=s->rate=info->rate;s->channels=info->channels;
+        // Resample while decoding (one SDL stream), so only the 48 kHz result is
+        // held: decoding a whole track, converting it and copying it kept three
+        // copies of a BGM in the wasm heap at once (notes/29).
+        SDL_AudioSpec src={SDL_AUDIO_F32,s->channels,s->rate},dst={SDL_AUDIO_F32,2,48000};
+        s->stream=SDL_CreateAudioStream(&src,&dst);if(!s->stream)throw std::runtime_error(SDL_GetError());
+        ogg_int64_t total=ov_pcm_total(&s->file,-1);
+        if(total>0)pcm.reserve((size_t)(total*48000/s->rate+4096)*2);
+        stream_=std::move(s);complete=false;
+    }
+    void drain_ogg(){
+        SDL_AudioStream *stream=stream_->stream;int available=SDL_GetAudioStreamAvailable(stream);if(available<=0)return;
+        if(pcm.size()+(size_t)available/sizeof(float)>64*1024*1024)throw std::runtime_error("OGG memory limit");
+        size_t at=pcm.size();pcm.resize(at+available/sizeof(float));
+        int got=SDL_GetAudioStreamData(stream,pcm.data()+at,available);if(got<0)throw std::runtime_error(SDL_GetError());
+        pcm.resize(at+got/sizeof(float));
+        for(size_t i=at;i<pcm.size();++i)if(!std::isfinite(pcm[i]))throw std::runtime_error("non-finite audio sample");
+    }
+#endif
+    // Decode until `frames` 48 kHz frames are held or the sound is complete.
+    void decode_until(size_t frames){
+#ifdef __EMSCRIPTEN__
+        auto &s=stream_;
+        while(!complete && pcm.size()/2<frames){
+            float **planes=nullptr;long count=ov_read_float(&s->file,&planes,4096,&s->section);
+            if(count<0)throw std::runtime_error("OGG decode failed");
+            if(count==0){
+                if(!SDL_FlushAudioStream(s->stream))throw std::runtime_error(SDL_GetError());
+                drain_ogg();s.reset();complete=true;finish();break;
+            }
+            auto *part=ov_info(&s->file,s->section);if(!part || part->channels!=s->channels || part->rate!=s->rate)throw std::runtime_error("changing OGG format is unsupported");
+            s->chunk.resize((size_t)count*s->channels);for(long i=0;i<count;i++)for(int c=0;c<s->channels;c++)s->chunk[i*s->channels+c]=planes[c][i];
+            if(!SDL_PutAudioStreamData(s->stream,s->chunk.data(),(int)(s->chunk.size()*sizeof(float))))throw std::runtime_error(SDL_GetError());
+            drain_ogg();
+        }
+#else
+        (void)frames;
+#endif
     }
     void configure(const std::string &text){
         if(type==4){std::ifstream f(path,std::ios::binary);char header[128]={};f.read(header,sizeof(header));
@@ -68,36 +130,10 @@ struct Sound {
             pcm.resize(length/4);std::memcpy(pcm.data(),data,length);SDL_free(data);
         }else{
 #ifdef __EMSCRIPTEN__
-            // Decode the user's original OGG in Wasm; browsers cannot fork ffmpeg.
-            OggVorbis_File file;
-            if(ov_fopen(path.c_str(),&file))throw std::runtime_error("OGG open failed");
-            struct Close{OggVorbis_File *file;~Close(){ov_clear(file);}} close{&file};
-            vorbis_info *info=ov_info(&file,-1);
-            if(!info || info->channels<1 || info->channels>8 || info->rate<=0)throw std::runtime_error("invalid OGG format");
-            source_rate=info->rate;int channels=info->channels,section=0;
-            // Resample while decoding (one SDL stream), so only the 48 kHz result is
-            // held: decoding a whole track, converting it and copying it kept three
-            // copies of a BGM in the wasm heap at once (notes/29).
-            SDL_AudioSpec src={SDL_AUDIO_F32,channels,source_rate},dst={SDL_AUDIO_F32,2,48000};
-            SDL_AudioStream *stream=SDL_CreateAudioStream(&src,&dst);if(!stream)throw std::runtime_error(SDL_GetError());
-            struct Destroy{SDL_AudioStream *s;~Destroy(){SDL_DestroyAudioStream(s);}} destroy{stream};
-            ogg_int64_t total=ov_pcm_total(&file,-1);
-            if(total>0)pcm.reserve((size_t)(total*48000/source_rate+4096)*2);
-            auto drain=[&]{int available=SDL_GetAudioStreamAvailable(stream);if(available<=0)return;
-                if(pcm.size()+(size_t)available/sizeof(float)>64*1024*1024)throw std::runtime_error("OGG memory limit");
-                size_t at=pcm.size();pcm.resize(at+available/sizeof(float));
-                int got=SDL_GetAudioStreamData(stream,pcm.data()+at,available);if(got<0)throw std::runtime_error(SDL_GetError());
-                pcm.resize(at+got/sizeof(float));};
-            std::vector<float> chunk;
-            for(;;){float **planes=nullptr;long count=ov_read_float(&file,&planes,4096,&section);
-                if(count==0)break;if(count<0)throw std::runtime_error("OGG decode failed");
-                auto *part=ov_info(&file,section);if(!part || part->channels!=channels || part->rate!=source_rate)throw std::runtime_error("changing OGG format is unsupported");
-                chunk.resize((size_t)count*channels);for(long i=0;i<count;i++)for(int c=0;c<channels;c++)chunk[i*channels+c]=planes[c][i];
-                if(!SDL_PutAudioStreamData(stream,chunk.data(),(int)(chunk.size()*sizeof(float))))throw std::runtime_error(SDL_GetError());
-                drain();
-            }
-            if(!SDL_FlushAudioStream(stream))throw std::runtime_error(SDL_GetError());
-            drain();
+            // Decode the user's original OGG in Wasm; browsers cannot fork ffmpeg. Only the
+            // first 200 ms here: the mixer decodes the rest as the track plays.
+            try{open_ogg();decode_until(9600);}catch(...){unload();throw;}
+            return;
 #else
             int descriptors[2];if(pipe(descriptors))throw std::runtime_error("OGG decoder pipe");
             pid_t pid=fork();if(pid<0){close(descriptors[0]);close(descriptors[1]);throw std::runtime_error("OGG decoder fork");}
@@ -109,8 +145,12 @@ struct Sound {
             pcm.resize(bytes.size()/4);std::memcpy(pcm.data(),bytes.data(),bytes.size());
 #endif
         }
-        if(pcm.empty() || pcm.size()%2)throw std::runtime_error("empty/invalid decoded audio");
         for(float x:pcm)if(!std::isfinite(x))throw std::runtime_error("non-finite audio sample");
+        finish();
+    }
+    // The whole sound is decoded (its samples already checked).
+    void finish(){
+        if(pcm.empty() || pcm.size()%2)throw std::runtime_error("empty/invalid decoded audio");
         frame_count=pcm.size()/2;
     }
 };
@@ -197,7 +237,17 @@ public:
     }
     std::vector<float> mix(size_t count){
         std::vector<float> out(count*2,0);
-        for(auto &v:voices_){auto &s=*v.sound;size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
+        for(auto &v:voices_){auto &s=*v.sound;
+            // A track still decoding gets this mix and the next frequency-analysis block
+            // (two 1,024-frame blocks at the source rate ahead), with room to spare. A decode
+            // that fails part way ends the track there.
+            if(!s.complete)try{s.decode_until(v.position+count+4800);}catch(const std::exception &e){
+                printf("AUDIO stream ended early: %s\n",e.what());s.complete=true;
+#ifdef __EMSCRIPTEN__
+                s.stream_.reset();
+#endif
+                s.frame_count=s.pcm.size()/2;}
+            size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
             for(size_t i=0;i<count;i++){
                 if(v.position>=end){if(v.repeats==1 || s.loop_begin>=end){v.position=total;break;}if(v.repeats>1)--v.repeats;v.position=s.loop_begin;if(s.type==4)++bgm_loops;}
                 if(s.type!=4 || !bgm_muted)for(int c=0;c<2;c++)out[i*2+c]+=s.pcm[v.position*2+c]*s.volume;

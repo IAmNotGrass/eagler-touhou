@@ -1340,7 +1340,19 @@ struct TextInstance {
     probe_text::Bitmap bitmap;
     int width=-1,height=-1;
     std::shared_ptr<probe_canvas::TextResource> render=std::make_shared<probe_canvas::TextResource>();
+    // What the current render was made from. HUD scripts set the same text every frame; the
+    // same text, options and fonts give the same render, so it is kept rather than
+    // rasterized and uploaded again.
+    std::string rendered_text;probe_text::Options rendered_options;unsigned rendered_fonts=0;bool rendered=false;
 };
+static bool same_text_options(const probe_text::Options &a,const probe_text::Options &b){
+    if(a.face!=b.face || a.size!=b.size || a.weight!=b.weight || a.codepage!=b.codepage || a.wordwrap!=b.wordwrap || a.wrap_width!=b.wrap_width ||
+       a.quality!=b.quality || a.h_align!=b.h_align || a.v_align!=b.v_align || a.char_spacing!=b.char_spacing || a.line_spacing!=b.line_spacing ||
+       a.margin!=b.margin || a.box_height!=b.box_height || a.character_offsets.size()!=b.character_offsets.size())return false;
+    for(auto i=a.character_offsets.begin(),j=b.character_offsets.begin();i!=a.character_offsets.end();++i,++j)
+        if(i->first!=j->first || i->second.x!=j->second.x || i->second.y!=j->second.y)return false;
+    return true;
+}
 static char text_tag;
 static SQInteger release_text(SQUserPointer p,SQInteger){delete (TextInstance*)p;return 0;}
 static TextInstance *text_instance(HSQUIRRELVM v){
@@ -1400,7 +1412,9 @@ static SQInteger text_settext(HSQUIRRELVM v){
     TextInstance *t=text_instance(v);if(!t)return SQ_ERROR;const SQChar *text;
     if(sq_gettop(v)!=2 || SQ_FAILED(sq_getstring(v,2,&text)))return sq_throwerror(v,"textbox.settext expects a string");
     try {
-        auto bitmap=host(v).fonts.render(std::string(text,sq_getsize(v,2)),t->options);
+        std::string source(text,sq_getsize(v,2));
+        if(t->rendered && source==t->rendered_text && host(v).fonts.generation==t->rendered_fonts && same_text_options(t->options,t->rendered_options))return 0;
+        auto bitmap=host(v).fonts.render(source,t->options);
         if(sq_getsize(v,2)==0 && t->width==-1)bitmap.width=bitmap.height=-1;
         std::unique_ptr<ProbeSDL::Image> image;
         if(!bitmap.rgba.empty())image=host(v).sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba);
@@ -1412,7 +1426,7 @@ static SQInteger text_settext(HSQUIRRELVM v){
         t->render->layers=std::move(layers);t->render->atlas=cells.atlas;t->render->cells=std::move(cells.cells);
         // A fractional draw position moves glyphs one by one (probe_canvas TextResource).
         t->render->variants.clear();
-        {std::string source(text,sq_getsize(v,2));probe_text::Options options=t->options;
+        {probe_text::Options options=t->options;
             probe_text::Fonts *fonts=&host(v).fonts;ProbeSDL *sdl=host(v).sdl.get();
             t->render->render_variant=[fonts,sdl,source,options](float fx,float fy){
                 auto b=fonts->render(source,options,fx,fy);probe_canvas::TextResource::Variant out;
@@ -1422,6 +1436,7 @@ static SQInteger text_settext(HSQUIRRELVM v){
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
         size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
         printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
+        t->rendered_text=std::move(source);t->rendered_options=t->options;t->rendered_fonts=host(v).fonts.generation;t->rendered=true;
         return 0;
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
@@ -2389,19 +2404,79 @@ static probe_audio::Mixer *browser_audio=nullptr;
 static bool browser_bgm_muted=false;
 extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;}
 extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on!=0;if(browser_audio)browser_audio->bgm_muted=browser_bgm_muted;}
+// Where the browser loop's time goes, for development: Module._th175_perf(reset) publishes it
+// as Module.th175Perf. A tick is one 60 Hz game frame, timed in four parts: script (input and
+// the Squirrel frame), draw (the canvas queues to WebGL), audio (mix and queue) and present.
+struct BrowserPerf {
+    static constexpr int parts=4;
+    unsigned calls=0,ticks=0,capped=0,per_call[5]={},long_ticks[4]={},late_presents[4]={};
+    double capped_ms=0,last_call=0,call_gap_max=0,last_present=0,present_gap_max=0,sum[parts]={},max[parts]={};
+    struct Slow{unsigned frame;double part[parts];std::string scene;double total()const{return part[0]+part[1]+part[2]+part[3];}};
+    std::vector<Slow> worst;   // the slowest ticks, slowest first
+    void present(double now){
+        if(last_present){const double gap=now-last_present;present_gap_max=std::max(present_gap_max,gap);
+            const double limits[4]={20,34,50,100};for(int i=0;i<4;++i)if(gap>limits[i])++late_presents[i];}
+        last_present=now;
+    }
+    void tick(unsigned frame,const double (&part)[parts],HSQUIRRELVM v){
+        ++ticks;double total=0;for(int i=0;i<parts;++i){sum[i]+=part[i];max[i]=std::max(max[i],part[i]);total+=part[i];}
+        const double limits[4]={8,16.7,33,50};for(int i=0;i<4;++i)if(total>limits[i])++long_ticks[i];
+        if(worst.size()<16 || total>worst.back().total()){
+            Slow slow{frame,{part[0],part[1],part[2],part[3]},browser_scene_label(v)};
+            worst.insert(std::upper_bound(worst.begin(),worst.end(),slow,[](const Slow &a,const Slow &b){return a.total()>b.total();}),std::move(slow));
+            if(worst.size()>16)worst.pop_back();
+        }
+    }
+};
+static BrowserPerf browser_perf;
+EM_JS(void,browser_perf_publish,(const char *json),{Module['th175Perf']=JSON.parse(UTF8ToString(json));});
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_perf(int reset){
+    auto &p=browser_perf;std::string out;char buffer[256];
+    auto add=[&](const char *format,auto... values){snprintf(buffer,sizeof buffer,format,values...);out+=buffer;};
+    const double n=p.ticks?p.ticks:1;
+    add("{\"calls\":%u,\"ticks\":%u,\"perCall\":[%u,%u,%u,%u,%u],\"capped\":%u,\"cappedMs\":%.1f,\"callGapMax\":%.1f,",
+        p.calls,p.ticks,p.per_call[0],p.per_call[1],p.per_call[2],p.per_call[3],p.per_call[4],p.capped,p.capped_ms,p.call_gap_max);
+    add("\"presentGapMax\":%.1f,\"presentsLate\":{\"20\":%u,\"34\":%u,\"50\":%u,\"100\":%u},",p.present_gap_max,p.late_presents[0],p.late_presents[1],p.late_presents[2],p.late_presents[3]);
+    add("\"ticksOver\":{\"8\":%u,\"16.7\":%u,\"33\":%u,\"50\":%u},",p.long_ticks[0],p.long_ticks[1],p.long_ticks[2],p.long_ticks[3]);
+    add("\"meanMs\":{\"script\":%.2f,\"draw\":%.2f,\"audio\":%.2f,\"present\":%.2f},",p.sum[0]/n,p.sum[1]/n,p.sum[2]/n,p.sum[3]/n);
+    add("\"maxMs\":{\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f},\"worst\":[",p.max[0],p.max[1],p.max[2],p.max[3]);
+    for(size_t i=0;i<p.worst.size();++i){auto &s=p.worst[i];
+        add("%s{\"frame\":%u,\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f,\"scene\":\"",i?",":"",s.frame,s.part[0],s.part[1],s.part[2],s.part[3]);
+        for(char c:s.scene)if(c!='"' && c!='\\' && (unsigned char)c>=32)out+=c;
+        out+="\"}";}
+    out+="]}";
+    browser_perf_publish(out.c_str());
+    if(reset)p=BrowserPerf();
+}
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;
+    // SDL's renderer starts with vsync off, which SDL turns into a setTimeout(0) main loop at its
+    // first event pump: frames would reach the page at any point of the display's refresh.
+    // Keep the loop on requestAnimationFrame.
+    {int mode=0,value=0;emscripten_get_main_loop_timing(&mode,&value);if(mode!=EM_TIMING_RAF || value!=1)emscripten_set_main_loop_timing(EM_TIMING_RAF,1);}
     constexpr int max_ticks=4;
+    // A tick is due within `slack` of its time and the difference carries over: on a 120 Hz
+    // display two callbacks make 16.67 ms give or take timer jitter, and an exact test flips
+    // between one and two callbacks per tick, presenting frames 8 and 25 ms apart.
+    constexpr double slack=4.0;
     const double step=1000.0/60.0,now=emscripten_get_now();
     if(!session.last)session.last=now-step;
-    session.remaining=std::min(max_ticks*step,session.remaining+std::max(0.0,now-session.last));session.last=now;
+    const double owed=session.remaining+std::max(0.0,now-session.last);session.last=now;
     if(browser_audio!=&h.audio){browser_audio=&h.audio;h.audio.bgm_muted=browser_bgm_muted;}
     if(browser_paused || EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
+    session.remaining=std::min(max_ticks*step,owed);
+    auto &perf=browser_perf;++perf.calls;
+    if(perf.last_call)perf.call_gap_max=std::max(perf.call_gap_max,now-perf.last_call);
+    perf.last_call=now;
+    if(owed>max_ticks*step){++perf.capped;perf.capped_ms+=owed-max_ticks*step;}
+    int ran=0;
     try{
       // Keep game time at 60 Hz across display refresh rates and RAF jitter.
       // Bound catch-up after browser suspension instead of replaying lost minutes.
       bool drew=false,stopped=false;
-      for(int ticks=0;ticks<max_ticks && session.remaining+0.01>=step;++ticks){
+      for(int ticks=0;ticks<max_ticks && session.remaining+slack>=step;++ticks){
+        double part[BrowserPerf::parts]={},mark=emscripten_get_now();
+        auto lap=[&](int index){const double t=emscripten_get_now();part[index]+=t-mark;mark=t;};
         session.remaining-=step;
         if(session.script_only) {
             // Drain the same canvas queues and release the same resource leases
@@ -2417,13 +2492,16 @@ static void browser_frame(void *argument){
             if(!session.capture_dir.empty())for(auto &r:session.capture_ranges)if(rendered>=r[0]&&rendered<=r[1]&&(rendered-r[0])%r[2]==0){
                 char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered);h.sdl->capture(session.capture_dir+leaf);break;}
         }
+        lap(1);
         h.sdl->queue_audio(h.audio.mix(800));
+        lap(2);
         // Submit after the final draw, before the next script can resize the window.
-        if(drew && session.remaining+0.01<step){h.sdl->present();drew=false;}
+        if(drew && session.remaining+slack<step){h.sdl->present();drew=false;lap(3);perf.present(mark);}
         ++session.frames;
         const auto &trace = th175_trace::state();
         if(session.frames<session.limit) {
-            if(trace.on || trace.replay) th175_trace::begin_frame();
+            // The frame count also numbers --record-input's lines, as on the desktop.
+            if(trace.on || trace.replay || h.input_log.file) th175_trace::begin_frame();
             if(trace.on) write_engine_globals(v);
             if(session.startup && session.frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
             update_input(v);
@@ -2432,9 +2510,11 @@ static void browser_frame(void *argument){
         if(h.sdl->quit() || session.frames>=session.limit){stopped=true;break;}
         if(SQ_FAILED(sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse))){sq_getlasterror(v);const SQChar *error=nullptr;sq_getstring(v,-1,&error);throw std::runtime_error(error?error:"Squirrel frame failed");}
         if(sq_getvmstate(v)!=SQ_VMSTATE_SUSPENDED)throw std::runtime_error("game main returned before the frame boundary");
+        lap(0);perf.tick(session.frames,part,v);++ran;
       }
+      ++perf.per_call[ran];
       // An early stop may leave the final image waiting for submission.
-      if(drew)h.sdl->present();
+      if(drew){h.sdl->present();perf.present(emscripten_get_now());}
       if(stopped){
           emscripten_cancel_main_loop();
           th175_trace::finish();

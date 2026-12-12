@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -94,10 +95,18 @@ struct Canvas {
         return count;
     }
     explicit Canvas(size_t count):capacity(checked_size(count)),commands(capacity) {}
+    // A full ring takes nothing more: the original's add returns E_FAIL without writing and
+    // every SQ wrapper ignores it, so the script carries on (a canvas not drained for a while
+    // fills: layer_t0 in notes/14, stage_forest.nut's tile layers in notes/22 round 22). The
+    // caller fills a scratch command that is never drawn; the first loss on each canvas is
+    // reported.
+    Command dropped;bool reported_full=false;
     Command &append(Kind kind) {
         size_t next=(write+1)%capacity;
-        // Native returns E_FAIL (its SQ wrapper ignores it). Make loss explicit here.
-        if(next==read)throw std::runtime_error("canvas command queue is full");
+        if(next==read){
+            if(!reported_full){reported_full=true;printf("CANVAS queue full capacity=%u: commands dropped until it drains\n",(unsigned)capacity);}
+            dropped=Command();dropped.kind=kind;last=(size_t)-1;return dropped;
+        }
         commands[write]=Command();commands[write].kind=kind;last=write;write=next;return commands[last];
     }
     void clear(){append(Clear);}

@@ -54,7 +54,7 @@ python3 -I tools/run_entry_probe.py --play 录像.th175r
 - [活动对象运行时与教程入口](notes/18-gameobject-runtime.md)、[教程地图](notes/19-tilemap-runtime.md)、[空间实体](notes/20-vspace-entity-runtime.md)
 - [原版录制器与确定性对照](notes/21-oracle-recorder.md)、[移植版 trace 与原版逐条对照](notes/22-port-trace.md)
 - [plang 剧情脚本 VM](notes/23-plang-vm.md)、[vspace 碰撞空间](notes/24-vspace.md)、[录像 mod](notes/25-replay-mod.md)
-- [液体](notes/27-liquid.md)、[绘制对照](notes/28-frame-capture.md)、[内存](notes/29-memory.md)、[启动器验收](notes/30-launcher-gate.md)
+- [液体](notes/27-liquid.md)、[绘制对照](notes/28-frame-capture.md)、[内存](notes/29-memory.md)、[启动器验收](notes/30-launcher-gate.md)、[网页版流畅度](notes/31-browser-performance.md)
 
 ## 许可
 
