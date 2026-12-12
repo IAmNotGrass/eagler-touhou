@@ -101,7 +101,7 @@ def run_sample(s, out):
     label = f'gate-run-{name}'
     orig = ROOT / 'work/oracle/runs' / label
     r = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/run_recorder.py'), label, '--play', str(path), '--no-record',
-                        '--render-sync', '--frame-hashes', '--speed', '8', '--timeout', '14400'],
+                        '--trace', '--render-sync', '--frame-hashes', '--speed', '8', '--timeout', '14400'],
                        cwd=ROOT, capture_output=True, text=True)
     log = (orig / 'recorder.log').read_text(errors='replace') if (orig / 'recorder.log').exists() else ''
     sync = re.search(r'finish: playback (\d+) of (\d+) frames, sync checked (\d+), mismatched (\d+)', log)

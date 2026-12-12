@@ -24,8 +24,8 @@
  *         k: keep the game's own result (not a plain value)
  *   SYNC  u32 interval, u32 n, n * u32 hash of the native results in each
  *         interval of frames
- *   VBND  (format 2) u32 version 1, u32 n, u32 raw size = n * 24, u32 method 1
- *         (LZ4 block), then the LZ4 block of the raw records: n records of six
+ *   VBND  (format 2) u32 version 1, u32 n, u32 raw size = n * 24, u32 method
+ *         (0 raw, 1 LZ4 block), then a byte plane buffer: n records of six
  *         u32 (frame, the vspace entity constructor's second argument, and the
  *         bounds [0x19..0x1c] the constructor leaves uninitialized), each word
  *         stored as zigzag(value - same word of the previous record), laid out
@@ -33,6 +33,8 @@
  *         first two lookups of a new entity test one-way barriers against
  *         those bounds, whatever the reused heap block held (notes/24), so a
  *         playback writes them back after each construction (notes/25).
+ *         Old Windows files with VBND before SYNC and no RF_VBND_DIRECT
+ *         encode width/height in place of right/bottom.
  *   END   u32 CRC-32
  *
  * Format 1 is format 2 without VBND; both are read. */
@@ -42,7 +44,7 @@
 #define REPLAY_MAGIC "TH175RPL"
 #define REPLAY_FORMAT 2u       /* written when the vspace hook is in; 1 otherwise */
 #define REPLAY_FORMAT_MIN 1u
-#define RECORDER_VERSION 4u
+#define RECORDER_VERSION 5u
 #define SYNC_INTERVAL 60u
 
 #define TAG(a, b, c, d) ((unsigned)(a) | ((unsigned)(b) << 8) | ((unsigned)(c) << 16) | ((unsigned)(d) << 24))
@@ -74,6 +76,7 @@
 #define RF_STEAM     0x02u   /* steam_api.avs was live: Steam Input is not recorded */
 #define RF_SCRIPTED  0x04u   /* input came from a script or another replay */
 #define RF_PARTIAL   0x08u   /* checkpoint written while the game was still running */
+#define RF_VBND_DIRECT 0x20u /* VBND stores absolute right/bottom, not legacy width/height */
 #define RF_LIQUID_SYNC 0x10u /* recorded with the liquid frame sync: the liquid is reproducible, so its
                               * results are not captured and playback runs the frame sync too */
 
@@ -359,13 +362,17 @@ static int vbnd_put(buf_t *b, const unsigned *rec, unsigned n) {
 }
 /* Decode a VBND payload into a fresh array of n * VBND_WORDS words (NULL if
  * it is malformed or empty). */
-static unsigned *vbnd_get(rd_t *c, unsigned *count) {
+static unsigned *vbnd_get(rd_t *c, unsigned *count, int legacy_extent) {
     unsigned ver = r_u32(c), n = r_u32(c), raw_n = r_u32(c), method = r_u32(c);
     *count = 0;
-    if (c->bad || ver != 1 || method != 1 || !n || n > VBND_MAX || raw_n != n * VBND_WORDS * 4) return NULL;
+    if (c->bad || ver != 1 || method > 1 || !n || n > VBND_MAX || raw_n != n * VBND_WORDS * 4) return NULL;
     unsigned char *raw = VirtualAlloc(NULL, raw_n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     unsigned *rec = VirtualAlloc(NULL, raw_n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    int ok = raw && rec && lz4_decompress(c->p + c->at, c->n - c->at, raw, raw_n);
+    int ok = raw && rec;
+    if (ok && method == 0) {
+        ok = c->n - c->at == raw_n;
+        if (ok) memcpy(raw, c->p + c->at, raw_n);
+    } else if (ok) ok = lz4_decompress(c->p + c->at, c->n - c->at, raw, raw_n);
     c->at = c->n;
     if (ok) {
         unsigned prev[VBND_WORDS] = { 0 };
@@ -376,6 +383,10 @@ static unsigned *vbnd_get(rd_t *c, unsigned *count) {
                 prev[w] += (z >> 1) ^ (0u - (z & 1));
                 rec[i * VBND_WORDS + w] = prev[w];
             }
+        if (legacy_extent) for (unsigned i = 0; i < n; ++i) {
+            rec[i * VBND_WORDS + 3] += rec[i * VBND_WORDS + 2];
+            rec[i * VBND_WORDS + 5] += rec[i * VBND_WORDS + 4];
+        }
     }
     if (raw) VirtualFree(raw, 0, MEM_RELEASE);
     if (!ok) { if (rec) VirtualFree(rec, 0, MEM_RELEASE); return NULL; }

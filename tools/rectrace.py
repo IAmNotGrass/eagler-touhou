@@ -730,12 +730,14 @@ def lz4_compress(src):
     return bytes(out)
 
 
-def decode_vbnd(body):
+def decode_vbnd(body, legacy_extent=False):
     """VBND chunk → [(frame, argument, left, right, top, bottom)] (tools/recorder/replay.h)."""
     ver, n, raw_n, method = struct.unpack_from('<4I', body)
-    if ver != 1 or method != 1 or raw_n != n * VBND_WORDS * 4:
+    if ver != 1 or method not in (0, 1) or n > 1 << 24 or raw_n != n * VBND_WORDS * 4:
         raise ReplayError('unsupported VBND chunk')
-    raw = lz4_decompress(body[16:], raw_n)
+    raw = lz4_decompress(body[16:], raw_n) if method else body[16:]
+    if len(raw) != raw_n:
+        raise ReplayError('wrong VBND raw size')
     prev, out = [0] * VBND_WORDS, []
     for i in range(n):
         rec = []
@@ -745,6 +747,9 @@ def decode_vbnd(body):
                 z |= raw[(w * 4 + k) * n + i] << (8 * k)
             prev[w] = (prev[w] + ((z >> 1) ^ -(z & 1))) & 0xFFFFFFFF
             rec.append(prev[w])
+        if legacy_extent:
+            rec[3] = (rec[3] + rec[2]) & 0xffffffff
+            rec[5] = (rec[5] + rec[4]) & 0xffffffff
         out.append(tuple(rec))
     return out
 
@@ -868,8 +873,18 @@ def read_replay(path):
                 raise ReplayError(f'stream {name}: {len(vals)} values, header says {calls}')
             out['streams'][name] = vals
         elif tag == 'VBND':
-            if out['vbnd'] is None:
-                out['vbnd'] = decode_vbnd(body)
+            if out['info'] is None or out['vbnd'] is not None:
+                raise ReplayError('VBND before INFO or duplicate VBND')
+            # Windows width/height VBND preceded SYNC. Upstream absolute
+            # bounds followed it. New recorder builds explicitly mark 0x20.
+            legacy = not (out['info']['flags'] & 0x20) and not any(t == 'SYNC' for t, _ in out['chunks'])
+            out['vbnd'] = decode_vbnd(body, legacy_extent=legacy)
+            # Preserve the autoplay API without writing a duplicate STRM.
+            values = []
+            for row in out['vbnd']:
+                for v in (row[0], 0, *row[1:]):
+                    values.append(('i', v - (1 << 32) if v >> 31 else v))
+            out['streams']['_vspace_initial_bounds'] = values
         elif tag == 'DINP':
             # DirectInput controllers (recorder dinput_replay.h): devices' DIDEVICEINSTANCEW,
             # then results that changed, per device and method, keyed by call number.
@@ -908,6 +923,12 @@ def read_replay(path):
 def encode_replay(info, game, saves, keys, pads, streams, sync, raw_keys=None, vbnd=None):
     """Bytes of a replay file; same layout as recorder.c write_replay (format 2
     with VBND when `vbnd` holds the entity bounds, else format 1)."""
+    initial = streams.get('_vspace_initial_bounds')
+    if vbnd is None and initial:
+        if len(initial) % 7 or len(initial) // 7 > 1 << 20 or any(t != 'i' for t, _ in initial):
+            raise ReplayError('invalid vspace initial-state stream')
+        vbnd = [tuple(initial[i+k][1] & 0xffffffff for k in (0, 2, 3, 4, 5, 6))
+                for i in range(0, len(initial), 7)]
     out = bytearray(REPLAY_MAGIC + struct.pack('<I', REPLAY_FORMAT if vbnd is not None else 1))
 
     def chunk(tag, body):
