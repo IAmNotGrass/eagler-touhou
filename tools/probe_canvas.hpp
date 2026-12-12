@@ -113,7 +113,7 @@ struct Canvas {
     void origin(int x,int y){append(Origin).transform.translate={{(float)x,(float)y}};}
     Command &plot(const std::shared_ptr<ProbeSDL::Image> &image){
         // Multi-frame GIFs reach here only through a FramePointer (frame set by the caller).
-        if(!image || image->frames.empty())throw std::runtime_error("canvas.plot requires an image");
+        if(!image || image->frame_count()==0)throw std::runtime_error("canvas.plot requires an image");
         Command &command=append(Draw);command.image=image;return command;
     }
     Command *last_draw(){return last!=(size_t)-1 && commands[last].kind==Draw?&commands[last]:nullptr;}
@@ -187,6 +187,8 @@ public:
         const bool web_batch=false;
 #endif
         std::unique_ptr<ProbeGL::DrawBatch> batch;
+        std::vector<SDL_Texture*> sources;
+        sources.reserve(4);
         const auto finish_batch=[&]{
             if(batch){batch->check_error();batch.reset();}
         };
@@ -258,13 +260,17 @@ public:
                 // top to bottom (unless it was loaded with frameset combining off): frame k
                 // samples v = f32((k*height + y) / total), which shaders that work from the
                 // texture coordinate see too (notes/28 round 10).
+#ifdef __EMSCRIPTEN__
+                if(!image->pending_strip.empty()){finish_batch();backend.prepare_strip(*image);}
+#endif
                 bool strip=image->strip && !command.text;
-                int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frames.size():0;
+                int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frame_count():0;
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height,strip_offset,strip_height):geometry(image->width,image->height,transform,screen_width,screen_height,strip_offset,strip_height);
                 if(!trace_prefix.empty()){trace_quad_=quad;trace_has_quad_=true;}
-                struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
+                struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),change(c){if(change)old=s.values;}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
-                std::vector<SDL_Texture*> sources={strip?image->strip:image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
+                sources.clear();sources.push_back(strip?image->strip:image->frames.at(command.text?0:command.frame));
+                for(auto &image:command.extra)sources.push_back(image->frames.at(0));
                 // Geometry is normalized against the screen; preserve its pixel
                 // coordinates when the selected offscreen target is smaller.
                 int viewport_width=screen_width,viewport_height=screen_height;

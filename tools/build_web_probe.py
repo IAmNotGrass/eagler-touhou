@@ -102,10 +102,17 @@ def main():
     command=[sys.executable,str(compiler),*common,'-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sEXPORT_NAME=createTh175','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0',
         '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=2147483648','-sSTACK_SIZE=4194304',
-        '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=1','--emit-symbol-map',
+        '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=0','--emit-symbol-map',
         '-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,requestFullscreen','-lidbfs.js','-o',str(output/'th175.mjs')]
     print('BUILD_WEB Emscripten / SDL3 / WebGL2 / Wasm OGG',flush=True)
     subprocess.run(command,env=env,check=True)
+    # Background decode only. Do not instantiate the full game or a GL context in the worker.
+    decoder=project/'tools/web_png_decoder.cpp'
+    subprocess.run([sys.executable,str(compiler),'-O2','--use-port=sdl3',str(decoder),'--no-entry',
+        '-sMODULARIZE=1','-sEXPORT_ES6=1','-sENVIRONMENT=worker','-sFILESYSTEM=0',
+        '-sEXPORTED_FUNCTIONS=_malloc,_free','-sEXPORTED_RUNTIME_METHODS=HEAPU8',
+        '-sINITIAL_MEMORY=16777216','-sALLOW_MEMORY_GROWTH=1','-sMAXIMUM_MEMORY=33554432',
+        '-o',str(output/'png-decoder.mjs')],env=env,check=True)
     # Exercise the same real GPU pixel checks used by the Linux reference.
     check_command=[sys.executable,str(compiler),*common,'-std=c++17','-I',str(gif),str(project/'tools/test_canvas_runtime.cpp'),*map(str,objects),
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0','-sALLOW_MEMORY_GROWTH=1','-sSTACK_SIZE=4194304',
@@ -118,7 +125,7 @@ def main():
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
     for name in ('index.html','shell.mjs','touch-pad.css','touch-pad.mjs','packages.mjs','package-worker.mjs',
-                 'shader-runtime.mjs','th175.html','eagler-shell.mjs','launcher-input.mjs'):
+                 'shader-runtime.mjs','th175.html','eagler-shell.mjs','launcher-input.mjs','png-worker.mjs','png-warmup.mjs'):
         shutil.copyfile(project/'web'/name,output/name)
     config=dict(localAssets=args.assets!='none')
     if config['localAssets']:
@@ -134,6 +141,7 @@ def main():
     sys.path.insert(0,str(project/'tools'))
     from build_web_shaders import build as build_shaders
     build_shaders(project,sdk,output)
+    sources.append(decoder)
     if args.assets!='none':stage(project,output,args.assets,args.trace_log)
     metadata=dict(architecture='wasm32-webgl2',completeGame=False,embeddedGameAssets=False,compiler=subprocess.check_output([sys.executable,str(compiler),'--version'],env=env,text=True).splitlines()[0],command=command,wasmBytes=(output/'th175.wasm').stat().st_size,sourceHashes={source_name(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*sources,*sorted((project/'tools').glob('probe_*.hpp')),*sorted((project/'web').glob('*')),project/'tools/build_web_probe.py',project/'tools/build_web_shaders.py',project/'tools/web_shader_compiler.cpp',project/'tools/web-shader/CMakeLists.txt',project/'tools/test_shader_runtime.cpp',project/'tools/test_canvas_runtime.cpp']})
     (output/'build.json').write_text(json.dumps(metadata,indent=2)+'\n');print(json.dumps({key:metadata[key] for key in ('architecture','wasmBytes','embeddedGameAssets')}))

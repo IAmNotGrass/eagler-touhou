@@ -82,7 +82,9 @@ static SQInteger tile_layer_plot(HSQUIRRELVM v){try{
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static probe_tilemap::Bytes tile_read(HSQUIRRELVM v,const char *name){
     std::string path=normalize(name);if(path.empty())throw std::runtime_error("invalid tilemap resource path");auto file=host(v).files.find(hash_path(path));if(file==host(v).files.end())throw std::runtime_error("tilemap resource not mounted: "+path);
-    std::ifstream input(file->second,std::ios::binary);if(!input)throw std::runtime_error("tilemap resource cannot be opened");return probe_tilemap::Bytes(std::istreambuf_iterator<char>(input),{});
+    std::ifstream input(file->second,std::ios::binary);probe_tilemap::Bytes bytes;
+    if(!read_mounted(input,bytes))throw std::runtime_error("tilemap resource cannot be read");
+    return bytes;
 }
 static SQInteger tile_restore(HSQUIRRELVM v){try{
     const SQChar *definition,*map;SQBool unused=SQFalse;SQInteger count=sq_gettop(v);if((count!=3&&count!=4)||SQ_FAILED(sq_getstring(v,2,&definition))||SQ_FAILED(sq_getstring(v,3,&map))||(count==4&&SQ_FAILED(sq_getbool(v,4,&unused))))throw std::runtime_error("_tilemap_restorefile(definition, map[, load_unused])");

@@ -187,7 +187,7 @@ inline unsigned obj_id(uintptr_t p, bool user_pointer) {
     ids[p] = s.next_id;
     return s.next_id++;
 }
-inline void forget(void *p) { if (state().on && p) state().ids.erase((uintptr_t)p); }
+inline void forget(void *p) { if (state().on && state().out && p) state().ids.erase((uintptr_t)p); }
 
 inline void value(HSQUIRRELVM v, SQInteger i) {
     unsigned ty = (unsigned)sq_gettype(v, i) & 0xFFFFFF;
@@ -209,6 +209,7 @@ inline void value(HSQUIRRELVM v, SQInteger i) {
 }
 
 inline void def(unsigned id, const std::string &name) {
+    if (!state().out) return;
     u8(TAG_NATIVE_DEF); u16(id); u8(0); u32(0); str(name.c_str(), 80);
 }
 
@@ -235,11 +236,11 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
     auto &s = state();
     // Copy: the native may register natives and reallocate s.natives.
     const SQFUNCTION fn = s.natives[i].fn;
-    SQInteger top = sq_gettop(v);
-    // Off only while the host runs code of its own in the VM (an --autoplay agent):
-    // its native calls leave no records and take no object ids.
-    const bool record = s.on;
+    // --play still needs wrapped natives, pins, stream cursors and resource
+    // accounting. Only serialize arguments and allocate ids for a trace sink.
+    const bool record = s.on && s.out;
     if (record) {
+        SQInteger top = sq_gettop(v);
         u8(TAG_NCALL); u16((unsigned)i); u8((unsigned)s.depth); u8((unsigned)top);
         for (SQInteger k = 1; k <= top && k <= 32; ++k) value(v, k);
     }
@@ -326,6 +327,7 @@ inline void write(unsigned kind, HSQUIRRELVM v, SQInteger idx, bool has_key) {
         def((unsigned)s.unnamed, e.name);
         s.unnamed = -1;
     }
+    if (!s.out) return;  // Keep unnamed native resolution above even without a sink.
     u8(TAG_SET); u8(kind); u8((unsigned)s.depth);
     value(v, idx);
     if (has_key) value(v, -2);
@@ -338,7 +340,7 @@ inline SQRESULT arrayappend(HSQUIRRELVM v, SQInteger idx) { write(3, v, idx, fal
 
 inline SQRESULT call(HSQUIRRELVM v, SQInteger params, SQBool retval, SQBool raise) {
     auto &s = state();
-    if (!s.on) return sq_call(v, params, retval, raise);
+    if (!s.on || !s.out) return sq_call(v, params, retval, raise);
     u8(TAG_CALL); u8((unsigned)s.depth); value(v, -(params + 1)); u8((unsigned)params);
     for (SQInteger i = params; i >= 1 && i <= 32; --i) value(v, -i);
     SQRESULT r = sq_call(v, params, retval, raise);
@@ -348,7 +350,7 @@ inline SQRESULT call(HSQUIRRELVM v, SQInteger params, SQBool retval, SQBool rais
 }
 inline SQRESULT wakeupvm(HSQUIRRELVM v, SQBool resumedret, SQBool retval, SQBool raise, SQBool throwerror) {
     auto &s = state();
-    if (!s.on) return sq_wakeupvm(v, resumedret, retval, raise, throwerror);
+    if (!s.on || !s.out) return sq_wakeupvm(v, resumedret, retval, raise, throwerror);
     u8(TAG_WAKE); u8(resumedret != 0);
     if (resumedret) value(v, -1);
     SQRESULT r = sq_wakeupvm(v, resumedret, retval, raise, throwerror);
@@ -376,7 +378,7 @@ inline void begin_frame() {
             if (k.vk == 0x100) s.unfocused = true; else s.held[k.vk & 0xFF] = true;
         }
     }
-    if (!s.on) return;
+    if (!s.on || !s.out) return;
     u8(TAG_FRAME); u32(s.frame);
     if (s.frame % 600 == 0) { flush(); if (s.out) fflush(s.out); }
 }

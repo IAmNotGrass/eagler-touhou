@@ -1,4 +1,5 @@
 import createTh175 from './th175.mjs';
+import {warmPngs} from './png-warmup.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 import {mountTouchPad} from './touch-pad.mjs';
 const canvas=document.querySelector('#canvas'),button=document.querySelector('#start'),status=document.querySelector('#status');
@@ -176,6 +177,7 @@ button.addEventListener('click',async()=>{
     // --play runs to the replay's last frame; its starting saves go to /userdata/playback,
     // never over the player's own (entry_probe.cpp).
     if(replayBytes){core.FS.writeFile('/replay.th175r',replayBytes);args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    warmPngs(core);
     core.callMain(configureOracle?configureOracle(core,args):args);
     if(!core.th175Status)throw Error(replayError?'录像无法播放：'+replayError:'游戏未进入帧循环');
     button.hidden=true;document.querySelector('#import').hidden=true;

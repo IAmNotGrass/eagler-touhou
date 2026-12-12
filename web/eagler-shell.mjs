@@ -3,6 +3,7 @@
 // as original-file resources, saves in /savesth175. The game itself starts as on the
 // standalone page (shell.mjs): the packages are decrypted in a worker into /assets.
 import createTh175 from './th175.mjs';
+import {warmPngs} from './png-warmup.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 import {launcherInput} from './launcher-input.mjs';
 
@@ -152,6 +153,7 @@ async function command(m){
     // to its last frame, with the starting saves it carries (as the standalone page's --play).
     const replay=localStorage.getItem('th175.playReplay');
     if(replay){core.FS.writeFile('/replay.th175r',Uint8Array.from(atob(replay),c=>c.charCodeAt(0)));args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    warmPngs(core);
     core.callMain(args);
     if(!core.th175Status)throw Error('TH175 did not enter its frame loop');
     launched=true;firstFrame=false;

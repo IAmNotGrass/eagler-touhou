@@ -17,12 +17,13 @@ import {pathToFileURL} from 'node:url';
 const root = resolve(import.meta.dirname, '..');
 const launcherLib = resolve(root, '../../launcher/lib');
 const inMonorepo = existsSync(resolve(launcherLib, 'runtime-release.mjs'));
-const sources = ['tools/entry_probe.cpp', 'tools/probe_squtil.cpp'];
+const sources = ['tools/entry_probe.cpp', 'tools/probe_squtil.cpp', 'tools/web_png_decoder.cpp'];
 const flags = ['-O2', '-g2', '-ffp-contract=off', '-mno-nontrapping-fptoint', '-fno-strict-aliasing', '-fwasm-exceptions',
   '--use-port=sdl3', '--use-port=vorbis', '-std=c++17', '-DTH175_SDL', '-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS',
   '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2'];
 const runtimeFiles = ['th175.html', 'eagler-shell.mjs', 'launcher-input.mjs', 'packages.mjs', 'package-worker.mjs', 'shader-runtime.mjs',
-  'shader-compiler.mjs', 'shader-compiler.wasm', 'th175.mjs', 'th175.wasm'];
+  'shader-compiler.mjs', 'shader-compiler.wasm', 'th175.mjs', 'th175.wasm',
+  'png-warmup.mjs', 'png-worker.mjs', 'png-decoder.mjs', 'png-decoder.wasm'];
 
 if (process.argv.includes('--print-inputs')) {
   if (!inMonorepo) throw Error('--print-inputs needs the eagler-touhou tree (tools/build/runtime-inputs.mjs)');
@@ -46,7 +47,7 @@ if (run.status !== 0) throw Error('TH175 web build failed: ' + run.status);
 rmSync(output, {recursive: true, force: true});
 mkdirSync(resolve(output, 'licenses'), {recursive: true});
 for (const name of runtimeFiles) copyFileSync(resolve(web, name), resolve(output, name));
-// Licences of everything compiled into th175.wasm and shader-compiler.wasm.
+// Licences of the host, shader compiler and worker decoder.
 const vendors = resolve(process.env.TH175_VENDOR || resolve(root, 'work/vendor'));
 const ports = resolve(sdk, 'upstream/emscripten/cache/ports');
 const licences = {
