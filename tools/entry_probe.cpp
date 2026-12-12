@@ -52,13 +52,29 @@ SQInteger probe_copy_table(HSQUIRRELVM v);
 
 // Mounted entries are regular, immutable files. Read them in one block instead of
 // repeatedly growing a vector and extracting individual bytes through libc++.
-static bool read_mounted(std::ifstream &in,std::vector<char> &bytes){
+static bool read_mounted(const std::string &path,std::vector<char> &bytes){
+#ifdef __EMSCRIPTEN__
+    // Package entries are immutable. Copy the bytes owned by the mount in
+    // one step, avoiding a libc open/seek/close for each small resource.
+    // Loose files, partial mounts and other hosts keep the stream path.
+    int size=EM_ASM_INT({
+        const data=Module['th175Assets'] && Module['th175Assets'].get(UTF8ToString($0));
+        return data ? data.byteLength : -1;
+    },path.c_str());
+    if(size>=0 && (size_t)size<=bytes.max_size()){
+        bytes.resize(size);
+        EM_ASM({HEAPU8.set(Module['th175Assets'].get(UTF8ToString($0)),$1>>>0);},path.c_str(),bytes.data());
+        return true;
+    }
+#endif
+    std::ifstream in(path,std::ios::binary);
+    if(!in)return false;
     in.seekg(0,std::ios::end);
-    const std::streamoff size=in.tellg();
-    if(size<0 || size>std::numeric_limits<std::streamsize>::max() || (uint64_t)size>bytes.max_size())return false;
+    const std::streamoff length=in.tellg();
+    if(length<0 || length>std::numeric_limits<std::streamsize>::max() || (uint64_t)length>bytes.max_size())return false;
     if(!in.seekg(0,std::ios::beg))return false;
-    bytes.resize((size_t)size);
-    return !size || (bool)in.read(bytes.data(),(std::streamsize)size);
+    bytes.resize((size_t)length);
+    return !length || (bool)in.read(bytes.data(),(std::streamsize)length);
 }
 
 struct Host {
@@ -214,7 +230,7 @@ static std::shared_ptr<ProbeSDL::Image> plot_image(HSQUIRRELVM v,SQInteger index
     // below. Animated chips show frame 0 (the timeline frame is drawing work, PLAN A2).
     if(object.kind=="tile_chip" && object.tile_images){
         auto found=object.tile_images->find((uint16_t)object.tile_index);
-        if(found==object.tile_images->end() || !found->second || found->second->frames.empty()){sq_throwerror(v,"tilemap chip has no image");return {};}
+        if(found==object.tile_images->end() || !found->second || !found->second->frame_count()){sq_throwerror(v,"tilemap chip has no image");return {};}
         return found->second;
     }
     if(!object.image || object.image->frame_count()==0){sq_throwerror(v,"canvas.plot requires an image");return {};}
@@ -332,8 +348,8 @@ static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &n
     std::string path=normalize(name);if(path.empty())return nullptr;
     auto cached=h.plang_images.find(path);if(cached!=h.plang_images.end())return cached->second;
     auto file=h.files.find(hash_path(path));if(file==h.files.end()){h.plang_images[path]=nullptr;return nullptr;}
-    std::ifstream input(file->second.c_str(),std::ios::binary);std::vector<char> bytes;
-    if(!read_mounted(input,bytes))throw std::runtime_error("cannot read plang image");
+    std::vector<char> bytes;
+    if(!read_mounted(file->second,bytes))throw std::runtime_error("cannot read plang image");
     std::shared_ptr<ProbeSDL::Image> image(h.sdl->image(bytes).release());
     return h.plang_images[path]=image;
 }
@@ -760,12 +776,10 @@ static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environm
         std::string error="resource missing: "+path;
         return sq_throwerror(v,error.c_str());
     }
-    std::ifstream input(found->second.c_str(),std::ios::binary);
-    if(!input)return sq_throwerror(v,"cannot open mounted resource");
+    std::vector<char> data;
+    if(!read_mounted(found->second,data))return sq_throwerror(v,"cannot read mounted resource");
     // lang_squirrel's loader (0x5deb1ca) burns one CRT rand() whenever it loads this script.
     if(path=="data/script/scene/battle_stage.nut")msvc_rand_next();
-    std::vector<char> data;
-    if(!read_mounted(input,data))return sq_throwerror(v,"cannot read mounted resource");
     bool bytecode=data.size()>=2 && (unsigned char)data[0]==0xfa && (unsigned char)data[1]==0xfa;
     if(probe_verbose()){printf("\nLOAD %s hash=%08x format=%s\n",path.c_str(),hash_path(path),bytecode?"bytecode":"source");fflush(stdout);}
     SQRESULT result;
@@ -950,10 +964,8 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     // Original wrapper 0f385db0 returns no values when the loader has no file.
     // The VM supplies null; menu_frame intentionally requests an absent caption.
     if(found==host(v).files.end()){printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
-    std::ifstream input(found->second.c_str(),std::ios::binary);
-    if(!input)return sq_throwerror(v,"resource cannot be opened");
     RenderMetadata *obj=new RenderMetadata;obj->kind="resource";obj->path=path;
-    if(!read_mounted(input,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
+    if(!read_mounted(found->second,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
     const unsigned resource_bytes=(unsigned)obj->bytes.size();
     bool gif=path.size()>4 && strcasecmp(path.c_str()+path.size()-4,".gif")==0;
     // AnimationSet_GIF: keyframe parameters from "<gif>.timeline", else "<gif>.ini",
@@ -962,8 +974,9 @@ static SQInteger create_resource(HSQUIRRELVM v) {
         std::string parameters;bool found_parameters=false;
         for(const char *suffix:{".timeline",".ini"}){
             auto companion=host(v).files.find(hash_path(path+suffix));if(companion==host(v).files.end())continue;
-            std::ifstream file(companion->second.c_str(),std::ios::binary);if(!file)throw std::runtime_error("cannot read GIF timeline parameters");
-            parameters.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());found_parameters=true;break;
+            std::vector<char> bytes;
+            if(!read_mounted(companion->second,bytes))throw std::runtime_error("cannot read GIF timeline parameters");
+            parameters.assign(bytes.begin(),bytes.end());found_parameters=true;break;
         }
         const auto delays=probe_animation::gif_delays(obj->bytes);
         obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(delays,found_parameters?&parameters:nullptr));
@@ -1495,8 +1508,7 @@ static SQInteger add_font(HSQUIRRELVM v){
     if(sq_gettop(v)!=3 || SQ_FAILED(sq_getstring(v,2,&path)) || SQ_FAILED(sq_getstring(v,3,&alias)))return sq_throwerror(v,"addfont(path, alias)");
     std::string logical=normalize(path);auto found=host(v).files.find(hash_path(logical));
     if(logical.empty() || found==host(v).files.end())return sq_throwerror(v,"font resource not mounted");
-    std::ifstream stream(found->second,std::ios::binary);if(!stream)return sq_throwerror(v,"cannot read font resource");
-    std::vector<char> bytes;if(!read_mounted(stream,bytes))return sq_throwerror(v,"cannot read font resource");
+    std::vector<char> bytes;if(!read_mounted(found->second,bytes))return sq_throwerror(v,"cannot read font resource");
     try{host(v).fonts.add(alias,bytes);}catch(const std::exception &e){return sq_throwerror(v,e.what());}
     printf("FONT loaded %s alias=%s bytes=%u\n",logical.c_str(),alias,(unsigned)bytes.size());
     // This original font_ft build returns E_FAIL even after successful alias insertion.
@@ -1736,7 +1748,7 @@ static void write_pads(HSQUIRRELVM v,const int *states){
         const int *st=states+(pad-1)*32;
         bool released=true;for(int i=4;i<32;i++)if(st[i])released=false;
         int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
-        sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
+        sq_pushroottable(v);char name[]="_vpad0";name[5]+=(char)pad;sq_pushstring(v,name,6);
         if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);}
         sq_settop(v,top);
     }
@@ -2172,7 +2184,7 @@ static SQInteger space_handle_call(HSQUIRRELVM v,int operation){try{
     if(operation==0&&sq_gettype(v,2)==OT_NULL)return 0;
     // The native reads the handle with sq_getinteger (default 0); a non-integer is a no-op.
     SQInteger id=0;if(SQ_FAILED(sq_getinteger(v,2,&id)))return 0;
-    if(operation==0)host(v).space.remove((uint32_t)id);else if(operation==1){host(v).space.commit(v,(uint32_t)id);auto e=host(v).space.get(id);if(e&&host(v).space.commits()<=3)printf("VSPACE commit flags=%u pos=%d,%d rect=%d,%d,%d,%d shape=%d mask=%u barrier=%u\n",e->flags,e->x,e->y,e->left,e->top,e->width,e->height,e->shape,e->mask,e->barrier);}else host(v).space.restore(v,(uint32_t)id);return 0;
+    if(operation==0)host(v).space.remove((uint32_t)id);else if(operation==1){host(v).space.commit(v,(uint32_t)id);auto e=host(v).space.get(id);if(probe_verbose()&&e&&host(v).space.commits()<=3)printf("VSPACE commit flags=%u pos=%d,%d rect=%d,%d,%d,%d shape=%d mask=%u barrier=%u\n",e->flags,e->x,e->y,e->left,e->top,e->width,e->height,e->shape,e->mask,e->barrier);}else host(v).space.restore(v,(uint32_t)id);return 0;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger space_unregist(HSQUIRRELVM v){return space_handle_call(v,0);}
 static SQInteger space_commit(HSQUIRRELVM v){return space_handle_call(v,1);}
@@ -2568,6 +2580,8 @@ static void browser_frame(void *argument){
       // prepares its own strip, so no sprite has to wait for an idle frame.
       if(!stopped && ran==1 && !session.script_only && !h.sdl->pending_strips.empty() &&
          emscripten_get_now()-now<step*0.4)h.sdl->warm_strip();
+      else if(!stopped && ran==1 && session.remaining<step && emscripten_get_now()-now<step*0.56)
+          h.audio.read_ahead();
       if(stopped){
           emscripten_cancel_main_loop();
           th175_trace::finish();
@@ -2732,8 +2746,7 @@ int main(int argc,char **argv) {
             // Native font_ft loads the mounted default face before scripts run.
             auto font=h.files.find(hash_path("data/font/default.fnt"));
             if(font!=h.files.end()){
-                std::ifstream input(font->second,std::ios::binary);if(!input)throw std::runtime_error("cannot read default font resource");
-                std::vector<char> bytes;if(!read_mounted(input,bytes))throw std::runtime_error("cannot read default font resource");
+                std::vector<char> bytes;if(!read_mounted(font->second,bytes))throw std::runtime_error("cannot read default font resource");
                 h.fonts.add("_default",bytes);printf("FONT loaded mounted default bytes=%u\n",(unsigned)bytes.size());
             }
             if(!selftest_png.empty()){h.sdl->selftest(selftest_png,selftest_wav);close_vm(v);return 0;}
@@ -2773,8 +2786,7 @@ int main(int argc,char **argv) {
         // plang story VM (game.exe PLang + plang.avs PLangEx + lang_squirrel SqFunction).
         probe_plang::install(v,[&h](const std::string &path,std::vector<char> &bytes){
             auto found=h.files.find(hash_path(normalize(path)));if(found==h.files.end())return false;
-            std::ifstream input(found->second.c_str(),std::ios::binary);if(!input)return false;
-            return read_mounted(input,bytes);
+            return read_mounted(found->second,bytes);
         },reg);}
     if(!bare){reg(v,"_system_get_fileattributesraw",file_attributes);reg(v,"_system_find_file",find_file);reg(v,"_system_get_filename",find_filename);reg(v,"_system_find_next",find_advance);reg(v,"_system_find_close",find_close);register_file(v);}
     if(!bare) {

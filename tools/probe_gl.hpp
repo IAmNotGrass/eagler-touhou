@@ -248,6 +248,16 @@ public:
         SDL_Texture *sources_[4]={};
         GLuint names_[4]={};
         bool mips_[4]={};
+        // Text, tile and effect textures frequently alternate on unit 0.
+        // All are owned by commands until this batch ends. Never carry SDL
+        // pointers across an upload, a draw batch boundary or a frame.
+        struct TextureName { SDL_Texture *source=nullptr; GLuint id=0; };
+        TextureName textures_[64];
+        GLuint name(SDL_Texture *source){
+            auto &entry=textures_[((uintptr_t)source>>5)&63];
+            if(entry.source!=source)entry={source,texture(source)};
+            return entry.id;
+        }
         bool clipped_=false;
         std::array<GLint,4> clip_={};
         float tie_w_=0,tie_h_=0;
@@ -285,7 +295,7 @@ public:
             if(target==target_)return;
             flush_quads();
             if(target){
-                output_=texture(target);
+                output_=name(target);
                 gl_.BindFramebuffer(GL_FRAMEBUFFER,gl_.fbo_);
                 gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output_,0);
                 if(!gl_.complete_.count(output_)){
@@ -366,6 +376,10 @@ public:
         if(major<3 || (major==3 && minor<3))throw std::runtime_error("OpenGL 3.3 is required for pixel shaders");
 #endif
         activate();State state(*this);GenVertexArrays(1,&vao_);GenBuffers(1,&vbo_);GenBuffers(1,&ubo_);GenFramebuffers(1,&fbo_);GenSamplers(1,&sampler_);
+        // Both immediate and batched draws use this private VAO and VBO.
+        // BufferData replaces storage without invalidating the layout.
+        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);
+        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         SamplerParameteri(sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         // composition binds a sampler to slot 0 only (the canvas filter); a shader's
@@ -745,7 +759,7 @@ private:
 #endif
         for(size_t i=0;i<sources.size();++i){
             bool changed=batch->sources_[i]!=sources[i];
-            GLuint input=changed?texture(sources[i]):batch->names_[i];
+            GLuint input=changed?batch->name(sources[i]):batch->names_[i];
             if(input==batch->output_)throw std::runtime_error("canvas source/target feedback is invalid");
             // A new auxiliary input may create mip levels via a framebuffer
             // readback before bind_input. Existing inputs already have them.
@@ -762,7 +776,6 @@ private:
             ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);Enable(GL_BLEND);
             // BufferData replaces storage, not the VBO referenced by the VAO.
             BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);
-            for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         }
         if(width!=batch->width_ || height!=batch->height_){
             batch->flush_quads();
@@ -805,7 +818,7 @@ private:
             if((size_t)unit>=sources.size()){
                 if(unit<0 || unit>=4)throw std::runtime_error("shader texture slot outside the four saved units");
                 // An unbound source reads as transparent black.
-                batch->bind_input(unit,texture(zero_),unit?default_sampler_:sampler_);}
+                batch->bind_input(unit,batch->name(zero_),unit?default_sampler_:sampler_);}
             if(program_changed)Uniform1i(shader.samplers[i],unit);}
         if(shader.tie>=0){static const bool tie_bias=getenv("TH175_NO_TIE_BIAS")==nullptr;float w=0,h=0;
             if(tie_bias && filter==1 && !sources.empty())SDL_GetTextureSize(sources[0],&w,&h);
@@ -843,10 +856,13 @@ private:
         if(defer){
             // Preserve both triangles of each fan, their diagonal, winding
             // and submission order. The vertex shader uses attributes only.
-            constexpr int indices[]={0,1,2,0,2,3};
             size_t start=batch->pending_?vertices.size():0;
             vertices.resize(start+6*8);
-            for(size_t i=0;i<6;++i)write_vertex(vertices.data()+start+i*8,indices[i]);
+            float *dst=vertices.data()+start;
+            for(size_t i=0;i<3;++i)write_vertex(dst+i*8,i);
+            std::memcpy(dst+24,dst,8*sizeof(float));
+            std::memcpy(dst+32,dst+16,8*sizeof(float));
+            write_vertex(dst+40,3);
             batch->pending_=true;
             return;
         }
@@ -882,7 +898,6 @@ public:
         std::vector<float> vertices;const float quad[4][4]={{-1,-1,0,1},{1,-1,1,1},{-1,1,0,0},{1,1,1,0}};
         for(const auto &point:quad){vertices.insert(vertices.end(),point,point+4);vertices.insert(vertices.end(),color.begin(),color.end());}
         BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
-        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         DrawArrays(GL_TRIANGLE_STRIP,0,4);BindBuffer(GL_PIXEL_PACK_BUFFER,0);PixelStorei(GL_PACK_ALIGNMENT,1);PixelStorei(GL_PACK_ROW_LENGTH,0);PixelStorei(GL_PACK_SKIP_ROWS,0);PixelStorei(GL_PACK_SKIP_PIXELS,0);std::vector<unsigned char> pixels((size_t)width*height*4);ReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
         GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL shader draw error: "+std::to_string(error));
         for(int y=0;y<height/2;++y)for(int x=0;x<width*4;++x)std::swap(pixels[(size_t)y*width*4+x],pixels[(size_t)(height-y-1)*width*4+x]);

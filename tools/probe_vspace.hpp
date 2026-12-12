@@ -101,14 +101,24 @@ private:
     // Linear quadtree (01323350): world side = max(w,h) + 2*margin; level k
     // cells start at offset[k]; an unwritten offset stays 0 like the native.
     int32_t world_=1024,margin_=0,depth_=0,unit_x_=1,unit_y_=1;uint64_t total_=1;std::array<uint64_t,24> offset_{};
-    std::map<uint64_t,std::list<Node*>> cells_;
     // 01323f40: a cell whose walk yields more than 48 entities keeps that list and
     // later walks copy it instead of the live list. Unlinking a node from the cell
     // and placing a node into it (01323800) clear it; moving a node into the root
     // (setters, off-world entities with offscreen) does not, so the root can miss
     // entities moved there after the walk (kanako-easy frame 60,030).
-    std::map<uint64_t,std::vector<Node*>> snapshots_;
-    static uint64_t morton(uint32_t x,uint32_t y){uint64_t r=0;for(int i=0;i<32;++i){r|=(uint64_t)((x>>i)&1u)<<(2*i);r|=(uint64_t)((y>>i)&1u)<<(2*i+1);}return r;}
+    struct Cell { std::list<Node*> nodes; std::vector<Node*> snapshot; };
+    std::map<uint64_t,Cell> cells_;
+    // Map entries stay at fixed addresses until the whole tree is rebuilt.
+    // The depth limit bounds this directory to 349,526 pointers.
+    std::vector<Cell*> directory_;
+    static uint64_t spread(uint64_t x){
+        x=(x|(x<<16))&0x0000ffff0000ffffull;
+        x=(x|(x<<8))&0x00ff00ff00ff00ffull;
+        x=(x|(x<<4))&0x0f0f0f0f0f0f0f0full;
+        x=(x|(x<<2))&0x3333333333333333ull;
+        return (x|(x<<1))&0x5555555555555555ull;
+    }
+    static uint64_t morton(uint32_t x,uint32_t y){return spread(x)|(spread(y)<<1);}
     void build_tree(int32_t w,int32_t h,int32_t d,int32_t margin){
         int32_t s=std::max(w,h);
         if(d<0){d=0;uint32_t u=(uint32_t)s;if(u>=0x81){do{u>>=1;++d;}while(0x80<u);}}
@@ -124,6 +134,7 @@ private:
         // without the size break leaves it at its last pass, 2^(d+1), not 2^(d+2):
         // the unit is then world / 2^d (Murasa's 1600x384, depth 4: 116, not 58).
         int64_t half=(int64_t)(p2/2);if(half<=0)half=1;
+        directory_.assign(total_,nullptr);
         depth_=levels;unit_x_=(int32_t)(world_/half);unit_y_=(int32_t)(world_/half);
         if(unit_x_<=0)unit_x_=unit_y_=1;
         if(debug_frame()>=0){fprintf(stderr,"VSDEBUG build_tree w=%d h=%d d=%d margin=%d -> world=%d depth=%d unit=%d total=%llu offsets",w,h,d,margin,world_,depth_,unit_x_,(unsigned long long)total_);
@@ -166,13 +177,20 @@ private:
     // ---- quadtree membership (01323800 insert, 01323aa0 unlink, setters' relink)
     void unlink(Node &n){
         if(n.level==-1)return;
-        snapshots_.erase(offset_[std::min(n.level,23)]+n.code);
-        if(n.listed){auto c=cells_.find(offset_[std::min(n.level,23)]+n.code);if(c!=cells_.end())c->second.erase(n.where);n.listed=false;}
+        auto c=cells_.find(offset_[std::min(n.level,23)]+n.code);
+        if(c!=cells_.end()){
+            c->second.snapshot.clear();
+            if(n.listed)c->second.nodes.erase(n.where);
+        }
+        n.listed=false;
         watch_event("unlink",n);n.level=-1;n.code=~0ull;++revision_;
     }
     void link(Node &n,int level,uint64_t code,bool placed=false){
-        if(placed)snapshots_.erase(offset_[std::min(level,23)]+code);
-        auto &list=cells_[offset_[std::min(level,23)]+code];list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;watch_event("link",n);
+        uint64_t index=offset_[std::min(level,23)]+code;
+        auto &cell=cells_[index];
+        if(index<directory_.size())directory_[index]=&cell;
+        if(placed)cell.snapshot.clear();
+        auto &list=cell.nodes;list.push_front(&n);n.where=list.begin();n.listed=true;n.level=level;n.code=code;++revision_;watch_event("link",n);
     }
     void to_root(Node &n){if(n.level!=0){unlink(n);link(n,0,0);}}
     // A changed shape-relevant field: unshaped entities leave the tree; shaped
@@ -202,10 +220,11 @@ private:
         auto take=[&](int level,uint64_t code){
             uint64_t base=level<0?(uint64_t)(uint32_t)(total_>>32):(uint64_t)(int64_t)(int32_t)offset_[std::min(level,23)];
             uint64_t index=base+code;if((int64_t)index<0||index>=total_)return;
-            auto snap=snapshots_.find(index);if(snap!=snapshots_.end()){out.insert(out.end(),snap->second.begin(),snap->second.end());return;}
-            auto c=cells_.find(index);if(c==cells_.end())return;
-            size_t start=out.size();for(Node *e:c->second)out.push_back(e);
-            if(out.size()-start>48)snapshots_[index].assign(out.begin()+start,out.end());
+            auto *cell=directory_[index];if(!cell)return;
+            auto &snap=cell->snapshot;
+            if(!snap.empty()){out.insert(out.end(),snap.begin(),snap.end());return;}
+            size_t start=out.size();for(Node *e:cell->nodes)out.push_back(e);
+            if(out.size()-start>48)snap.assign(out.begin()+start,out.end());
         };
         int level=q.level;uint64_t code=q.code;size_t stored=0;
         for(int l=level-1;l>=0;--l){if(stored>=total_)break;take(l,code>>(2*(level-l)));++stored;}
@@ -421,7 +440,7 @@ public:
 
     Space(){build_tree(0x400,0x400,6,0);}
     void initialize(HSQUIRRELVM v){owner_=v;}
-    void close(){order_.clear();cells_.clear();snapshots_.clear();destroyed_.clear();nodes_.clear();}
+    void close(){order_.clear();cells_.clear();std::fill(directory_.begin(),directory_.end(),nullptr);destroyed_.clear();nodes_.clear();}
     size_t size()const{size_t n=0;for(auto &e:nodes_)if(e.second->alive&&!e.second->parent)++n;return n;}
     size_t node_count()const{return nodes_.size();}   // incl. destroyed ones (memory report)
     unsigned commits()const{return commits_;}
@@ -448,8 +467,8 @@ public:
     // their bounds are recomputed.
     void world(int32_t w,int32_t h,int32_t depth,int32_t margin){
         if(w<0||h<0)return;
-        for(auto &c:cells_)for(Node *n:c.second){n->listed=false;n->level=0;n->code=0;}
-        cells_.clear();snapshots_.clear();++revision_;build_tree(w,h,depth,margin);
+        for(auto &c:cells_)for(Node *n:c.second.nodes){n->listed=false;n->level=0;n->code=0;}
+        cells_.clear();++revision_;build_tree(w,h,depth,margin);
     }
     void viewport(int32_t x,int32_t y,int32_t w,int32_t h){view_x_=(x+(int32_t)((uint32_t)(x>>31)&63u))&~63;view_y_=(y+(int32_t)((uint32_t)(y>>31)&63u))&~63;view_w_=w;view_h_=h;}
     void enable_offscreen(uint32_t id,bool on){if(Node *n=find(id))n->offscreen=on;}

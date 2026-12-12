@@ -131,8 +131,9 @@ struct Sound {
         }else{
 #ifdef __EMSCRIPTEN__
             // Decode the user's original OGG in Wasm; browsers cannot fork ffmpeg. Only the
-            // first 200 ms here: the mixer decodes the rest as the track plays.
-            try{open_ogg();decode_until(9600);}catch(...){unload();throw;}
+            // Leave enough samples for the initial spectrum window. The
+            // mixer continues from this packet boundary on the next tick.
+            try{open_ogg();decode_until(source_rate>=24000?4800:9600);}catch(...){unload();throw;}
             return;
 #else
             int descriptors[2];if(pipe(descriptors))throw std::runtime_error("OGG decoder pipe");
@@ -235,18 +236,36 @@ public:
         Voice voice;voice.sound=s;voice.repeats=repeats;voices_.push_back(voice);s->last_play=frames;
         if(s->type==4){bgm_position=0;bgm_loops=0;remember_bgm(s);}
     }
+#ifdef __EMSCRIPTEN__
+    // Decode one more packet when a frame has slack. Use exactly the same
+    // Vorbis and SDL stream as mix(), and never move a voice or its loops.
+    // Only warm rates whose spectrum window already fits in 4800 frames.
+    void read_ahead(){
+        for(auto &voice:voices_){
+            auto &s=*voice.sound;
+            if(s.type!=4 || s.complete || s.source_rate<24000 ||
+               s.pcm.size()/2>=voice.position+48000*6)continue;
+            stream_until(s,s.pcm.size()/2+1);
+            break;
+        }
+    }
+#endif
+    static void stream_until(Sound &s,size_t target){
+        try{s.decode_until(target);}catch(const std::exception &e){
+            printf("AUDIO stream ended early: %s\n",e.what());s.complete=true;
+#ifdef __EMSCRIPTEN__
+            s.stream_.reset();
+#endif
+            s.frame_count=s.pcm.size()/2;
+        }
+    }
     std::vector<float> mix(size_t count){
         std::vector<float> out(count*2,0);
         for(auto &v:voices_){auto &s=*v.sound;
             // A track still decoding gets this mix and the next frequency-analysis block
             // (two 1,024-frame blocks at the source rate ahead), with room to spare. A decode
             // that fails part way ends the track there.
-            if(!s.complete)try{s.decode_until(v.position+count+4800);}catch(const std::exception &e){
-                printf("AUDIO stream ended early: %s\n",e.what());s.complete=true;
-#ifdef __EMSCRIPTEN__
-                s.stream_.reset();
-#endif
-                s.frame_count=s.pcm.size()/2;}
+            if(!s.complete)stream_until(s,v.position+count+4800);
             size_t total=s.pcm.size()/2,end=std::min(total,s.loop_end);
             // Mix a contiguous stereo run per loop boundary. Preserve voice
             // order and sample arithmetic, including silent BGM advancement.

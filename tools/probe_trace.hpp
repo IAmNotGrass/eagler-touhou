@@ -295,6 +295,12 @@ inline void newclosure(HSQUIRRELVM v, SQFUNCTION fn, SQUnsignedInteger nfree) {
     std::string name;
     if (((unsigned)sq_gettype(v, -1) & 0xFFFFFF) == 0x10) { const SQChar *p = nullptr; sq_getstring(v, -1, &p); if (p) name = p; }
     if (s.transparent_scope || transparent(name)) { sq_newclosure(v, fn, nfree); return; }
+    // A named native without a replay rule never needs the tracing trampoline
+    // during ordinary playback. Anonymous ones still need first-slot resolution.
+    if (!s.out && !name.empty()) {
+        int value=0;
+        if (!flags_for(name,value)) { s.unnamed=-1; sq_newclosure(v,fn,nfree); return; }
+    }
     if (!name.empty()) {
         auto known = s.wrapped.find({fn, name});
         if (known != s.wrapped.end()) { s.unnamed = -1; sq_newclosure(v, trampolines()[known->second], nfree); return; }

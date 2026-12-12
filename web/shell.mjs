@@ -112,7 +112,13 @@ async function loadSelectedPackages(files){
       worker.onmessage=({data})=>{
         try{
           if(data.type==='batch'){
-            for(const row of data.entries){core.FS.writeFile('/assets/'+row.hash,row.bytes,{canOwn:true});hashes.push(row.hash);}
+            const assets=core.th175Assets??=new Map();
+            for(const row of data.entries){
+              const path='/assets/'+row.hash;
+              core.FS.writeFile(path,row.bytes,{canOwn:true});
+              assets.set(path,row.bytes);
+              hashes.push(row.hash);
+            }
             worker.postMessage({type:'ack'});
           }else if(data.type==='progress')status.textContent='导入原版资源 '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
           else if(data.type==='done')resolve(data.result);

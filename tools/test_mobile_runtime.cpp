@@ -71,7 +71,38 @@ static void test_audio(){
     }
 }
 
-int main(){
+#ifdef __EMSCRIPTEN__
+// Optional mounted Vorbis fixture. Compare streamed playback and analysis
+// against the former 200 ms preload, both with and without idle callbacks.
+static void test_stream(const char *path){
+    using namespace probe_audio;
+    Mixer before,after;
+    auto ref=std::make_shared<Sound>(),now=std::make_shared<Sound>();
+    for(auto sound:{ref,now}){
+        sound->path=path;sound->type=4;
+    }
+    ref->open_ogg();ref->decode_until(9600);
+    before.play(ref,2);after.play(now,2);
+    before.analyze=after.analyze=true;
+    assert(now->source_rate>=24000);
+    bool ahead=false;
+    for(int frame=0;frame<900 && before.playing(ref);++frame){
+        if(frame%13==0)for(unsigned k=0;k<56;++k)
+            assert(before.freq_amount(k)==after.freq_amount(k));
+        assert(before.mix(800)==after.mix(800));
+        assert(before.bgm_loops==after.bgm_loops && before.bgm_position==after.bgm_position);
+        assert(before.playing(ref)==after.playing(now));
+        if(frame%90<60)after.read_ahead();
+        if(now->pcm.size()>ref->pcm.size())ahead=true;
+    }
+    assert(ahead);
+}
+#endif
+
+int main(int argc,char **argv){
     test_ring();test_grid();test_audio();
+#ifdef __EMSCRIPTEN__
+    for(int i=1;i<argc;++i)test_stream(argv[i]);
+#endif
     puts("MOBILE_RUNTIME_OK");
 }
