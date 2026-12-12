@@ -1,14 +1,15 @@
 import createTh175 from './th175.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
+import {mountTouchPad} from './touch-pad.mjs';
 const canvas=document.querySelector('#canvas'),button=document.querySelector('#start'),status=document.querySelector('#status');
 const configureOracle=typeof window.th175ConfigureOracle==='function'?window.th175ConfigureOracle:null;
 let core,loading=false,saving=false,failed=false,playing=null,replayError='';
-// A replay of the replay mod (.th175r, notes/25): the chunks this page reads are INFO
+// A replay of the replay mod (.rpy or .th175r, notes/25): the chunks this page reads are INFO
 // (frames) and GAME (the game.exe, data.cga, data.cgb it was recorded with). The host
 // checks the rest when it loads it (probe_replay.hpp).
 function readReplay(bytes){
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),text=new TextDecoder();
-  if(bytes.length<12||text.decode(bytes.subarray(0,8))!=='TH175RPL')throw Error('不是录像文件（.th175r）');
+  if(bytes.length<12||text.decode(bytes.subarray(0,8))!=='TH175RPL')throw Error('不是本游戏的录像文件（.rpy 或 .th175r）');
   const format=view.getUint32(8,true);if(format!==1&&format!==2)throw Error('不支持的录像格式版本 '+format);
   const replay={frames:0,game:[]};
   try{
@@ -178,6 +179,7 @@ button.addEventListener('click',async()=>{
     core.callMain(configureOracle?configureOracle(core,args):args);
     if(!core.th175Status)throw Error(replayError?'录像无法播放：'+replayError:'游戏未进入帧循环');
     button.hidden=true;document.querySelector('#import').hidden=true;
+    if(!playing&&!configureOracle)mountTouchPad(canvas);
   }catch(error){
     console.error(error);status.textContent='启动失败：'+error.message;
     // Refused before the game started (a replay of another version): choose again.

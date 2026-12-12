@@ -117,7 +117,9 @@ def main():
     shader_check_command[shader_check_command.index('-sEXPORTED_RUNTIME_METHODS=callMain,requestFullscreen')]='-sEXPORTED_RUNTIME_METHODS=FS,callMain,requestFullscreen'
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
-    for name in ('index.html','shell.mjs','packages.mjs','package-worker.mjs','shader-runtime.mjs','th175.html','eagler-shell.mjs'):shutil.copyfile(project/'web'/name,output/name)
+    for name in ('index.html','shell.mjs','touch-pad.css','touch-pad.mjs','packages.mjs','package-worker.mjs',
+                 'shader-runtime.mjs','th175.html','eagler-shell.mjs','launcher-input.mjs'):
+        shutil.copyfile(project/'web'/name,output/name)
     config=dict(localAssets=args.assets!='none')
     if config['localAssets']:
         # A replay names the game files it was recorded with (size, SHA-256); with prepared

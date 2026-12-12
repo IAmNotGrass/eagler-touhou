@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import urllib.request
 
 VERSION = '2.10.4'
@@ -44,7 +45,8 @@ def prepare(vendor):
         raise ValueError('FreeType archive checksum mismatch')
     destination = root(vendor)
     if not destination.exists():
-        subprocess.run(['bsdtar', '-xf', str(archive), '-C', str(vendor)], check=True)
+        with tarfile.open(archive, 'r:xz') as source:
+            source.extractall(vendor, filter='data')
     if any(not (destination / name).is_file() for name in SOURCES) or not (destination / 'include/ft2build.h').is_file():
         raise ValueError('FreeType source tree is incomplete')
     return destination

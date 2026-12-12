@@ -14,13 +14,13 @@
 
 主线要继续，就需要覆盖更多内容的录像，每份都要对到全部一致。还没有录的：
 
-- Hard 的通关；芙兰、饕餮的 Normal 通关（Normal 目前有灵梦、魔理沙、神奈子、村纱、依神姐妹，第 22 篇第十七、十九、二十一轮）；饕餮的完整通关（autoplay 只推进到第 8 关，第 22 篇第十六轮）；魔理沙、灵梦以外的角色还没有真人录像。
+- 七机体 Hard 整局通关及独立回放对照。练习模式的分关录像另计。魔理沙、灵梦以外的角色还缺真人录像。
 - 其他结局、staff roll、通关后的解锁画面。
 - 挑战（「剛欲な挑戦」）赢下一场之后的流程和挑战的通关（第一场已对上，第 22 篇第十八轮；用的是补了饕餮结局的存档副本，现有 agent 打不赢）；free battle（`freebattle.nut` 没有被任何脚本引用，标题菜单没有入口）。
 
 每份新录像的做法（第 22 篇第十一、十二轮）：
 
-1. 原版基准：Windows 或 Linux 上录的录像用 `run_recorder.py <名字> --play <录像> --no-record --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`；宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。
+1. 原版基准仅在做逐条对照时生成。Linux 用 `run_recorder.py <名字> --play <录像> --no-record --trace --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`，Windows 用 `run_recorder_windows.py`。宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`，Windows 将 `--saves` 换成 `--fixture`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。
 2. 宿主：`rectrace.py input` 把原版 trace 转成输入，`run_entry_probe.py --replay … --saves-from … --trace … --no-liquid-streams --vspace-memory <同一次原版运行的 vspace-memory.bin> --liquid-diagnostic …`，`rectrace.py compare --port` 和 `tools/compare_liquid_state.py` 对照。
 3. 网页版：`tools/run_web_oracle.mjs --script-only --no-liquid-streams --vspace-memory …`，trace 应与 Linux 宿主逐字节相同。
 4. 截图（第 28 篇）：原版 `--capture`，宿主 `--capture-frames`，`work/capture_match`。
@@ -36,7 +36,7 @@
 
 门槛已通过，th175 已作为 `ports/th175` 子树接进 eagler-touhou，BUILD-01～06 已验证（2026-12-11，见"已完成"）。剩下的都在那边的适配表 `ports/th175/ADAPTATION.md` 里：
 
-- 触摸（TOUCH-09、TOUCH-14）：启动器的触摸层按射击游戏设计（射击、慢速、炸弹、摇杆），要定下 th175 的移动、跳跃、攻击、擦弹、吸水怎么对应。现在 Runtime 接受触摸命令，但不使用。
+- 触摸（TOUCH-09、TOUCH-14）还需把本地运行时接到真实启动器，用手机确认控件布局、按住吸水和组合操作，再跑共享检查。映射与本地协议验证见第 30 篇。
 - 手柄（INPUT-04）、画面呈现（DISPLAY-01～03）、即时音效（AUDIO-07）：共享检查要求接入 `common/` 的接口，宿主现在用自己的实现。
 - CI 打包：`build-runtime-candidate.mjs` 还没有 th175 的配方，CI 拿不到依赖源码（Squirrel、giflib、FreeType、着色器工具）。
 - 书架封面 `th175.webp` 是用 ImageMagick 按启动器的参数编码的；启动器的 `npm run artwork:covers` 用 Pillow 编码，字节不同，`--check` 会报过期。要在装了 Pillow 的环境里重新生成。
@@ -51,8 +51,8 @@
 
 ```bash
 # 1. 录原版（弹出全屏游戏窗口；默认替换 steam_api.avs，不需要 Steam 客户端）
-python3 -I tools/run_recorder.py <名称>                  # 玩到关窗；--frames N 自动结束，其余选项见 notes/21；同时写 replay.th175r（notes/25）
-# 2. 录像 → 回放脚本
+python3 -I tools/run_recorder.py <名称> --trace          # 此对照流程需要 trace.bin，普通录制省略 --trace
+# 2. 脚本 trace → 回放输入
 python3 -I tools/rectrace.py input work/oracle/runs/<名称>/trace.bin work/oracle/inputs/<名称>.txt
 # 3. 移植版回放并对照，报告第一处差异
 python3 -I tools/run_port_oracle.py <名称>
@@ -71,6 +71,8 @@ python3 -I tools/run_port_oracle.py <名称>
 
 | 项 | 状态 |
 | --- | --- |
+| 触屏输入（本地） | 已接入启动器的格斗按键、摇杆、单指拖动和双指吸水。独立网页提供八方向摇杆和四键操作。Chrome 模拟测试通过，手机验收仍在 G 项 |
+| 七机体 Normal 通关对照 | 第 22 篇第十七、十九、二十一、二十三轮。芙兰 67,696 帧、尤魔 119,345 帧均到达结局，逻辑、粒子及画面对照通过 |
 | 录制器：确定性录制、回放脚本、对照工具 | 完成（第 21 篇） |
 | 移植版 trace 与对照 | 完成（第 22 篇） |
 | human-3（帧号 0–9,004）对齐 | 全部一致：12,591,449 条，浮点容忍 0（第 22 篇第六轮） |

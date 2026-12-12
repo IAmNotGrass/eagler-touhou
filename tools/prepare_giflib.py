@@ -3,7 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
-import subprocess
+import tarfile
 import urllib.request
 
 VERSION = '6.1.3'
@@ -27,7 +27,8 @@ def main():
         raise ValueError('GIFLIB archive checksum mismatch')
     destination = vendor / f'giflib-{VERSION}'
     if not destination.exists():
-        subprocess.run(['bsdtar', '-xf', str(archive), '-C', str(vendor)], check=True)
+        with tarfile.open(archive, 'r:gz') as source:
+            source.extractall(vendor, filter='data')
     if not (destination / 'gif_lib.h').is_file():
         raise ValueError('GIFLIB source tree is incomplete')
     print(f'GIFLIB archive verified: {SHA256}; source ready: {destination}')

@@ -21,7 +21,7 @@ const sources = ['tools/entry_probe.cpp', 'tools/probe_squtil.cpp'];
 const flags = ['-O2', '-g2', '-ffp-contract=off', '-mno-nontrapping-fptoint', '-fno-strict-aliasing', '-fwasm-exceptions',
   '--use-port=sdl3', '--use-port=vorbis', '-std=c++17', '-DTH175_SDL', '-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS',
   '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2'];
-const runtimeFiles = ['th175.html', 'eagler-shell.mjs', 'packages.mjs', 'package-worker.mjs', 'shader-runtime.mjs',
+const runtimeFiles = ['th175.html', 'eagler-shell.mjs', 'launcher-input.mjs', 'packages.mjs', 'package-worker.mjs', 'shader-runtime.mjs',
   'shader-compiler.mjs', 'shader-compiler.wasm', 'th175.mjs', 'th175.wasm'];
 
 if (process.argv.includes('--print-inputs')) {
