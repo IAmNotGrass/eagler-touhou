@@ -276,6 +276,9 @@ inline SQInteger dispatch(size_t i, HSQUIRRELVM v) {
 }
 
 inline unsigned flags_for(const std::string &name, int &val) {
+    // All registered stream, clock and accounting hooks use an underscore
+    // prefix except the PLang getevent method. Skip rule scans for members.
+    if (name.empty() || (name[0]!='_' && name!="getevent")) return 0;
     unsigned f = 0;
     if (name == "_system_get_time") f |= NF_CLOCK;
     if (name == "_system_get_updatefps" || name == "_system_get_renderfps") { f |= NF_CONST; val = 60; }

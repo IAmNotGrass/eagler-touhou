@@ -50,6 +50,15 @@
 
 SQInteger probe_copy_table(HSQUIRRELVM v);
 
+#ifdef __EMSCRIPTEN__
+EM_JS(int,asset_size,(uint32_t key),{
+    const data=Module['th175Assets']?.get(key>>>0);
+    return data ? data.byteLength : -1;
+});
+EM_JS(void,copy_asset,(uint32_t key,void *dst),{
+    HEAPU8.set(Module['th175Assets'].get(key>>>0),dst>>>0);
+});
+#endif
 // Mounted entries are regular, immutable files. Read them in one block instead of
 // repeatedly growing a vector and extracting individual bytes through libc++.
 static bool read_mounted(const std::string &path,std::vector<char> &bytes){
@@ -57,14 +66,23 @@ static bool read_mounted(const std::string &path,std::vector<char> &bytes){
     // Package entries are immutable. Copy the bytes owned by the mount in
     // one step, avoiding a libc open/seek/close for each small resource.
     // Loose files, partial mounts and other hosts keep the stream path.
-    int size=EM_ASM_INT({
-        const data=Module['th175Assets'] && Module['th175Assets'].get(UTF8ToString($0));
-        return data ? data.byteLength : -1;
-    },path.c_str());
-    if(size>=0 && (size_t)size<=bytes.max_size()){
-        bytes.resize(size);
-        EM_ASM({HEAPU8.set(Module['th175Assets'].get(UTF8ToString($0)),$1>>>0);},path.c_str(),bytes.data());
-        return true;
+    if(path.size()==16 && path.compare(0,8,"/assets/")==0){
+        // Use the package's 32-bit key. No UTF-8 path decoding or variadic
+        // JS argument marshalling for either the size check or the copy.
+        uint32_t key=0;
+        bool valid=true;
+        for(size_t i=8;i<16;++i){
+            char c=path[i];
+            if(c>='0' && c<='9')key=(key<<4)|(c-'0');
+            else if(c>='a' && c<='f')key=(key<<4)|(c-'a'+10);
+            else {valid=false;break;}
+        }
+        int size=valid?asset_size(key):-1;
+        if(size>=0 && (size_t)size<=bytes.max_size()){
+            bytes.resize(size);
+            if(size)copy_asset(key,bytes.data());
+            return true;
+        }
     }
 #endif
     std::ifstream in(path,std::ios::binary);
@@ -100,6 +118,10 @@ struct Host {
     std::map<int,std::vector<int>> input_assignments;
     // input.avs action = pad << 5 | field (four _vpad tables of 32 fields); 0130db50.
     int input_frames[128]={},input_states[128]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
+#ifdef __EMSCRIPTEN__
+    // Keep the interned keys, never the pad tables (scripts can replace those).
+    HSQOBJECT pad_keys[32]{};
+#endif
     int wait_release[4]={0,0,0,0};
     int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
     int16_t hold_count[128]={},hold_timer[128]={};int hold_frames=0;   // input.avs hold state
@@ -963,7 +985,7 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     if(path.empty())return sq_throwerror(v,"invalid resource path");
     // Original wrapper 0f385db0 returns no values when the loader has no file.
     // The VM supplies null; menu_frame intentionally requests an absent caption.
-    if(found==host(v).files.end()){printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
+    if(found==host(v).files.end()){if(probe_verbose())printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
     RenderMetadata *obj=new RenderMetadata;obj->kind="resource";obj->path=path;
     if(!read_mounted(found->second,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
     const unsigned resource_bytes=(unsigned)obj->bytes.size();
@@ -988,8 +1010,10 @@ static SQInteger create_resource(HSQUIRRELVM v) {
         if(!obj->timeline->prepared){obj->timeline->prepared=std::make_shared<probe_animation::TimeLine::Prepared>();cached=obj->timeline->prepared;}
         obj->gif_width=(unsigned char)obj->bytes[6]|((unsigned char)obj->bytes[7]<<8);obj->gif_height=(unsigned char)obj->bytes[8]|((unsigned char)obj->bytes[9]<<8);
 #if defined(__EMSCRIPTEN__) && defined(TH175_SDL)
-        if(host(v).sdl && host(v).frameset_combine)
+        if(host(v).sdl && host(v).frameset_combine){
             obj->image=host(v).sdl->stage_strip(obj->bytes,obj->gif_width,obj->gif_height,delays);
+            if(obj->image)obj->image->pending_gif_key=found->first;
+        }
 #endif
     }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL
@@ -1749,7 +1773,20 @@ static void write_pads(HSQUIRRELVM v,const int *states){
         bool released=true;for(int i=4;i<32;i++)if(st[i])released=false;
         int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
         sq_pushroottable(v);char name[]="_vpad0";name[5]+=(char)pad;sq_pushstring(v,name,6);
-        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);}
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){
+#ifdef __EMSCRIPTEN__
+            auto &key=host(v).pad_keys[i];
+            if(sq_type(key)==OT_STRING)sq_pushobject(v,key);
+            else{
+                sq_pushstring(v,pad_fields[i],-1);
+                sq_getstackobj(v,-1,&key);
+                sq_addref(v,&key);
+            }
+#else
+            sq_pushstring(v,pad_fields[i],-1);
+#endif
+            sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);
+        }
         sq_settop(v,top);
     }
 }
@@ -2415,6 +2452,9 @@ static void memory_report_vm(HSQUIRRELVM v,unsigned frame){
         );fflush(stdout);
 }
 static void close_vm(HSQUIRRELVM v){if(host(v).liquid_diagnostic){fclose(host(v).liquid_diagnostic);host(v).liquid_diagnostic=nullptr;}
+#ifdef __EMSCRIPTEN__
+    for(auto &key:host(v).pad_keys)if(sq_type(key)==OT_STRING)sq_release(v,&key);
+#endif
     // With original seeds: how often other start bounds would have changed a barrier check.
     {auto &s=host(v).space;if(!s.seeds.empty())fprintf(stderr,"vspace fresh barrier checks %llu: zero bounds differ %llu, first bounds differ %llu; seeds used %zu of %zu%s\n",
         (unsigned long long)s.fresh_checks,(unsigned long long)s.fresh_zero_differs,(unsigned long long)s.fresh_real_differs,s.next_seed,s.seeds.size(),s.seeds_lost?" (lost sync)":"");}host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}

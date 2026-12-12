@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 
 
@@ -65,6 +66,37 @@ def stage(project, output, mode, trace):
     return manifest
 
 
+def web_vm_source(source):
+    """Inline the common successful reads at the pinned VM's three hot opcodes.
+
+    Only the temporary Wasm translation unit is specialized. A failed lookup
+    has made no write and still goes through SQVM::Get for delegates, root
+    fallback, metamethods and errors. Never cache a slot across instructions.
+    """
+    lookups = {
+        'Get(o, key, temp_reg,0,arg2)': 'web_read(o,key,temp_reg,arg2)',
+        'Get(STK(arg2), ci->_literals[arg1], temp_reg, 0,arg2)': 'web_read(STK(arg2),ci->_literals[arg1],temp_reg,arg2)',
+        'Get(STK(arg1), STK(arg2), temp_reg, 0,arg1)': 'web_read(STK(arg1),STK(arg2),temp_reg,arg1)',
+    }
+    # Use the VM's own accessors, including weak-reference dereferencing and
+    # instance field/method resolution. Keep the caller's temp_reg + swap.
+    marker = 'const SQInstruction &_i_ = *ci->_ip++;'
+    fast = """
+            auto web_read = [this](const SQObjectPtr &obj, const SQObjectPtr &key,
+                                   SQObjectPtr &result, SQInteger index) __attribute__((always_inline)) {
+                if (type(obj)==OT_TABLE && _table(obj)->Get(key,result)) return true;
+                if (type(obj)==OT_INSTANCE && _instance(obj)->Get(key,result)) return true;
+                if (type(obj)==OT_ARRAY && type(key)==OT_INTEGER &&
+                    _array(obj)->Get(_integer(key),result)) return true;
+                return Get(obj,key,result,0,index);
+            };"""
+    for old,new in [(marker,marker+fast), *lookups.items()]:
+        if source.count(old)!=1:
+            raise ValueError('Unexpected Squirrel 3.1 dispatch source: '+old)
+        source=source.replace(old,new)
+    return source
+
+
 def main():
     project=Path(__file__).resolve().parent.parent
     p=argparse.ArgumentParser(description=__doc__)
@@ -106,10 +138,15 @@ def main():
         '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=0','--emit-symbol-map',
         '-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,requestFullscreen','-lidbfs.js','-o',str(output/'th175.mjs')]
     print('BUILD_WEB Emscripten / SDL3 / WebGL2 / Wasm OGG',flush=True)
-    subprocess.run(command,env=env,check=True)
+    with tempfile.TemporaryDirectory(prefix='th175-sqvm-') as tmp:
+        original=vendor/'squirrel/sqvm.cpp'
+        vm=Path(tmp)/'sqvm.cpp'
+        vm.write_text(web_vm_source(original.read_text(encoding='utf-8')),encoding='utf-8')
+        subprocess.run([str(vm) if arg==str(original) else arg for arg in command],env=env,check=True)
     # Background decode only. Do not instantiate the full game or a GL context in the worker.
     decoder=project/'tools/web_png_decoder.cpp'
-    subprocess.run([sys.executable,str(compiler),'-O2','--use-port=sdl3',str(decoder),'--no-entry',
+    subprocess.run([sys.executable,str(compiler),'-O2','-fwasm-exceptions','--use-port=sdl3',
+        '-I',str(gif),str(decoder),*map(str,objects),'--no-entry',
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sENVIRONMENT=worker','-sFILESYSTEM=0',
         '-sEXPORTED_FUNCTIONS=_malloc,_free','-sEXPORTED_RUNTIME_METHODS=HEAPU8',
         '-sINITIAL_MEMORY=16777216','-sALLOW_MEMORY_GROWTH=1','-sMAXIMUM_MEMORY=33554432',

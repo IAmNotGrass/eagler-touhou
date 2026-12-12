@@ -55,6 +55,35 @@ try{
   await Promise.resolve(); // An expired hint must not start another worker.
   assert.equal(workers.length,1);
   assert.equal(core.th175Png,undefined);
+  // Select an actor with an opening map. Reject a non-local filename, a
+  // truncated strip and a texture whose frame count differs from the hint.
+  const mount=(path,bytes)=>mockFiles.set('/assets/'+pathHash(path),bytes);
+  const encode=s=>new TextEncoder().encode(s);
+  mount('data/event/script/reimu_stage1.nut',encode('stage_woods'));
+  mount('data/sprite/stage_woods/.index',encode('../skip.gif,32\nfirst.gif,32\nsecond.gif,32\n'));
+  const gif=new Uint8Array(35);
+  gif.set(encode('GIF89a'));gif[6]=2;gif[8]=1;
+  for(const n of ['../skip','first','second'])mount('data/sprite/stage_woods/'+n+'.gif',gif);
+  warmPngs(core);
+  const gifCache=core.th175Png;
+  gifCache.ready(key('reimu'));
+  await Promise.resolve();
+  const stageWorker=workers.at(-1);
+  stageWorker.onmessage({data:null}); // In-flight portrait.
+  assert.equal(stageWorker.job.gif,true);
+  assert.equal(stageWorker.job.capacity,2097152);
+  stageWorker.onmessage({data:new Uint8Array(11)});
+  assert.equal(gifCache.ready(parseInt(pathHash('data/sprite/stage_woods/first.gif'),16)),false);
+  const strip=Uint8Array.from({length:16},(_,i)=>i);
+  stageWorker.onmessage({data:strip});
+  const second=parseInt(pathHash('data/sprite/stage_woods/second.gif'),16);
+  assert.ok(gifCache.ready(second));
+  const pixels=new Uint8Array(16);
+  assert.equal(gifCache.take(second,2,1,0,pixels),false);
+  assert.equal(gifCache.take(second,2,2,0,pixels),true);
+  assert.deepEqual(pixels,strip);
+  assert.equal(core.th175PngStats.gifHits,1);
+  timers[1]();
   globalThis.Worker=class {constructor(){throw Error('worker unavailable');}};
   warmPngs(core);
   assert.equal(core.th175Png,undefined);

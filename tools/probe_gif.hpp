@@ -46,11 +46,19 @@ inline Image decode(const std::vector<char> &bytes) {
                 transparent=(block.Bytes[0]&1)?block.Bytes[3]:-1;delay=block.Bytes[1]|(block.Bytes[2]<<8);}
         }
         std::vector<unsigned char> rgba((size_t)width*height*4,0);
+        // Expand the palette once per frame instead of branching on
+        // transparency for each pixel. Keep the RGB of transparent indices.
+        unsigned char colors[256][4];
+        if(palette->ColorCount<1 || palette->ColorCount>256)throw std::runtime_error("invalid GIF palette size");
+        for(int i=0;i<palette->ColorCount;++i){
+            auto color=palette->Colors[i];
+            colors[i][0]=color.Red;colors[i][1]=color.Green;colors[i][2]=color.Blue;
+            colors[i][3]=i==transparent?0:255;
+        }
         for(int y=0;y<desc.Height;++y)for(int x=0;x<desc.Width;++x) {
             int index=saved.RasterBits[(size_t)y*desc.Width+x];
             if(index>=palette->ColorCount)throw std::runtime_error("GIF palette index outside table");
-            GifColorType color=palette->Colors[index];size_t p=((size_t)y*width+x)*4;
-            rgba[p]=color.Red;rgba[p+1]=color.Green;rgba[p+2]=color.Blue;rgba[p+3]=index==transparent?0:255;
+            std::memcpy(rgba.data()+((size_t)y*width+x)*4,colors[index],4);
         }
         result.frames.push_back({std::move(rgba),(int)delay*10});
     }

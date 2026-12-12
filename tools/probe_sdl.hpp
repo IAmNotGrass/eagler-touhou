@@ -40,7 +40,7 @@ public:
         size_t frame_count()const{return frames.empty()?delays.size():frames.size();}
 #ifdef __EMSCRIPTEN__
         std::vector<char> pending_strip;
-        uint32_t pending_png_key=0;
+        uint32_t pending_png_key=0,pending_gif_key=0;
 #endif
         // Live images, for the host's --memstat report.
         static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
@@ -86,6 +86,28 @@ public:
         return result;
     }
     void prepare_strip(Image &target){
+        if(target.pending_gif_key && EM_ASM_INT({
+            const cache=Module['th175Png'];
+            return cache && cache.ready($0>>>0)?1:0;
+        },target.pending_gif_key)){
+            // Width, height and frame count come from the original file.
+            // Only the pixel decode is speculative. Never change the timeline.
+            const int w=target.width,h=target.height*(int)target.frame_count();
+            std::vector<unsigned char> pixels((size_t)w*h*4);
+            if(EM_ASM_INT({
+                return Module['th175Png'].take($0>>>0,$1,$2,$3,HEAPU8)?1:0;
+            },target.pending_gif_key,w,h,pixels.data())){
+                auto surface=SDL_CreateSurfaceFrom(w,h,SDL_PIXELFORMAT_RGBA32,pixels.data(),w*4);
+                if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom GIF"));
+                SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);
+                SDL_DestroySurface(surface);
+                if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface GIF"));
+                if(target.combined)target.strip=texture;
+                else target.frames.push_back(texture);
+                std::vector<char>().swap(target.pending_strip);
+                return;
+            }
+        }
         auto decoded=image(target.pending_strip,true,target.pending_png_key,target.combined);
         if((target.combined && !decoded->strip) || decoded->width!=target.width || decoded->height!=target.height ||
            decoded->frame_count()!=target.frame_count())throw std::runtime_error("decoded image disagrees with metadata");

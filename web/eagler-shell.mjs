@@ -52,7 +52,7 @@ async function importOriginals(){
             for(const row of data.entries){
               const path='/assets/'+row.hash;
               core.FS.writeFile(path,row.bytes,{canOwn:true});
-              assets.set(path,row.bytes);
+              assets.set(parseInt(row.hash,16),row.bytes);
               hashes.push(row.hash);
             }
             worker.postMessage({type:'ack'});
