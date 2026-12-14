@@ -1,0 +1,38 @@
+{
+  "recording": {
+    "role": "kanako",
+    "ending": "kanako",
+    "difficulty": "easy",
+    "frames": 92143,
+    "stages": 7,
+    "knockdowns": 1,
+    "continues": 1,
+    "playback": false,
+    "replay_bytes": 304608
+  },
+  "playback": {
+    "role": "kanako",
+    "ending": "kanako",
+    "difficulty": "easy",
+    "frames": 92143,
+    "stages": 7,
+    "knockdowns": 1,
+    "continues": 1,
+    "playback": true,
+    "replay_bytes": 304608
+  },
+  "audit": {
+    "verified": true,
+    "frames": 92143,
+    "checks": 1535,
+    "mismatches": 0,
+    "missingChecks": 0,
+    "status": "frames 92143\nplayback 92143 92143\nsync 1535 0 0\n",
+    "replaySha256": "1eb7348511d9d8e5b423747fa5346ac027e96e7c832ab44bee19ebdbc84bb780",
+    "recordingSaveSha256": "b5e374acf8ec2df5e0c77e635c621005c5e04d4a1c28e9b1e7e019b1f1cb2a3f",
+    "playbackSaveSha256": "b5e374acf8ec2df5e0c77e635c621005c5e04d4a1c28e9b1e7e019b1f1cb2a3f",
+    "identicalCanonicalFinalSave": true,
+    "observedAt": "2026-11-29T19:10:18.694279+08:00",
+    "checkInterval": 60
+  }
+}

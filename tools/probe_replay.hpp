@@ -111,6 +111,7 @@ inline bool load(const char *path, std::string &error) {
     std::vector<Pad> pads;
     bool info = false, ended = false;
     size_t p = 12;
+    bool saw_sync_chunk = false;
     while (p < d.size()) {
         if (p + 8 > d.size()) { error = "truncated chunk header"; return false; }
         char tag[5] = {}; memcpy(tag, d.data() + p, 4);
@@ -196,9 +197,14 @@ inline bool load(const char *path, std::string &error) {
             if (st.bits.size() != calls) { error = "stream " + name + " shorter than its header"; return false; }
         } else if (t == "VBND") {
             uint32_t ver = r.u32(), count = r.u32(), raw_n = r.u32(), method = r.u32();
-            if (ver != 1 || method != 1 || raw_n != count * 24u) { error = "unsupported VBND chunk"; return false; }
+            if (!info || rp.has_vbnd || ver != 1 || method > 1 || count > (1u << 24) || raw_n != count * 24u) {
+                error = "unsupported VBND chunk"; return false;
+            }
+            // Legacy Windows writers placed VBND before SYNC and stored widths/heights.
+            const bool legacy_extent = !(rp.flags & 0x20) && !saw_sync_chunk;
             std::vector<unsigned char> raw;
-            if (!lz4_block(r.p, (size_t)(r.end - r.p), raw, raw_n)) { error = "damaged VBND chunk"; return false; }
+            if (method == 0) raw.assign(r.p, r.end);
+            if ((method && !lz4_block(r.p, (size_t)(r.end - r.p), raw, raw_n)) || raw.size() != raw_n) { error = "damaged VBND chunk"; return false; }
             uint32_t prev[6] = {};
             rp.vbnd.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
@@ -209,6 +215,7 @@ inline bool load(const char *path, std::string &error) {
                     prev[w] += (uint32_t)unzigzag(z);
                     w6[w] = prev[w];
                 }
+                if (legacy_extent) { w6[3] += w6[2]; w6[5] += w6[4]; }
                 rp.vbnd.push_back({w6[0], w6[1], {(int32_t)w6[2], (int32_t)w6[3], (int32_t)w6[4], (int32_t)w6[5]}});
             }
             rp.has_vbnd = true;
@@ -229,6 +236,7 @@ inline bool load(const char *path, std::string &error) {
                 s.di_results[{dev, method}].push_back({call, hr, std::move(data)});
             }
         } else if (t == "SYNC") {
+            saw_sync_chunk = true;
             rp.sync_interval = r.u32();
             for (uint32_t k = 0, count = r.u32(); k < count && !r.bad; ++k) rp.sync.push_back(r.u32());
         }

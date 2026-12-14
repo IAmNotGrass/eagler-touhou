@@ -22,24 +22,30 @@
 玩家（Windows，不需要 Python，也不需要 Steam 在运行）：
 
 1. 把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，和 `game.exe` 放在一起。
-2. **录制**：用 `th175rec.exe` 代替 `game.exe` 启动，正常游玩。关闭游戏后录像保存在 `replays\th175_<日期>_<时间>.th175r`。游戏运行中每 3,600 帧（约 1 分钟）重写一次录像，游戏崩溃时也能留下到最近一次的内容，文件标记为 partial。
-3. **回放**：把 `.th175r` 拖到 `th175rec.exe` 上，或者 `th175rec.exe 文件.th175r`。游戏按录像运行，到录像最后一帧自动关闭，然后弹窗报告结果。版本或存档不对时直接弹窗拒绝，不启动游戏。
+2. **录制**：用 `th175rec.exe` 代替 `game.exe` 启动，正常游玩。关闭游戏后录像保存在 `replays\th175_<日期>_<时间>.rpy`。游戏运行中每 3,600 帧（约 1 分钟）重写一次录像，游戏崩溃时也能留下到最近一次的内容，文件标记为 partial。
+3. **回放**：把 `.rpy` 或旧版 `.th175r` 拖到 `th175rec.exe` 上，或者 `th175rec.exe 文件.rpy`。游戏按录像运行，到录像最后一帧自动关闭，然后弹窗报告结果。版本或存档不对时直接弹窗拒绝，不启动游戏。
 
 回放期间真实键盘和手柄不操作游戏，关窗口可以随时退出。游戏窗口在前台时，按 P 暂停/继续，按住 Tab 以 `--speed` 的 4 倍播放（最多 16 倍）；`--speed N` 让整段回放以 N 倍速进行。回放使用录像自带的存档副本，玩家自己的存档不会被读写。
 
 开发者选项（`th175rec.exe --help`）：`--trace 目录` 写完整 trace 和日志，`--record 文件`、`--no-record`、`--play 文件`、`--frames N`、`--speed N`、`--input 脚本`、`--pins 十六进制`、`--steam`、`--game-dir`、`--log-dir`、`--batch`（不弹窗）。回放时可以同时 `--record`，把回放重新录一遍，用来检查录制和回放是否互逆。
 
-Linux 下照旧用 `run_recorder.py`，默认同时写 trace 和录像：
+Linux 用 `run_recorder.py`，Windows 用 `run_recorder_windows.py`。两者默认保存小型录像和日志。仅在需要脚本逐条对照时显式加 `--trace` 生成体积很大的 `trace.bin`。可以先录一份 `.rpy`，需要诊断时再用 `--play 文件.rpy --no-record --trace` 重放。
 
 ```bash
 python3 -I tools/build_recorder.py              # --dist 同时打包玩家下载
-python3 -I tools/run_recorder.py human-4         # 玩到关窗：runs/human-4/trace.bin 和 replay.th175r
-python3 -I tools/run_recorder.py human-4-play --play work/oracle/runs/human-4/replay.th175r
+python3 -I tools/run_recorder.py human-4         # 玩到关窗，保存 runs/human-4/replay.rpy
+python3 -I tools/run_recorder.py human-4-play --play work/oracle/runs/human-4/replay.rpy --no-record
 python3 -I tools/run_recorder.py p1 --player     # 和玩家完全一样的命令行，录像在 work/oracle/game/replays/
-python3 -I tools/rectrace.py replay-info work/oracle/runs/human-4/replay.th175r --game-dir ~/.local/share/Steam/steamapps/common/th175
+python3 -I tools/rectrace.py replay-info work/oracle/runs/human-4/replay.rpy --game-dir ~/.local/share/Steam/steamapps/common/th175
 python3 -I tools/rectrace.py replay-from-trace work/oracle/runs/human-3/trace.bin work/oracle/replays/human-3.th175r
 python3 -I tools/rectrace.py replay-input work/oracle/replays/human-3.th175r work/oracle/inputs/human-3-from-replay.txt
 python3 -I tools/rectrace.py replay-diff A.th175r B.th175r
+```
+
+网页选择器接受 `.rpy` 和旧的 `.th175r`。启动本地网页服务后，以下测试先检查版本不符和文件损坏能否被拒绝，再检查正常录像能否准确停在 INFO 指定的帧数。省略 `--complete` 只检查起播和前 600 帧。两种测试都不写完整 trace，也不校验 Windows 原版的 SYNC 哈希。
+
+```bash
+node tools/test_web_replay.mjs --game <游戏目录> --replay <录像.rpy> --complete
 ```
 
 `--no-trace` 只写录像和日志；其他选项见第 21 篇。
@@ -180,7 +186,7 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 | `smoke-rec` → `smoke-play-a`/`-b` | 标题空闲 600 帧，录制时也写 trace | 三份 trace **382,906 条脚本记录一致**；10/10 同步检查通过；回放时重录的录像与原录像内容相同；`replay-from-trace` 由 trace 生成的录像与 DLL 录的逐字节相同（2,198 字节），说明两边的捕获规则和同步哈希一致 |
 | `human-3` → `human-3-play-a`/`-b` | 第 21 篇的真人录像（9,004 帧，有水的关卡）由 trace 转成 8,781 字节录像，回放两次 | 两次回放都与原录像 **12,591,197 条一致**（`compare --until 9003`）；不加 `--until` 时一致到 12,591,198 条，剩下的是录制时关窗中断的第 9,004 帧，回放在这一帧开始时结束。150/150 同步检查通过；液体结果全部送回（3,587 + 629 + 827）；两次重录的录像相同 |
 | `notrace-rec` → `notrace-play-a`/`-b` | story-mash 输入进教程 4,600 帧，**录制时不写 trace** | 两次带 trace 的回放 **3,906,105 条一致**，76/76 个同步哈希与无 trace 的录制一致；与旧录制器的 `mash-sync` trace 也 3,906,105 条一致，说明新增的固定项（光标、DirectInput）和结果流没有改变脚本行为；由回放 trace 转换的录像与无 trace 录制的录像内容相同 |
-| `player-rec` → `player-play` | `--player`：只有 `--batch --frames 900`，真实键盘 | 录像写到 `work/oracle/game/replays/th175_<日期>_<时间>.th175r`（标志 0）；回放 15/15 同步检查通过，回放默认不重录 |
+| `player-rec` → `player-play` | `--player`：只有 `--batch --frames 900`，真实键盘 | 录像写到 `work/oracle/game/replays/th175_<日期>_<时间>.rpy`（标志 0）；回放 15/15 同步检查通过，回放默认不重录 |
 | `desync-test` | `notrace-rec` 去掉第 500 帧的 Z | 日志报告第 480–539 帧开始不同步，启动器提示"went out of sync at frame 480"。之后有的区间又碰巧相同，所以只以第一处为准 |
 | `refuse-*` | 损坏的文件；`data.cga` 哈希不同；内嵌存档被改；只有存档哈希且与本地不同 | 都在启动游戏前拒绝，并给出原因 |
 
@@ -202,6 +208,14 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 - **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；目前只在这一台机器上验证过。
 - **回放控制。** 有暂停和快进（上面），没有跳转：回放只能从头往后看。
 - 文字输入（keybuffer、IME）的结果流已经录，但实际流程里还没有遇到调用，未实测。
-- **跨机器回放要用 `.th175r`。** 文本输入脚本（`rectrace.py input`）没有机器状态流，回放时用的是本机的真实结果：显示器尺寸不是 3120×2080 的电脑上，第 0 帧的 `_system_get_systemmetrics` 就会与这里录的 trace 不同。`.th175r` 送回录制时的值。
+- **跨机器回放要用 `.rpy` 或 `.th175r`。** 文本输入脚本（`rectrace.py input`）没有机器状态流，回放时用的是本机的真实结果：显示器尺寸不是 3120×2080 的电脑上，第 0 帧的 `_system_get_systemmetrics` 就会与这里录的 trace 不同。`.th175r` 送回录制时的值。
 - 格式 1 的录像（2026-11-29 之前录的）没有实体边界，回放仍依赖进程的堆内容；同步哈希会报告分开的位置。
 
+
+## Windows 录像兼容（2026-12-12）
+
+新录制默认 `.rpy`，批量运行默认不写 trace，显式 `--trace` 才写逐调用诊断。`.rpy` 保存必要初始状态、输入与同步数据，不能将其等同于 trace。DirectInput、P/Tab 回放控制、哈希缓存与 render-sync 沿用主分支。
+
+历史 Windows 与主分支的 VBND 都使用格式 2、编码版本 1。旧 Windows 版在差分前把右、下改成宽、高，且块位于 SYNC 之前。主分支存绝对右、下，块位于 SYNC 之后。读取器据原写入顺序兼容两类文件。新录制器版本 5 用 INFO 标志 0x20 明确标识绝对边界。Windows 原版回放、Python 和宿主读取器都能读取未压缩（方法 0）和 LZ4（方法 1）两种数据。
+
+用本次构建的录制器在独立 Windows 原版副本回放，未写 trace。灵梦 Hard 第一关（版本 5）8,821 帧、147 个同步检查全部通过，恢复 1,214 个实体边界。仓库中的旧尤魔样本 `share/autoplay-stop-20261130/models/toutetu/checkpoints/phase2-prefix.rpy`（版本 4）12,790 帧、213 个同步检查全部通过，恢复 6,988 个实体边界。两份都是分段录像。

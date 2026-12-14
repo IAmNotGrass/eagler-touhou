@@ -21,13 +21,15 @@ python3 -I tools/build_web_probe.py --assets none --work work/web-standalone
 python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 ```
 
-打开 <http://127.0.0.1:8176/>，选择 `game.exe`、`data.cga`、`data.cgb`，点"打开标题"。可选：播放录像 mod 录的 `.th175r`，导入录制器生成的原版着色器 `th175-shaders.json`。存档写入浏览器的 IndexedDB。
+打开 <http://127.0.0.1:8176/>，选择 `game.exe`、`data.cga`、`data.cgb`，点"打开标题"。可选：播放录像 mod 录的 `.rpy` 或 `.th175r`，导入录制器生成的原版着色器 `th175-shaders.json`。存档写入浏览器的 IndexedDB。
+
+触屏设备进入游戏后会显示摇杆和四个按键。A 擦弹或确认，B 攻击或返回，按住 C 吸水，D 跳跃。横屏时控件在画面两侧，竖屏时在画面下方。点“收起按键”可切回键盘，点“触屏按键”可重新打开。回放时隐藏控件。
 
 eagler-touhou 启动器里的版本是 `th175.html`（`web/eagler-shell.mjs`），构建见[开发与构建](docs/DEVELOPMENT.md)。
 
 ## 录像 mod
 
-录制器同时是给玩家用的录像 mod：把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，运行就录制，把 `.th175r` 拖到 exe 上就回放，不需要 Python 和 Steam 客户端。录像带游戏版本、起始存档和同步哈希，2 分 30 秒约 9 KB；回放可暂停、加速。移植版宿主和网页都能直接播放同一份录像（[第 25 篇](notes/25-replay-mod.md)）。
+录制器同时是给玩家用的录像 mod：把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，运行就录制，把 `.rpy` 或旧版 `.th175r` 拖到 exe 上就回放，不需要 Python 和 Steam 客户端。录像带游戏版本、起始存档和同步哈希，2 分 30 秒约 9 KB；回放可暂停、加速。移植版宿主和网页都能直接播放同一份录像（[第 25 篇](notes/25-replay-mod.md)）。
 
 ```bash
 python3 -I tools/build_recorder.py --dist
@@ -37,7 +39,7 @@ python3 -I tools/build_recorder.py --dist
 
 ```bash
 python3 -I tools/run_entry_probe.py --title
-python3 -I tools/run_entry_probe.py --play 录像.th175r
+python3 -I tools/run_entry_probe.py --play 录像.rpy
 ```
 
 需要 32 位工具链和 `work/vendor` 下的 SDL3、Squirrel 3.1、FreeType 2.10.4、GIFLIB（[开发与构建](docs/DEVELOPMENT.md)）。所有写入在 `work/`，不碰 Steam 安装目录里的存档。

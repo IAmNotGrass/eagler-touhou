@@ -4,8 +4,8 @@
 The game runs from an isolated directory (work/oracle/game) whose game.exe,
 data.cga, data.cgb and steam_api.dll are symlinks to the Steam install. Every
 run starts from the same save.dat/system.dat fixture, so the Steam copies are
-never written. Results go to work/oracle/runs/<label>/: trace.bin (unless
---no-trace), replay.th175r (unless --no-record), logs and status.txt.
+never written. Results go to work/oracle/runs/<label>/: trace.bin (only with
+--trace), replay.rpy (unless --no-record), logs and status.txt.
 
 The launcher gets the same command line a Windows player would use
 (notes/25-replay-mod.md); --player runs it with no developer options at all,
@@ -68,9 +68,12 @@ def main():
     ap.add_argument('--saves', type=Path, help='start from the save.dat/system.dat in this folder instead of work/oracle/fixture '
                     '(e.g. the saves/ of a host recording, run_entry_probe.py --record)')
     ap.add_argument('--timeout', type=int, default=7200, help='seconds before the run is killed')
-    ap.add_argument('--play', type=Path, help='play back a .th175r replay')
-    ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
-    ap.add_argument('--no-trace', action='store_true', help='do not write trace.bin (player mode, logs still in the run folder)')
+    ap.add_argument('--play', type=Path, help='play back a .rpy or .th175r replay')
+    ap.add_argument('--no-record', action='store_true', help='do not write replay.rpy')
+    trace_options=ap.add_mutually_exclusive_group()
+    trace_options.add_argument('--trace', dest='no_trace', action='store_false', help='also write the full script trace')
+    trace_options.add_argument('--no-trace', action='store_true', help='write the small replay and logs (default)')
+    ap.set_defaults(no_trace=True)
     ap.add_argument('--player', action='store_true',
                     help='launch exactly as a player would (only --batch and --play/--frames): replays go to game/replays')
     ap.add_argument('--pins', help='determinism pins for a recording, hex (default bf: everything but nodinput; input scripts add nodinput unless --pins is given)')
@@ -163,7 +166,7 @@ def main():
         if args.no_record:
             opts.append('--no-record')
         else:
-            opts += ['--record', winpath(run_dir / 'replay.th175r')]
+            opts += ['--record', winpath(run_dir / 'replay.rpy')]
         if args.input:
             shutil.copy2(args.input, run_dir / 'input.txt')
             opts += ['--input', winpath(run_dir / 'input.txt')]
@@ -213,7 +216,7 @@ def main():
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    for name in ('trace.bin', 'replay.th175r'):
+    for name in ('trace.bin', 'replay.rpy'):
         f = run_dir / name
         if f.exists():
             print(f'{name} {f.stat().st_size} bytes')

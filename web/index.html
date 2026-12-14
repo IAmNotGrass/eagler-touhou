@@ -1,17 +1,34 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>東方剛欲異聞 · Web 原型</title>
 <link rel="icon" href="data:,">
 <style>
 :root{color-scheme:dark;font:16px/1.5 system-ui,sans-serif;background:#171414;color:#eee}body{margin:0;min-height:100vh;display:grid;place-items:center}main{width:min(1280px,100%)}header{padding:12px 18px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:18px;margin:0}button{font:inherit;color:#fff;background:#7f291f;border:1px solid #c4694e;border-radius:6px;padding:8px 16px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}#import{padding:0 18px 12px;font-size:14px;color:#cebcb6}#packages{font:inherit;max-width:100%}#import p{margin:4px 0}canvas{display:block;width:100%!important;height:auto!important;aspect-ratio:16/9;background:#000;outline:none}#status{font-size:14px;color:#cebcb6}footer{padding:10px 18px;font-size:13px;color:#baa9a3}
 </style>
+<link rel="stylesheet" href="./touch-pad.css">
 <main>
 <header><h1>東方剛欲異聞 · Web 原型</h1><button id="start">打开标题</button><span id="status" role="status">使用本机准备的游戏资源</span></header>
-<section id="import"><label for="packages">导入原版文件：</label> <input id="packages" type="file" multiple accept=".exe,.cga,.cgb"><p>选择 game.exe、data.cga、data.cgb。文件在本机浏览器内读取。</p><label for="replay">播放录像（可选）：</label> <input id="replay" type="file" accept=".th175r"><p>录像 mod 录的 .th175r，只在录制时的同一版游戏上播放；不选就进入标题。</p><label for="shaders">原版着色器（可选）：</label> <input id="shaders" type="file" accept=".json"><p>录制器为这份游戏生成的 th175-shaders.json（tools/dxvk_shaders.py）。选了画面与原版逐帧相同；不选由页面自己翻译着色器。</p></section>
-<canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="游戏画面"></canvas>
-<footer>点击画面后使用游戏按键。</footer>
+<section id="import"><label for="packages">导入原版文件：</label> <input id="packages" type="file" multiple accept=".exe,.cga,.cgb"><p>选择 game.exe、data.cga、data.cgb。文件在本机浏览器内读取。</p><label for="replay">播放录像（可选）：</label> <input id="replay" type="file" accept=".rpy,.th175r"><p>支持 .rpy 和旧版 .th175r。请选择与录像版本一致的原版文件。留空可直接进入标题。</p><label for="shaders">原版着色器（可选）：</label> <input id="shaders" type="file" accept=".json"><p>录制器为这份游戏生成的 th175-shaders.json（tools/dxvk_shaders.py）。选了画面与原版逐帧相同；不选由页面自己翻译着色器。</p></section>
+<div id="stage">
+  <canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="游戏画面"></canvas>
+  <div id="touch-pad" hidden aria-label="触屏操作" role="group">
+    <div id="stick" aria-label="八方向摇杆" role="group"><span></span></div>
+    <div id="actions">
+      <button data-action="1" aria-label="A 擦弹或确认"><b>A</b>擦弹</button>
+      <button data-action="2" aria-label="B 攻击或返回"><b>B</b>攻击</button>
+      <button data-action="4" aria-label="C 吸水"><b>C</b>吸水</button>
+      <button data-action="8" aria-label="D 跳跃"><b>D</b>跳跃</button>
+    </div>
+    <button id="pause" data-action="16" aria-label="暂停或返回">Ⅱ</button>
+    <button id="hide-pad">收起按键</button>
+  </div>
+</div>
+<footer><button id="show-pad" hidden aria-controls="touch-pad">触屏按键</button>
+  <span class="keyboard-help">点击画面后使用游戏按键。</span>
+  <span class="pad-help">A 确认 · B 返回 · 按住 C 吸水</span>
+</footer>
 </main>
 <script type="module" src="./shell.mjs"></script>
 </html>

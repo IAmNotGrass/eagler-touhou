@@ -92,7 +92,17 @@ class ProbeGL {
         const GLenum caps[5]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE,GL_FRAMEBUFFER_SRGB};
 #endif
         GLboolean enabled[sizeof(caps)/sizeof(*caps)];
-        State(ProbeGL &gl):g(gl) {
+        // A standalone draw can be called between two raw GL operations.
+        // Only that caller needs the six synchronous blend queries. Canvas
+        // batches hand control to SDL, which sets its own blend state.
+        bool restore_blend;
+        GLint blend[6];
+        State(ProbeGL &gl,bool standalone=false):g(gl),restore_blend(standalone) {
+            if(restore_blend){
+                const GLenum names[6]={GL_BLEND_SRC_RGB,GL_BLEND_DST_RGB,GL_BLEND_SRC_ALPHA,
+                    GL_BLEND_DST_ALPHA,GL_BLEND_EQUATION_RGB,GL_BLEND_EQUATION_ALPHA};
+                for(int i=0;i<6;++i)g.GetIntegerv(names[i],&blend[i]);
+            }
             g.GetIntegerv(GL_CURRENT_PROGRAM,&program);g.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);g.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
             g.GetIntegerv(GL_VIEWPORT,viewport);g.GetIntegerv(GL_VERTEX_ARRAY_BINDING,&vao);g.GetIntegerv(GL_ARRAY_BUFFER_BINDING,&array);
             g.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);g.GetIntegerv(GL_ACTIVE_TEXTURE,&active);
@@ -109,6 +119,10 @@ class ProbeGL {
             for(size_t i=0;i<sizeof(caps)/sizeof(*caps);++i)enabled[i]=g.IsEnabled(caps[i]);
         }
         ~State() {
+            if(restore_blend){
+                g.BlendFuncSeparate(blend[0],blend[1],blend[2],blend[3]);
+                g.BlendEquationSeparate(blend[4],blend[5]);
+            }
             g.UseProgram(program);g.BindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);g.BindFramebuffer(GL_READ_FRAMEBUFFER,read);g.Viewport(viewport[0],viewport[1],viewport[2],viewport[3]);
             g.BindVertexArray(vao);g.BindBuffer(GL_ARRAY_BUFFER,array);g.BindBuffer(GL_PIXEL_PACK_BUFFER,packbuffer);g.PixelStorei(GL_PACK_ALIGNMENT,1);g.PixelStorei(GL_PACK_ROW_LENGTH,0);g.PixelStorei(GL_PACK_SKIP_ROWS,0);g.PixelStorei(GL_PACK_SKIP_PIXELS,0);
             g.BindBufferBase(GL_UNIFORM_BUFFER,0,uniformslot);g.BindBuffer(GL_UNIFORM_BUFFER,uniformbuffer);
@@ -243,7 +257,7 @@ public:
             target_=target;
         }
     public:
-        DrawBatch(ProbeGL &gl,SDL_Texture *target):gl_(gl),state_(gl.prepare_draw_batch(target)),has_window_target_(!target) {
+        DrawBatch(ProbeGL &gl,SDL_Texture *target,bool standalone=false):gl_(gl),state_(gl.prepare_draw_batch(target),standalone),has_window_target_(!target) {
             select_target(target);
         }
         DrawBatch(const DrawBatch&)=delete;
@@ -670,7 +684,7 @@ private:
         if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
         if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
         std::unique_ptr<DrawBatch> single;
-        if(!batch){single.reset(new DrawBatch(*this,target));batch=single.get();}
+        if(!batch){single.reset(new DrawBatch(*this,target,true));batch=single.get();}
         if(&batch->gl_!=this)throw std::runtime_error("canvas batch belongs to a different renderer");
         batch->select_target(target);
         std::vector<GLuint> inputs;bool mipmapped[4]={};
