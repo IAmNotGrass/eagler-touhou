@@ -2,13 +2,14 @@
 // The page's replay picker (web/shell.mjs, notes/30): a replay of another game version is
 // refused before anything loads and the pickers stay usable; a damaged one is reported
 // from the host's REPLAY_ERROR; a sound one plays, with its progress in the status line.
-// Full playback against the desktop host is run_web_oracle.mjs --play.
+// --complete checks the final frame. For a desktop trace comparison use run_web_oracle.mjs --play.
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 
 const {values: options} = parseArgs({options: {
+  complete: {type: 'boolean', default: false},
   url: {type: 'string', default: 'http://127.0.0.1:8176/'}, game: {type: 'string'}, replay: {type: 'string'},
   playwright: {type: 'string'}, browser: {type: 'string'}, work: {type: 'string', default: 'work/web-replay-tests'},
 }});
@@ -27,6 +28,7 @@ const chunk = tag => {
   }
   throw Error(`replay has no ${tag} chunk`);
 };
+const frames = original.readUInt32LE(chunk('INFO') + 16);
 const game = chunk('GAME');
 let cga = -1;
 for (let i = 0, p = game + 12; i < original.readUInt32LE(game + 8); i++) {
@@ -53,6 +55,8 @@ async function open(replay) {
   await context.route('**/*', route => new URL(route.request().url()).origin === site.origin ? route.continue() : route.abort());
   const page = await context.newPage();
   await page.goto(site.href);
+  const suffixes = (await page.locator('#replay').getAttribute('accept') ?? '').split(',').map(x => x.trim());
+  if (!suffixes.includes('.rpy') || !suffixes.includes('.th175r')) throw Error('Missing replay picker format');
   await page.locator('#packages').setInputFiles(['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
   await page.locator('#replay').setInputFiles(replay);
   return {context, page, label: await page.locator('#start').textContent()};
@@ -81,10 +85,20 @@ try {
   {
     const {context, page} = await open(resolve(options.replay));
     await page.locator('#start').click();
-    await page.waitForFunction(() => window.th175Module?.th175Status?.frames >= 600 || /^(启动失败|运行停止)/.test(document.querySelector('#status').textContent), undefined, {timeout: 240000});
-    await page.waitForTimeout(500);
+    // Completion checks playback length, not the native recorder's SYNC hashes.
+    await page.waitForFunction(complete => {
+      const state = window.th175Module?.th175Status;
+      return (!complete && state?.frames >= 600) || state?.phase === 'stopped' ||
+        state?.phase === 'failed' || /^(启动失败|运行停止)/.test(document.querySelector('#status').textContent);
+    }, options.complete, {timeout: 240000 + (options.complete ? Math.ceil(frames * 1000 / 20) : 0)});
+    await page.waitForFunction(() => window.th175Module?.th175Status?.phase !== 'stopped' ||
+      /^录像播放完毕/.test(document.querySelector('#status').textContent), undefined, {timeout: 5000});
     results.plays = {status: await status(page), state: await page.evaluate(() => window.th175Module?.th175Status ?? null)};
-    if (results.plays.state?.phase !== 'running' || !/^正在播放录像 \d+ \/ \d+ 帧$/.test(results.plays.status)) throw Error('replay did not play: ' + JSON.stringify(results.plays));
+    const {state, status: label} = results.plays;
+    if (await page.locator('#touch-pad, #show-pad').evaluateAll(els=>els.some(el=>!el.hidden))) throw Error('Live controls visible in replay mode');
+    const finished = state?.phase === 'stopped' && state.frames === frames && label === `录像播放完毕（${frames} 帧）`;
+    const running = state?.phase === 'running' && state.frames >= 600 && /^正在播放录像 \d+ \/ \d+ 帧$/.test(label);
+    if (!finished && (options.complete || !running)) throw Error('replay did not play: ' + JSON.stringify(results.plays));
     await page.locator('canvas').screenshot({path: resolve(work, 'playing.png')});
     await page.screenshot({path: resolve(work, 'playing-page.png')});
     await context.close();

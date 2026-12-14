@@ -1,0 +1,3 @@
+frames 83182
+playback 83182 83182
+sync 1386 0 0

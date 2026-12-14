@@ -237,6 +237,28 @@ game.exe 的 `AVS::GameLoop`（构造 00417b80，`Run` 00418630）开两个线�
   - 依赖源码在仓库外时，网页构建给源码命名会出错。
 - **适配表**：在那边的 `ports/th175/ADAPTATION.md`。BUILD-01～06 已验证，记录在 `archive/th175-integration-20261211/`。另有 5 项共享检查没过：触摸映射、手柄接口、画面呈现、即时音效（见 PLAN 的 G）。
 
+## 启动器触摸输入（2026-12-12）
+
+`web/launcher-input.mjs` 按[启动器输入协议](https://github.com/Ritosa2333/eagler-touhou/blob/72b298e673926eab9b14f0e10001e828ac5d1034/launcher/docs/GAME_ADAPTER_CONTRACT.md)处理快照和触点，经 `web/eagler-shell.mjs` 送到 SDL 的键盘输入路径。按键位图参考 [th075 的产品声明](https://github.com/Ritosa2333/eagler-touhou/blob/72b298e673926eab9b14f0e10001e828ac5d1034/common/contracts/product-catalog.mjs#L371-L382)和[运行时](https://github.com/Ritosa2333/eagler-touhou/blob/72b298e673926eab9b14f0e10001e828ac5d1034/ports/th075/web/sdl-runtime/shell.mjs#L72-L94)。
+
+在启动器登记 th175 时使用 `inputProfile: "fighting"` 和 `touchMovementModes: ["joystick","joystick-free"]`。按下和松开都发送完整的 `actionButtons` 位图，多个键的值按位或。值为零表示全部松开。D 用 th175 的上方向和 Z 实现跳跃快捷键。配置与适配表在启动器仓库，本仓库只提供接收端及独立页面。
+
+| 操作 | 游戏输入 |
+| --- | --- |
+| 摇杆、单指拖动 | 八方向，摇杆径向死区 20%。直接拖动优先，松手恢复摇杆，灵敏度 100～300 只影响拖动距离 |
+| A / fire，位值 1 | Z，确认或擦弹 |
+| B / focus，位值 2 | X，攻击或返回 |
+| C / bomb，位值 4 | C，按住吸水，松开释放 |
+| D / function，位值 8 | ↑ + Z，跳跃 |
+| 单指轻点、第二指按住 | 轻点确认，第二指按住 C |
+| 退出按钮的 escapeSerial | Esc |
+
+快照可放在消息顶层或 `controls` 下。只有省略位图时才按旧协议把慢速、射击和炸弹分别映射到 Z、X 和短按 C。同源启动器可通过 `__eaglerDirectInputBridge` 同步投递无需应答的输入，普通消息沿用 `postMessage`。
+
+转发键盘和触摸分别记录按住的键，最后一个来源松开才发送抬键。取消触摸保留转发键盘，失焦、页面隐藏和退出清空全部输入。相同的炸弹和退出序号不重复触发。从浏览器前进后退缓存返回时恢复游戏帧循环。
+
+本地用 `node --test tools/test_launcher_input.mjs` 验证状态转换。`tools/test_web_eagler.mjs` 在 Chrome 模拟同源启动器，加载本机原版文件，检查方向键交接、拖动、确认、30 次按下和松开对应的 60 个键盘事件、页面暂停与恢复、存档限制及退出。事件数只验证传输层。独立网页的 `tools/test_web_touch.mjs` 在 Chromium 模拟横竖屏、三指斜移加攻击和吸水、取消操作与进入选人。真机和外部启动器的控件布局仍待验收。
+
 ## 下一步
 
-1. 适配表里没过的共享检查（PLAN 的 G）：先定触摸层怎么对应 th175 的操作。
+1. 在真实启动器上确认触摸层的按住与切换模式、双指操作和切后台恢复，再复测适配表的共享检查（PLAN 的 G）。

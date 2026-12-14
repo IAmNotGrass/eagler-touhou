@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record launcher-gate samples (notes/30): for each planned sample, run the gate agent on
 the host to get a key script and starting saves, then run that script on the original under
-the recorder, which writes the original replay (.th175r). Nothing is compared: the samples
+the recorder, which writes the original replay (.rpy). Nothing is compared: the samples
 stay unseen until the acceptance run. Writes work/gate/samples/<name>/ and registry.json.
 
   gate_record.py [--only NAME,...] [--test NAME CHAR DIFFICULTY MODE STAGE FRAMES]
@@ -32,7 +32,9 @@ def sha256(p):
 
 def record(name, char, difficulty, mode, stage, frames, seed, base='samples'):
     out = GATE / base / name
-    if (out / f'{name}.th175r').exists():
+    # Keep registered samples at their original path, including older .th175r files.
+    dest = out / f'{name}.rpy'
+    if dest.exists() or (out / f'{name}.th175r').exists():
         return json.loads((out / 'sample.json').read_text())
     if out.exists():
         shutil.rmtree(out)
@@ -57,11 +59,10 @@ def record(name, char, difficulty, mode, stage, frames, seed, base='samples'):
                         '--frames', str(frames), '--timeout', '3600'], stdout=log, stderr=subprocess.STDOUT)
     log.close()
     run = ROOT / 'work/oracle/runs' / label
-    replay = run / 'replay.th175r'
+    replay = run / 'replay.rpy'
     if r.returncode != 0 or not replay.exists():
         raise RuntimeError(f'{name}: original recording failed (see {out / "original.log"})')
     status = (run / 'status.txt').read_text(errors='replace') if (run / 'status.txt').exists() else ''
-    dest = out / f'{name}.th175r'
     shutil.copy2(replay, dest)
     sample = {'name': name, 'file': str(dest.relative_to(ROOT)), 'sha256': sha256(dest), 'bytes': dest.stat().st_size,
               'frames': frames, 'covers': {'character': char, 'difficulty': difficulty, 'mode': mode},

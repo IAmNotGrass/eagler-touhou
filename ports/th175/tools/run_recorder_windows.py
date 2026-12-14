@@ -87,11 +87,11 @@ def main():
     ap.add_argument('--frames', type=int, default=0,
                     help='stop when frame N starts (0 = the replay length, or until the window is closed)')
     ap.add_argument('--input', type=Path, help='synthetic key script (tools/rectrace.py input)')
-    ap.add_argument('--no-record', action='store_true', help='do not write replay.th175r')
+    ap.add_argument('--no-record', action='store_true', help='do not write replay.rpy')
     trace_options = ap.add_mutually_exclusive_group()
     trace_options.add_argument('--trace', action='store_true', help='also write the full trace.bin')
     trace_options.add_argument('--no-trace', dest='trace', action='store_false', help='write only the replay and logs')
-    ap.set_defaults(trace=True)
+    ap.set_defaults(trace=False)
     ap.add_argument('--pins', help='determinism pins for a recording, hex (default bf: everything but nodinput; input scripts add nodinput unless --pins is given)')
     ap.add_argument('--steam', action='store_true', help='keep steam_api.avs (needs a running Steam client)')
     ap.add_argument('--liquid-diagnostic-from', type=int, metavar='FRAME', help='sample the original liquid state from this frame')
@@ -139,7 +139,7 @@ def main():
     if args.no_record:
         opts.append('--no-record')
     else:
-        opts += ['--record', str((run_dir / 'replay.th175r').resolve())]
+        opts += ['--record', str((run_dir / 'replay.rpy').resolve())]
     if args.input:
         shutil.copy2(args.input, run_dir / 'input.txt')
         opts += ['--input', str((run_dir / 'input.txt').resolve())]
@@ -180,7 +180,7 @@ def main():
         if p.exists():
             print(f'--- {name}')
             print(p.read_text(errors='replace')[-3000:])
-    for name in ('trace.bin', 'replay.th175r', 'liquid-state.bin', 'vspace-memory.bin'):
+    for name in ('trace.bin', 'replay.rpy', 'liquid-state.bin', 'vspace-memory.bin'):
         f = run_dir / name
         if f.exists():
             print(f'{name} {f.stat().st_size} bytes')

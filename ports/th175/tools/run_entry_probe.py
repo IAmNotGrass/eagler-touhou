@@ -9,7 +9,6 @@ prototype until the window is closed. Gameplay remains in progress; the browser 
 import argparse
 import time
 import atexit
-import fcntl
 import shutil
 import tempfile
 import hashlib
@@ -41,6 +40,7 @@ def squirrel_as_original(vendor):
 
 
 def build(vendor, work, source, sdl_root=None, giflib=None, freetype=None):
+    import fcntl
     squirrel_as_original(vendor)
     includes = vendor / 'include'
     units = sorted((vendor / 'squirrel').glob('*.cpp')) + [source.with_name('probe_squtil.cpp')]
@@ -144,6 +144,7 @@ def replay_version_problem(replay,game_dir,work):
 
 
 def main():
+    import fcntl
     project = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--extract', type=Path, default=project / 'work/extract')
@@ -180,7 +181,7 @@ def main():
     parser.add_argument('--record-input',type=Path,help='write the keys the game read as a key script ("<frame> <key> <hold>", tools/run_recorder.py --input format)')
     parser.add_argument('--autoplay',type=Path,help='a Squirrel agent whose frame(n) returns the keys to hold (AUTOPLAY.md); replaces the keyboard')
     parser.add_argument('--play',type=Path,metavar='REPLAY',
-        help="play a replay of the original (.th175r from the replay mod, notes/25) as th175rec.exe does: its keys, "
+        help="play a replay of the original (.rpy or .th175r from the replay mod, notes/25) as th175rec.exe does: its keys, "
              "controllers, recorded results, starting saves and vspace bounds; the game version must match the replay's")
     parser.add_argument('--batch',action='store_true',help='with --play: no window pacing, the window stays hidden')
     parser.add_argument('--no-dxvk-shaders',action='store_true',

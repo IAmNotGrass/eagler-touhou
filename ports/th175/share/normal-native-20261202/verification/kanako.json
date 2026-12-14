@@ -1,0 +1,34 @@
+{
+  "role": "kanako",
+  "difficulty": "normal",
+  "stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "ending": "kanako",
+  "frames": 81819,
+  "checks": 1363,
+  "knockdowns": 0,
+  "continues": 0,
+  "replay": "replays/kanako-normal-windows-live.rpy",
+  "replayBytes": 350786,
+  "replaySha256": "d9af7875a8a37912ec91a1bfcf3c56f859a5f0e604665c93e5781d6e0343683f",
+  "audit": {
+    "verified": true,
+    "frames": 81819,
+    "checks": 1363,
+    "replaySha256": "d9af7875a8a37912ec91a1bfcf3c56f859a5f0e604665c93e5781d6e0343683f",
+    "identicalCanonicalFinalSave": true,
+    "error": null,
+    "statusSha256": "24655272e12ff69614c6f8cc9aaf3184320e9a5d8bfb3e3eb110846103a90b1b",
+    "recordingSaveSha256": "1e2d5bd3f1d0c9ae950f2b8f9daffbfee434b936e288ce140bd72e3a11f1ae93",
+    "playbackSaveSha256": "1e2d5bd3f1d0c9ae950f2b8f9daffbfee434b936e288ce140bd72e3a11f1ae93",
+    "auditRunId": "a3-final-2a47f3-v"
+  },
+  "verification": "Ordered complete story, new ending/save score evidence, independent full Windows playback; sync hashes every 60 frames, not a full script trace"
+}

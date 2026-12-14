@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The launcher runtime (web/th175.html, web/eagler-shell.mjs) driven as eagler-touhou drives
 // it (protocol eagler-touhou/1): a same-origin parent page hands over game.exe, data.cga and
-// data.cgb as original-file resources, launches, forwards keys while it owns the focus, reads
+// data.cgb as original-file resources, launches, forwards touch and keyboard input, reads
 // and writes saves, and exits. Checks the order ready → configure → launch → first-frame, that
 // forwarded keys reach the game (title → story mode), that a wrong-epoch command is ignored
 // and a bad save path refused, and that exit saves and reports.
@@ -60,26 +60,82 @@ try {
   results.wrongEpoch = await send('list', {}, 8);
   results.badPath = await send('read', {path: '../game.exe'});
   await page.locator('#files').setInputFiles(['game.exe', 'data.cga', 'data.cgb'].map(name => resolve(options.game, name)));
-  results.configure = await send('configure', {music: 'ogg', resources: await page.evaluate(() => window.offer())});
+  results.configure = await send('configure', {music: 'ogg', options: {touchEnabled:true}, resources: await page.evaluate(() => window.offer())});
   const launchStarted = Date.now();
   results.launch = await send('launch');
   results.launchSeconds = (Date.now() - launchStarted) / 1000;
   await waitEvent('first-frame', 120000);
   results.order = await events();
 
-  // Through the title with forwarded keys only: Z on PUSH START, then Z on the menu.
+  // Through the title with the touch equivalent of Z, then the forwarded keyboard.
   const status = () => page.evaluate(() => document.querySelector('#runtime').contentWindow.th175Module.th175Status);
   // The opening plays until about frame 1,800 (as test_web_probe.mjs waits).
   await page.waitForFunction(() => document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames >= 1800, undefined, {timeout: 240000});
   const titleFrames = (await status()).frames;
+  // Releasing the host keyboard must not release a key still held by touch.
+  await page.evaluate(() => {
+    const child = document.querySelector('#runtime').contentWindow;
+    window.touchEvents = [];
+    for (const event of ['keydown', 'keyup']) child.addEventListener(event, e => touchEvents.push([event, e.code]));
+  });
+  const neutral = {fireEnabled:false,focusEnabled:false,bombSerial:0,escapeSerial:0,joystickX:0,joystickY:0,touchSensitivity:150};
+  await send('keyboard', {code:'ArrowRight',down:true});
+  await send('touch-controls', {...neutral,joystickX:32767});
+  await send('keyboard-clear');
+  await send('touch-cancel');
+  await send('direct-touch', {type:'down',id:-7,x:.4,y:.5});
+  await send('direct-touch', {type:'move',id:-7,x:.3,y:.5});
+  await send('direct-touch', {type:'up',id:-7,x:.3,y:.5});
+  await send('touch-controls', {...neutral,joystickX:32767});
+  // Move focus to the parent as the launcher does. A synthetic blur leaves
+  // document.activeElement on the canvas and prevents a real focus event.
+  await page.locator('#files').focus();
+  results.touchEvents = await page.evaluate(() => window.touchEvents);
+  const expected = ['ArrowRight','ArrowLeft','ArrowRight'].flatMap(code => [['keydown',code],['keyup',code]]);
+  if (JSON.stringify(results.touchEvents)!==JSON.stringify(expected)) throw Error('Touch key transitions: '+JSON.stringify(results.touchEvents));
+  results.bridge = await page.evaluate(async () => {
+    const child = document.querySelector('#runtime').contentWindow;
+    const bridge = child.__eaglerDirectInputBridge;
+    if (bridge?.schema !== 'eagler-touhou/direct-input/1' || bridge.origin !== location.origin) throw Error('Missing direct input bridge');
+    const base = {protocol:'eagler-touhou/1',game:'th175',epoch:7,command:'touch-controls'};
+    const at = window.touchEvents.length;
+    for (const other of [{epoch:8},{game:'th075'},{request:'r1'},{command:'exit'}]) {
+      if (bridge.submit({...base,actionButtons:4,...other}) !== false) throw Error('Invalid bridge submission accepted');
+    }
+    for(let i=0;i<30;++i)for(const actionButtons of [4,0]){
+      if(bridge.submit({...base,controls:{actionButtons}})!==true)throw Error('Input was not consumed');
+      await new Promise(done=>setTimeout(done,24));
+    }
+    const events=window.touchEvents.slice(at);
+    if(events.length!==60||events.some(([type,code],i)=>code!=='KeyC'||type!==(i%2?'keyup':'keydown')))throw Error('Missed C edges');
+    bridge.submit({...base,actionButtons:4});
+    child.dispatchEvent(new child.PageTransitionEvent('pagehide',{persisted:true}));
+    const frame=()=>child.th175Module.th175Status.frames;
+    const paused=frame();
+    await new Promise(done=>setTimeout(done,250));
+    if(frame()!==paused||window.touchEvents.at(-1).join()!=='keyup,KeyC')throw Error('pagehide did not release and pause');
+    child.dispatchEvent(new child.PageTransitionEvent('pageshow',{persisted:true}));
+    return {edges:events.length,paused};
+  });
+  await page.waitForFunction(f=>document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames > f+2,results.bridge.paused,{timeout:10000});
+  // Exercise the real iframe focus transition again before confirming.
+  await page.locator('#files').focus();
   for (let i = 0; i < 3 && (await status()).scene === 'title'; i++) {
     const before = (await status()).frames;
-    await send('keyboard', {code: 'KeyZ', down: true, launcherOwnsFocus: true});
-    await page.waitForTimeout(90);
-    await send('keyboard', {code: 'KeyZ', down: false, launcherOwnsFocus: true});
+    const confirm = down => i === 0 ? send('touch-controls', {...neutral,actionButtons:down?1:0}) :
+      send('keyboard', {code: 'KeyZ', down, launcherOwnsFocus: true});
+    await confirm(true);
+    const pressed = (await status()).frames;
+    await page.waitForFunction(pressed => document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames >= pressed + 5, pressed, {timeout: 30000});
+    await confirm(false);
+    if (!i && !await page.evaluate(() => window.touchEvents.some(([type,code]) => type==='keyup' && code==='KeyZ'))) {
+      throw Error('Touch confirm did not reach the runtime');
+    }
     await page.waitForFunction(before => document.querySelector('#runtime').contentWindow.th175Module.th175Status.frames >= before + 120, before, {timeout: 60000});
   }
   results.afterKeys = await status();
+  results.confirmEvents = await page.evaluate(() => window.touchEvents.filter(([,code]) => code === 'KeyZ'));
+  if (results.confirmEvents[0]?.[0] !== 'keydown' || results.confirmEvents[1]?.[0] !== 'keyup') throw Error('Missing confirm events');
   results.titleFrames = titleFrames;
   await page.locator('#runtime').screenshot({path: resolve(work, 'after-keys.png')});
 

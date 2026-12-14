@@ -1,8 +1,8 @@
 /* th175rec.exe: launcher for the th175 replay mod (notes/25-replay-mod.md).
  *
  * Put th175rec.exe and th175rec.dll next to game.exe and run th175rec.exe:
- *   th175rec.exe                 play and record replays\th175_<date>.th175r
- *   th175rec.exe FILE.th175r     watch a replay (or drop the file on the exe)
+ *   th175rec.exe                 play and record replays\th175_<date>.rpy
+ *   th175rec.exe FILE.rpy        watch a replay (or drop the file on the exe)
  * Developer options are listed by --help. Started with no arguments while
  * TH175REC_DIR is set, it keeps the environment interface of notes/21.
  *
@@ -41,9 +41,9 @@ static void tell(unsigned icon, const char *f, ...) {
 }
 
 static void usage(void) {
-    say("usage: th175rec.exe [options] [replay.th175r]\n"
-        "  (no file)          play normally and record replays\\th175_<date>.th175r\n"
-        "  replay.th175r      watch a replay (same as --play)\n"
+    say("usage: th175rec.exe [options] [replay.rpy]\n"
+        "  (no file)          play normally and record replays\\th175_<date>.rpy\n"
+        "  replay.rpy         watch a replay (same as --play)\n"
         "  --play FILE        watch FILE\n"
         "  --record FILE      write the replay to FILE\n"
         "  --no-record        do not write a replay\n"
@@ -500,7 +500,7 @@ void __stdcall start(void) {
         if (!record[0]) {
             SYSTEMTIME t; GetLocalTime(&t);
             char leaf[64];
-            fmt(leaf, sizeof leaf, "th175_%04u%02u%02u_%02u%02u%02u.th175r", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            fmt(leaf, sizeof leaf, "th175_%04u%02u%02u_%02u%02u%02u.rpy", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
             join(record, 600, replays, leaf);
         }
         setenv_w("TH175REC_RECORD", record);

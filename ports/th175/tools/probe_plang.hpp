@@ -205,6 +205,9 @@ struct Core {
             if (r != RUNNING) it = tasks.erase(it); else ++it;
         }
         if (!tasks.empty()) { state = 3; return 0; }
+        // Consecutive '&' rows are interpreted in the same call. Reuse their
+        // argument storage locally, so recursive callbacks get separate buffers.
+        std::vector<std::string> argv;
         while (pc < rows) {
             int row = pc;
             const char *c0 = table.get(0, row);
@@ -215,16 +218,17 @@ struct Core {
             }
             if (c0 && *c0 == '#') continue;
             int width = std::max(cols, 16);
-            std::vector<std::string> argv((size_t)cols + 64);
-            std::string last;
+            const size_t size = (size_t)cols + 64;
+            if (argv.size() != size) argv.assign(size, {});
+            bool async = false;
             for (int c = 1; c < width; ++c) {
                 const char *cell = table.get(c, row);
-                if (!cell) cell = "";
-                std::string value = c > 1 ? substitute(cell) : std::string(cell);
-                argv[c - 1] = value;
-                if (!value.empty()) last = value;
+                auto &value = argv[c - 1];
+                if (!cell || !*cell) { value.clear(); continue; }
+                if (c > 1 && std::strstr(cell, "%%")) value = substitute(cell);
+                else value = cell;
+                if (!value.empty()) async = value.back() == '&';
             }
-            bool async = !last.empty() && last.back() == '&';
             if (!blank_skip || (c0 && *c0)) {
                 std::string text = c0 ? c0 : "";
                 if (text.empty() || text[0] != '@') {

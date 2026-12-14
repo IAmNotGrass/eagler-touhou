@@ -1,0 +1,42 @@
+#stage{position:relative}
+#show-pad{padding:4px 12px;margin-right:8px;font-size:14px}
+.pad-help,.pad-active .keyboard-help{display:none}
+.pad-active .pad-help{display:inline}
+#touch-pad{
+  --key:clamp(48px,min(8.5vw,17vh),76px);
+  --inset:clamp(14px,3vw,42px);
+  position:absolute;inset:0;touch-action:none;user-select:none;-webkit-user-select:none;
+  -webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;
+}
+#touch-pad button,#stick,#stick span{
+  box-sizing:border-box;position:absolute;border:1.5px solid #ffeac189;
+  background:#211b21ae;box-shadow:inset 0 0 0 3px #160e174a,0 2px 9px #09030859;
+  color:#fff4d9;text-shadow:0 1px 3px #170c0f;
+}
+#touch-pad button{touch-action:none;padding:0;min-height:40px;min-width:44px;font-size:13px}
+#touch-pad button.pressed{background:#9c362de6;border-color:#ffe3ad;transform:scale(.94)}
+#actions button.pressed{box-shadow:0 0 0 3px #fff0ba99,inset 0 0 15px #ffdfad66}
+#pause{top:max(10px,env(safe-area-inset-top));left:max(var(--inset),env(safe-area-inset-left))}
+#hide-pad{top:max(10px,env(safe-area-inset-top));right:max(var(--inset),env(safe-area-inset-right));padding:0 12px!important}
+#stick,#actions{position:absolute;bottom:max(var(--inset),env(safe-area-inset-bottom));width:calc(2.65 * var(--key));aspect-ratio:1}
+#stick{left:max(var(--inset),env(safe-area-inset-left));border-radius:50%;background:
+  linear-gradient(#fce2b74a,#fce2b74a) center/1px 85% no-repeat,
+  linear-gradient(#fce2b74a,#fce2b74a) center/85% 1px no-repeat,#211b218e}
+#stick span{inset:30%;border-radius:50%;background:#e0bc8c88;pointer-events:none}
+#stick.pressed span{background:#b74332dc;border-color:#fff0ba}
+#actions{right:max(var(--inset),env(safe-area-inset-right))}
+#actions button{width:var(--key);height:var(--key);border-radius:50%;font-size:clamp(10px,1.5vw,13px);line-height:1.1}
+#actions b{display:block;font:700 calc(.36 * var(--key))/1.1 Georgia,serif;pointer-events:none}
+#actions [data-action="1"]{bottom:0;left:31%;background-color:#7a211fc4}
+#actions [data-action="2"]{right:0;top:31%}
+#actions [data-action="4"]{left:0;top:31%;background-color:#163e54c4}
+#actions [data-action="8"]{top:0;left:31%}
+@media (orientation:landscape){
+  body.pad-active{overflow:hidden}
+  .pad-active #stage{position:fixed;inset:0;z-index:1;background:#090607;display:grid;place-items:center}
+  .pad-active #canvas{width:min(100vw,calc(100dvh * 16 / 9))!important}
+}
+@media (orientation:portrait){
+  #touch-pad{--key:clamp(46px,15vw,72px)}
+  #touch-pad{position:relative;height:calc(2.65 * var(--key) + 90px + env(safe-area-inset-bottom));background:#211b21}
+}

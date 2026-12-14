@@ -28,7 +28,7 @@ static int playback;          /* inputs and streams come from a replay file */
 static int no_steam;          /* steam_api.avs entry points replaced */
 static unsigned pins = PIN_DEFAULT;
 static unsigned stop_frame;   /* terminate after this many frames (0 = never) */
-static unsigned replay_frames, replay_flags;
+static unsigned replay_frames, replay_flags, replay_legacy_vbnd;
 static WCHAR record_path[600], save_dir[600];
 
 /* ---------------------------------------------------------------- output */
@@ -922,7 +922,7 @@ static int load_replay(const WCHAR *path) {
     const char *why = replay_check(f.p, f.n);
     if (why) { logs("replay: %s\n", why, 0, 0); buf_free(&f); return 0; }
     rd_t file = { f.p, f.n, 12, 0 }, c;
-    unsigned tag;
+    unsigned tag, saw_sync = 0;
     while (replay_chunk(&file, &tag, &c)) {
         if (tag == T_INFO) {
             unsigned ver = r_u32(&c);
@@ -983,9 +983,11 @@ static int load_replay(const WCHAR *path) {
             continue;
         } else if (tag == T_VBND) {
             if (vbnd_play) continue;
-            vbnd_play = vbnd_get(&c, &vbnd_play_n);
+            replay_legacy_vbnd = !(replay_flags & RF_VBND_DIRECT) && !saw_sync;
+            vbnd_play = vbnd_get(&c, &vbnd_play_n, replay_legacy_vbnd);
             if (!vbnd_play) logm("replay: VBND chunk unreadable, entity bounds will not be restored\n", 0, 0, 0, 0);
         } else if (tag == T_SYNC) {
+            saw_sync = 1;
             unsigned interval = r_u32(&c), n = r_u32(&c);
             if (interval != SYNC_INTERVAL || n > c.n / 4) continue;
             sync_expect = VirtualAlloc(NULL, n * 4 + 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -1182,7 +1184,7 @@ static int write_replay(int partial, int take_lock) {
 
     unsigned at = b_chunk(&b, T_INFO);
     unsigned flags = (no_steam ? 0 : RF_STEAM) | (synthetic ? RF_SCRIPTED : 0) | (partial ? RF_PARTIAL : 0)
-                   | (liquid_frame_sync ? RF_LIQUID_SYNC : 0);
+                   | (liquid_frame_sync ? RF_LIQUID_SYNC : 0) | (vspace_hooked ? RF_VBND_DIRECT : 0);
     b_u32(&b, RECORDER_VERSION); b_u32(&b, pins); b_u32(&b, frame); b_u32(&b, flags);
     b_u16(&b, start_time.wYear); b_u16(&b, start_time.wMonth); b_u16(&b, start_time.wDay);
     b_u16(&b, start_time.wHour); b_u16(&b, start_time.wMinute); b_u16(&b, start_time.wSecond);
@@ -2300,6 +2302,14 @@ static void init(void) {
     if (env_path(L"TH175REC_REPLAY", path, 600)) {
         if (!load_replay(path)) { logm("init: cannot load replay\n", 0, 0, 0, 0); ExitProcess(19); }
         else if (!stop_frame) stop_frame = replay_frames;
+        if (replay_legacy_vbnd && (replay_flags & RF_SCRIPTED)) {
+            int has_liquid_stream = 0;
+            for (unsigned k = 0; k < NSTREAMS; ++k) if (stream_is_liquid(k) && streams[k].n) has_liquid_stream = 1;
+            if (!has_liquid_stream) {
+                replay_flags |= RF_LIQUID_SYNC;
+                logm("replay: legacy compact training input uses the liquid frame sync\n",0,0,0,0);
+            }
+        }
         if (replay_flags & RF_LIQUID_SYNC) {
             if (!liquid_frame_sync) logm("replay: recorded with the liquid frame sync, playing with it\n", 0, 0, 0, 0);
             liquid_frame_sync = 1;

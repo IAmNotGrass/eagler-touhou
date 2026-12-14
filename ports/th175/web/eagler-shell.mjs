@@ -3,21 +3,24 @@
 // as original-file resources, saves in /savesth175. The game itself starts as on the
 // standalone page (shell.mjs): the packages are decrypted in a worker into /assets.
 import createTh175 from './th175.mjs';
+import {warmPngs} from './png-warmup.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
+import {launcherInput} from './launcher-input.mjs';
 
 const game='th175',protocol='eagler-touhou/1',query=new URLSearchParams(location.search);
 const epoch=Number(query.get('runtimeEpoch')),validEpoch=Number.isSafeInteger(epoch)&&epoch>0;
 const saveRoot='/savesth175',saveFiles=['save.dat','system.dat'],originalNames=['game.exe','data.cga','data.cgb'];
 const build=/*TH175_EAGLER_BUILD*/{version:'development',completeGame:true};
 const canvas=document.querySelector('#canvas'),loading=document.querySelector('#loading'),panel=document.querySelector('#error');
-const originals=new Map(),held=new Set();
-let core=null,launched=false,stopping=false,failed=false,firstFrame=false,music='none',options={},commands=Promise.resolve(),health=0;
+const originals=new Map(),input=launcherInput(key);
+let core=null,launched=false,stopping=false,failed=false,firstFrame=false,suspended=false,music='none',options={},commands=Promise.resolve(),health=0;
 
 const emit=(event,fields={})=>parent.postMessage({protocol,game,epoch,...(event?{event}:{}),...fields},location.origin);
 const sync=populate=>new Promise((resolve,reject)=>core.FS.syncfs(populate,error=>error?reject(error):resolve()));
 function fatal(e){
   if(failed)return;failed=true;clearInterval(health);
   const message=e?.message||String(e);
+  input.clear();
   try{core?._th175_pause(1);}catch{}
   console.error('TH175 runtime failure',e);
   panel.textContent=message;loading.textContent='';
@@ -45,7 +48,13 @@ async function importOriginals(){
       worker.onmessage=({data})=>{
         try{
           if(data.type==='batch'){
-            for(const row of data.entries){core.FS.writeFile('/assets/'+row.hash,row.bytes,{canOwn:true});hashes.push(row.hash);}
+            const assets=core.th175Assets??=new Map();
+            for(const row of data.entries){
+              const path='/assets/'+row.hash;
+              core.FS.writeFile(path,row.bytes,{canOwn:true});
+              assets.set(parseInt(row.hash,16),row.bytes);
+              hashes.push(row.hash);
+            }
             worker.postMessage({type:'ack'});
           }else if(data.type==='progress'){
             loading.textContent='正在准备游戏数据… '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
@@ -64,13 +73,9 @@ async function importOriginals(){
 // Keys the launcher forwards while it owns the focus reach SDL as the page's own keys do.
 const keyNames={Space:' ',Enter:'Enter',Escape:'Escape',Backspace:'Backspace',Tab:'Tab',ShiftLeft:'Shift',ShiftRight:'Shift',ControlLeft:'Control',ControlRight:'Control',AltLeft:'Alt',AltRight:'Alt',ArrowUp:'ArrowUp',ArrowDown:'ArrowDown',ArrowLeft:'ArrowLeft',ArrowRight:'ArrowRight'};
 function key(code,down){
-  if(typeof code!=='string'||!/^(?:Key[A-Z]|Digit[0-9]|F[0-9]{1,2}|Numpad[0-9A-Za-z]+|[A-Za-z]+(?:Left|Right|Up|Down)?)$/.test(code))return;
-  if(down===held.has(code))return;
   const name=keyNames[code]??(/^Key[A-Z]$/.test(code)?code.slice(3).toLowerCase():/^Digit[0-9]$/.test(code)?code.slice(5):code);
   window.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{code,key:name,bubbles:true,cancelable:true}));
-  if(down)held.add(code);else held.delete(code);
 }
-function clearKeys(){for(const code of [...held])key(code,false);}
 
 function userPath(value){
   if(typeof value!=='string')throw Error('Invalid save path');
@@ -80,7 +85,7 @@ function userPath(value){
 }
 async function stop(status='success'){
   if(stopping||!launched)return;stopping=true;clearInterval(health);
-  try{core._th175_pause(1);clearKeys();await sync(false);launched=false;emit('exit',{code:0,status});}
+  try{core._th175_pause(1);input.clear();await sync(false);launched=false;emit('exit',{code:0,status});}
   finally{stopping=false;}
 }
 function watch(){
@@ -101,11 +106,35 @@ function watch(){
   },1000);
 }
 
-async function command(m){switch(m.command){
+function handleInput(m){
+  const active=launched&&!stopping&&!failed&&!suspended&&!document.hidden;
+  switch(m.command){
+  case 'keyboard':if(active)input.keyboard(m.code,m.down===true);break;
+  case 'keyboard-clear':input.clearKeyboard();break;
+  case 'touch-cancel':input.cancelTouch();break;
+  case 'touch-controls':if(active&&options.touchEnabled!==false)input.controls(m);break;
+  case 'direct-touch':if(active&&options.touchEnabled!==false)input.direct(m);break;
+  default:return false;
+  }
+  return true;
+}
+// Only unacknowledged input can skip the async resource/save command queue.
+if(validEpoch&&parent!==window)window.__eaglerDirectInputBridge=Object.freeze({
+  schema:'eagler-touhou/direct-input/1',protocol,game,epoch,origin:location.origin,
+  submit(m){
+    if(m?.protocol!==protocol||m.game!==game||m.epoch!==epoch||m.request!=null||!launched)return false;
+    return handleInput(m);
+  },
+});
+
+async function command(m){
+  if(handleInput(m))return {};
+  switch(m.command){
   case 'configure':
     if(launched)throw Error('Cannot configure a running game');
     if(!['ogg','none'].includes(m.music))throw Error('Unsupported TH175 music mode');
     music=m.music;options={...(m.options||{})};
+    input.controls({touchSensitivity:options.touchSensitivity});
     for(const r of [...(m.sharedResources||[]),...(m.runtimeResources||[]),...(m.resources||[])])await resource(r);
     return {};
   case 'resources':for(const r of m.resources||[])await resource(r);return {};
@@ -126,22 +155,17 @@ async function command(m){switch(m.command){
       for(const name of saveFiles){const path=saveRoot+'/'+name;if(core.FS.analyzePath(path).exists)core.FS.writeFile('/record/saves/'+name,core.FS.readFile(path));}
       args.push('--record-input','/record/input.txt');
     }
-    // Development: localStorage "th175.playReplay" holding a .th175r (base64) plays it instead,
+    // Development: localStorage "th175.playReplay" holding a .rpy or .th175r (base64) plays it instead,
     // to its last frame, with the starting saves it carries (as the standalone page's --play).
     const replay=localStorage.getItem('th175.playReplay');
     if(replay){core.FS.writeFile('/replay.th175r',Uint8Array.from(atob(replay),c=>c.charCodeAt(0)));args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    warmPngs(core);
     core.callMain(args);
     if(!core.th175Status)throw Error('TH175 did not enter its frame loop');
     launched=true;firstFrame=false;
     emit('runtime-info',{renderer:'SDL3 / WebGL2 / C++',architecture:'wasm32-webgl2',...build});
     watch();return {};
   }
-  case 'keyboard':if(launched&&!stopping)key(m.code,!!m.down);return {};
-  case 'keyboard-clear':clearKeys();return {};
-  case 'touch-cancel':return {};
-  // The launcher sends its touch overlay state with every launch. th175 is not mapped to it
-  // yet (keyboard and gamepad only), so the state is accepted and left unused.
-  case 'touch-controls':case 'direct-touch':return {};
   case 'exit':await stop();return {};
   case 'sync':if(launched)await sync(false);return {};
   case 'list':{
@@ -168,9 +192,14 @@ window.addEventListener('message',event=>{
     catch(e){if(typeof m.request==='string')emit(undefined,{request:m.request,ok:false,error:String(e?.message||e)});else fatal(e);}
   }).catch(fatal);
 });
-window.addEventListener('blur',clearKeys);
-window.addEventListener('pagehide',()=>{try{core?._th175_pause(1);}catch{}if(core)void sync(false).catch(()=>{});});
-document.addEventListener('visibilitychange',()=>{const audio=core?.SDL3?.audioContext;if(!audio)return;void (document.hidden?audio.suspend():audio.resume()).catch(()=>{});});
+window.addEventListener('blur',input.clear);
+window.addEventListener('pagehide',()=>{suspended=true;input.clear();try{core?._th175_pause(1);}catch{}if(core)void sync(false).catch(()=>{});});
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted||!suspended)return;
+  suspended=false;
+  if(launched&&!failed&&!stopping)core._th175_pause(0);
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)input.clear();const audio=core?.SDL3?.audioContext;if(!audio)return;void (document.hidden?audio.suspend():audio.resume()).catch(()=>{});});
 for(const type of ['pointerdown','keydown'])window.addEventListener(type,()=>{canvas.focus();void core?.SDL3?.audioContext?.resume().catch(()=>{});},{capture:true});
 canvas.addEventListener('webglcontextlost',event=>{event.preventDefault();fatal(Error('WebGL context lost; restart the game.'));});
 const initialized=(async()=>{

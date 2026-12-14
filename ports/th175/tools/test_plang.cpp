@@ -48,6 +48,15 @@ int main() {
         f.step(); expect(f.log.size() == 4 && f.log[3] == "d", "after sleep");
         f.step(); expect(f.vm->state == 2, "Exit");
 
+        // Argument slots from a wider row must not turn an empty cell into
+        // an argument or keep the next command asynchronous.
+        Fixture chain({{"main.pl", ",Log,first,long,&\n,Log,%%val%%,&\n,Log,\n,Log,after\n"}});
+        chain.vm->globals["val"]="second";
+        chain.step();
+        expect(chain.log == std::vector<std::string>({"first","second",""}), "row reuse and substitution");
+        chain.step();
+        expect(chain.log.size()==4 && chain.log.back()=="after","short row stops chain");
+
         // GoSub through a label name binds %%1%%; Return restores; unknown %%X%% is <NULL>.
         Fixture g({{"main.pl", ",GoTo,start\r\n:SAY\r\n,Log,%%1%%-%%X%%\r\n,Return\r\n:start\r\n,SAY,hello\r\n,Log,back\r\n"}});
         for (int i = 0; i < 6; ++i) g.step();

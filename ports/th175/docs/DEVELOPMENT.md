@@ -7,7 +7,7 @@
 | 依赖 | 版本与来源 | 准备 |
 | --- | --- | --- |
 | Emscripten | 7.0.1 | `EMSDK` 指向已激活的 SDK |
-| Python | 3.10 以上 | 构建脚本，均用 `python3 -I` 运行 |
+| Python | 3.10 以上，需提供 `tarfile.data_filter` | 建议使用 3.12 以上。构建脚本用 `python3 -I` 运行 |
 | CMake、Ninja | 3.20 以上 | 编译浏览器里的着色器编译器 |
 | Squirrel | 3.1（上游 `v3.1` 标签） | 源码放在 `squirrel-3.1/`；构建时按原版改哈希表的初始大小（`run_entry_probe.squirrel_as_original`，第 22 篇第十三轮） |
 | FreeType | 2.10.4，与原版 font_ft 相同 | `tools/prepare_freetype.py`，归档 SHA-256 固定 |
@@ -27,7 +27,7 @@ EMSDK=/path/to/emsdk node tools/build-eagler.mjs
 
 | 文件 | 作用 |
 | --- | --- |
-| `th175.html`、`eagler-shell.mjs` | 启动器里的页面与协议外壳 |
+| `th175.html`、`eagler-shell.mjs`、`launcher-input.mjs` | 启动器里的页面、协议外壳和输入映射 |
 | `th175.mjs`、`th175.wasm` | 宿主：Squirrel 3.1 执行原版字节码，SDL3 + WebGL 2 |
 | `packages.mjs`、`package-worker.mjs` | 在 worker 里解密三个原版资源包 |
 | `shader-runtime.mjs`、`shader-compiler.mjs`、`shader-compiler.wasm` | 把原版 HLSL 着色器在浏览器里翻译成 ESSL 3.00 |
@@ -57,12 +57,12 @@ python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 - **数据**：产品声明 `dataProvider: "original-files"`。启动器把玩家导入的 `data.cga`、`data.cgb`、`game.exe` 以同源地址交给 Runtime（`configure`/`resources`），它们保持为 Blob，启动时在 worker 里解密进 `/assets`，与独立页面相同。
 - **启动**：`ready`（存档目录已挂载）→ `configure` → `launch` → `runtime-info` → `first-frame`（宿主画完第 1 帧）。之后每秒报告 `frame-health`、`audio-health`。
 - **输入**：页面获得焦点时 SDL 直接读键盘；启动器持有焦点时转发的 `keyboard` 命令作为同样的键盘事件交给 SDL。
-- **触摸**：启动器的触摸层按射击游戏设计（射击、慢速、炸弹、摇杆），th175 的移动、跳跃、攻击、擦弹、吸水怎么对应到它还没定。`touch-controls`、`direct-touch` 照常接受，状态不用；手机上暂时只能接手柄或键盘。
+- **触摸**支持 th075 的格斗按键位图、摇杆和旧式按钮快照。独立页面使用自己的触屏控件，嵌入启动器时只使用父页面控件。详见[输入映射和接入说明](../notes/30-launcher-gate.md#启动器触摸输入2026-12-12)。
 - **声音**：`ogg` 照常播放原版 BGM；`none` 只把 BGM 从输出里去掉，脚本看到的播放状态不变（`th175_mute_bgm`）。
 - **存档**：`/savesth175` 下的 `save.dat`、`system.dat`，IndexedDB 持久化；`list`、`read`、`write`、`remove`、`sync` 只访问这两个文件。
 - **退出**：`exit` 命令或游戏自己退出时暂停帧循环（`th175_pause`），写回存档，报告 `exit`。
 
-`tools/test_web_eagler.mjs` 用一个同源父页面按协议驱动它：交出三个原版文件、启动、等首帧，只用转发的按键从标题进入角色选择，读写存档，退出。
+`tools/test_web_eagler.mjs` 用同源父页面按协议启动游戏，通过转发的触控和键盘从标题进入角色选择，检查存档与退出。`tools/test_web_touch.mjs` 在独立页面模拟多指操作、旋转屏幕和取消触摸。
 
 ## 平台接入点
 
@@ -77,10 +77,12 @@ python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 ## 检查
 
 ```bash
+node --test tools/test_launcher_input.mjs
 node tools/test_web_eagler.mjs --game /path/to/th175
-node tools/test_web_probe.mjs --import-dir /path/to/th175 --story --tutorial
-node tools/test_web_replay.mjs --game /path/to/th175 --replay 录像.th175r
+node tools/test_web_touch.mjs --game /path/to/th175
+node tools/test_web_probe.mjs --url http://127.0.0.1:8176/ --import-dir /path/to/th175 --story --tutorial
+node tools/test_web_replay.mjs --game /path/to/th175 --replay 录像.rpy --complete
 node tools/test_web_original_shaders.mjs --game /path/to/th175
 ```
 
-都需要 `serve_web_probe.py` 在 8176 端口提供 `work/web-standalone`，以及 Playwright 和 Chromium（`--playwright`、`--browser`）。与原版逐帧对照的方法见 [PLAN.md](../PLAN.md) 和[第 30 篇](../notes/30-launcher-gate.md)。
+除第一项外，浏览器测试需要 `serve_web_probe.py` 在 8176 端口提供 `work/web-standalone`，以及 Playwright 和 Chromium（`--playwright`、`--browser`）。与原版逐帧对照的方法见 [PLAN.md](../PLAN.md) 和[第 30 篇](../notes/30-launcher-gate.md)。

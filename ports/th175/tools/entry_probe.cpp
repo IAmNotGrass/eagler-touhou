@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <malloc.h>
 #include <map>
 #include <set>
@@ -49,6 +50,51 @@
 
 SQInteger probe_copy_table(HSQUIRRELVM v);
 
+#ifdef __EMSCRIPTEN__
+EM_JS(int,asset_size,(uint32_t key),{
+    const data=Module['th175Assets']?.get(key>>>0);
+    return data ? data.byteLength : -1;
+});
+EM_JS(void,copy_asset,(uint32_t key,void *dst),{
+    HEAPU8.set(Module['th175Assets'].get(key>>>0),dst>>>0);
+});
+#endif
+// Mounted entries are regular, immutable files. Read them in one block instead of
+// repeatedly growing a vector and extracting individual bytes through libc++.
+static bool read_mounted(const std::string &path,std::vector<char> &bytes){
+#ifdef __EMSCRIPTEN__
+    // Package entries are immutable. Copy the bytes owned by the mount in
+    // one step, avoiding a libc open/seek/close for each small resource.
+    // Loose files, partial mounts and other hosts keep the stream path.
+    if(path.size()==16 && path.compare(0,8,"/assets/")==0){
+        // Use the package's 32-bit key. No UTF-8 path decoding or variadic
+        // JS argument marshalling for either the size check or the copy.
+        uint32_t key=0;
+        bool valid=true;
+        for(size_t i=8;i<16;++i){
+            char c=path[i];
+            if(c>='0' && c<='9')key=(key<<4)|(c-'0');
+            else if(c>='a' && c<='f')key=(key<<4)|(c-'a'+10);
+            else {valid=false;break;}
+        }
+        int size=valid?asset_size(key):-1;
+        if(size>=0 && (size_t)size<=bytes.max_size()){
+            bytes.resize(size);
+            if(size)copy_asset(key,bytes.data());
+            return true;
+        }
+    }
+#endif
+    std::ifstream in(path,std::ios::binary);
+    if(!in)return false;
+    in.seekg(0,std::ios::end);
+    const std::streamoff length=in.tellg();
+    if(length<0 || length>std::numeric_limits<std::streamsize>::max() || (uint64_t)length>bytes.max_size())return false;
+    if(!in.seekg(0,std::ios::beg))return false;
+    bytes.resize((size_t)length);
+    return !length || (bool)in.read(bytes.data(),(std::streamsize)length);
+}
+
 struct Host {
     ProbeCGS cgs;
     std::map<std::string,std::string> shaders;
@@ -72,6 +118,10 @@ struct Host {
     std::map<int,std::vector<int>> input_assignments;
     // input.avs action = pad << 5 | field (four _vpad tables of 32 fields); 0130db50.
     int input_frames[128]={},input_states[128]={};bool input_hold[32]={};int hold_max=30,hold_group=1;
+#ifdef __EMSCRIPTEN__
+    // Keep the interned keys, never the pad tables (scripts can replace those).
+    HSQOBJECT pad_keys[32]{};
+#endif
     int wait_release[4]={0,0,0,0};
     int invalid_period[4]={0,0,0,0};   // input.avs 0130d6e8: frames a pad reads as released
     int16_t hold_count[128]={},hold_timer[128]={};int hold_frames=0;   // input.avs hold state
@@ -175,7 +225,7 @@ static SQInteger canvas_filter(HSQUIRRELVM v) {
 #ifdef TH175_SDL
     host(v).composition.chain.reset();if(obj.canvas)obj.canvas->filter=(int)mode;
 #endif
-    printf("METADATA canvas.filter=%d,%d,%d\n",values[0],values[1],values[2]);return 0;
+    if(probe_verbose())printf("METADATA canvas.filter=%d,%d,%d\n",values[0],values[1],values[2]);return 0;
 }
 static SQInteger canvas_clear_method(HSQUIRRELVM v){
     SQUserPointer pointer=nullptr;SQInteger method=-1;
@@ -202,10 +252,10 @@ static std::shared_ptr<ProbeSDL::Image> plot_image(HSQUIRRELVM v,SQInteger index
     // below. Animated chips show frame 0 (the timeline frame is drawing work, PLAN A2).
     if(object.kind=="tile_chip" && object.tile_images){
         auto found=object.tile_images->find((uint16_t)object.tile_index);
-        if(found==object.tile_images->end() || !found->second || found->second->frames.empty()){sq_throwerror(v,"tilemap chip has no image");return {};}
+        if(found==object.tile_images->end() || !found->second || !found->second->frame_count()){sq_throwerror(v,"tilemap chip has no image");return {};}
         return found->second;
     }
-    if(!object.image || object.image->frames.empty()){sq_throwerror(v,"canvas.plot requires an image");return {};}
+    if(!object.image || object.image->frame_count()==0){sq_throwerror(v,"canvas.plot requires an image");return {};}
     // A multi-frame image plotted directly (an animated tilemap chip, obj[chip]):
     // the original draws the frame of the chip's animation; which frame that is
     // is drawing work still to do (PLAN A2), so frame 0 is drawn. Nothing of it
@@ -222,7 +272,7 @@ static bool apply_framepointer(HSQUIRRELVM v,SQInteger index,probe_canvas::Canva
     auto &object=*(RenderMetadata*)pointer;if(object.kind!="framepointer" || !object.timeline || !command.image)return false;
     auto &timeline=*object.timeline;int key=timeline.frame_at(object.pointer.tick);
     int frame=key>=0?timeline.entries[key].frame:0;
-    if(frame<0 || frame>=(int)command.image->frames.size())throw std::runtime_error("framepointer keyframe has no GIF frame");
+    if(frame<0 || frame>=(int)command.image->frame_count())throw std::runtime_error("framepointer keyframe has no GIF frame");
     command.frame=(size_t)frame;command.sprite=true;
     command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
     // The keyframe was prepared when the pointer moved to it (framepointer_prepare_key).
@@ -259,7 +309,7 @@ static void capture_sprite_region(HSQUIRRELVM v,SQInteger index,probe_canvas::Ca
         // bullet_splash_mini.gif mirrored as an Image (reimu-2 frame 5,000).
         else if(object.kind=="resource" && object.timeline && command.image){
             int frame=object.timeline->entries.empty()?0:object.timeline->entries[0].frame;
-            if(frame<0 || frame>=(int)command.image->frames.size())frame=0;
+            if(frame<0 || frame>=(int)command.image->frame_count())frame=0;
             command.frame=(size_t)frame;command.sprite=true;
             command.sprite_rect={{0,0,(float)command.image->width,(float)command.image->height,0,0}};
             command.sprite_prepared=object.timeline->prepared_flag(0);
@@ -285,7 +335,7 @@ static SQInteger canvas_plot(HSQUIRRELVM v){
     std::vector<std::shared_ptr<ProbeSDL::Image>> extra;
     for(SQInteger i=3;i<=sq_gettop(v);++i){SQUserPointer p=nullptr;
         if(SQ_FAILED(sq_getinstanceup(v,i,&p,&render_type_tag)) || !p || !((RenderMetadata*)p)->image)return sq_throwerror(v,"invalid additional texture resource");
-        auto additional=((RenderMetadata*)p)->image;if(additional->frames.size()!=1)return sq_throwerror(v,"additional animated texture is not implemented");extra.push_back(additional);
+        auto additional=((RenderMetadata*)p)->image;if(additional->frame_count()!=1)return sq_throwerror(v,"additional animated texture is not implemented");extra.push_back(additional);
     }
     try{auto &command=text?self->append(probe_canvas::Canvas::Draw):self->plot(image);command.text=text;command.extra=std::move(extra);
         if(!text){capture_sprite_region(v,2,command);apply_framepointer(v,2,command);}
@@ -320,7 +370,8 @@ static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &n
     std::string path=normalize(name);if(path.empty())return nullptr;
     auto cached=h.plang_images.find(path);if(cached!=h.plang_images.end())return cached->second;
     auto file=h.files.find(hash_path(path));if(file==h.files.end()){h.plang_images[path]=nullptr;return nullptr;}
-    std::ifstream input(file->second.c_str(),std::ios::binary);std::vector<char> bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    std::vector<char> bytes;
+    if(!read_mounted(file->second,bytes))throw std::runtime_error("cannot read plang image");
     std::shared_ptr<ProbeSDL::Image> image(h.sdl->image(bytes).release());
     return h.plang_images[path]=image;
 }
@@ -534,7 +585,7 @@ static SQInteger image_get(HSQUIRRELVM v){
     // Taller strips than a D3D11 texture allows would need the wrapping layout, which
     // is not traced.
     if(name=="height" && image.combined){
-        long long strip=(long long)image.height*(long long)image.frames.size();
+        long long strip=(long long)image.height*(long long)image.frame_count();
         if(strip>16384)return sq_throwerror(v,"GIF resource taller than one texture strip is not implemented");
         sq_pushinteger(v,(SQInteger)strip);return 1;
     }
@@ -567,7 +618,7 @@ static SQInteger canvas_target(HSQUIRRELVM v){
     if(!target.image || target.image->frames.size()!=1 || SDL_GetNumberProperty(SDL_GetTextureProperties(target.image->frames[0]),SDL_PROP_TEXTURE_ACCESS_NUMBER,-1)!=SDL_TEXTUREACCESS_TARGET)return sq_throwerror(v,"canvas target must be a RenderTarget resource");
     // The native setter retains a target for this canvas's future publish; it does not draw.
     host(v).composition.chain.reset();
-    canvas.target=target.image;canvas.canvas->target=target.image;printf("CANVAS target assigned slot=0 size=%dx%d\n",canvas.target->width,canvas.target->height);return 0;
+    canvas.target=target.image;canvas.canvas->target=target.image;if(probe_verbose())printf("CANVAS target assigned slot=0 size=%dx%d\n",canvas.target->width,canvas.target->height);return 0;
 }
 #endif
 #ifdef TH175_SDL
@@ -747,13 +798,12 @@ static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environm
         std::string error="resource missing: "+path;
         return sq_throwerror(v,error.c_str());
     }
-    std::ifstream input(found->second.c_str(),std::ios::binary);
-    if(!input)return sq_throwerror(v,"cannot open mounted resource");
+    std::vector<char> data;
+    if(!read_mounted(found->second,data))return sq_throwerror(v,"cannot read mounted resource");
     // lang_squirrel's loader (0x5deb1ca) burns one CRT rand() whenever it loads this script.
     if(path=="data/script/scene/battle_stage.nut")msvc_rand_next();
-    std::vector<char> data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
     bool bytecode=data.size()>=2 && (unsigned char)data[0]==0xfa && (unsigned char)data[1]==0xfa;
-    printf("\nLOAD %s hash=%08x format=%s\n",path.c_str(),hash_path(path),bytecode?"bytecode":"source");fflush(stdout);
+    if(probe_verbose()){printf("\nLOAD %s hash=%08x format=%s\n",path.c_str(),hash_path(path),bytecode?"bytecode":"source");fflush(stdout);}
     SQRESULT result;
     if(bytecode) {
         Reader r={&data,0};result=sq_readclosure(v,read_bytes,&r);
@@ -771,7 +821,7 @@ static SQRESULT execute(HSQUIRRELVM v,const std::string &path,SQInteger environm
     // sq_call leaves its closure and result. Return the result, removing closure.
     sq_remove(v,top+1);
     ++h.completed;
-    printf("\nDONE %s\n",path.c_str());fflush(stdout);
+    if(probe_verbose()){printf("\nDONE %s\n",path.c_str());fflush(stdout);}
     return SQ_OK;
 }
 // The kernel's startup configuration (game.exe package, hash ac407cde) loads
@@ -858,7 +908,7 @@ static SQInteger create_canvas(HSQUIRRELVM v) {
     }
 #endif
     push_metadata(v,obj);++host(v).canvases;
-    printf("METADATA canvas capacity=%d\n",capacity);return 1;
+    if(probe_verbose())printf("METADATA canvas capacity=%d\n",capacity);return 1;
 }
 #ifdef TH175_SDL
 static SQInteger create_sprite(HSQUIRRELVM v){
@@ -878,7 +928,7 @@ static SQInteger create_dot(HSQUIRRELVM v) {
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif
-    push_metadata(v,obj);++host(v).resources;printf("METADATA dot\n");return 1;
+    push_metadata(v,obj);++host(v).resources;if(probe_verbose())printf("METADATA dot\n");return 1;
 }
 // The `animation` object composition attaches to GIF resources wraps the same
 // AnimationSet_GIF. Its methods (_get/_set/len/create/remove/get_frame/save on
@@ -935,11 +985,10 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     if(path.empty())return sq_throwerror(v,"invalid resource path");
     // Original wrapper 0f385db0 returns no values when the loader has no file.
     // The VM supplies null; menu_frame intentionally requests an absent caption.
-    if(found==host(v).files.end()){printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
-    std::ifstream input(found->second.c_str(),std::ios::binary);
-    if(!input)return sq_throwerror(v,"resource cannot be opened");
+    if(found==host(v).files.end()){if(probe_verbose())printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
     RenderMetadata *obj=new RenderMetadata;obj->kind="resource";obj->path=path;
-    obj->bytes.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
+    if(!read_mounted(found->second,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
+    const unsigned resource_bytes=(unsigned)obj->bytes.size();
     bool gif=path.size()>4 && strcasecmp(path.c_str()+path.size()-4,".gif")==0;
     // AnimationSet_GIF: keyframe parameters from "<gif>.timeline", else "<gif>.ini",
     // then one keyframe per GIF frame.
@@ -947,10 +996,12 @@ static SQInteger create_resource(HSQUIRRELVM v) {
         std::string parameters;bool found_parameters=false;
         for(const char *suffix:{".timeline",".ini"}){
             auto companion=host(v).files.find(hash_path(path+suffix));if(companion==host(v).files.end())continue;
-            std::ifstream file(companion->second.c_str(),std::ios::binary);if(!file)throw std::runtime_error("cannot read GIF timeline parameters");
-            parameters.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());found_parameters=true;break;
+            std::vector<char> bytes;
+            if(!read_mounted(companion->second,bytes))throw std::runtime_error("cannot read GIF timeline parameters");
+            parameters.assign(bytes.begin(),bytes.end());found_parameters=true;break;
         }
-        obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(probe_animation::gif_delays(obj->bytes),found_parameters?&parameters:nullptr));
+        const auto delays=probe_animation::gif_delays(obj->bytes);
+        obj->timeline=std::make_shared<probe_animation::TimeLine>(probe_animation::build_gif(delays,found_parameters?&parameters:nullptr));
         // The native resource cache returns the live AnimationSet of the same path, so
         // its keyframe drawables (and whether they were prepared) are shared until the
         // last reference goes (notes/21; 0f385db0).
@@ -958,10 +1009,23 @@ static SQInteger create_resource(HSQUIRRELVM v) {
         auto &cached=prepared_by_path[path];obj->timeline->prepared=cached.lock();
         if(!obj->timeline->prepared){obj->timeline->prepared=std::make_shared<probe_animation::TimeLine::Prepared>();cached=obj->timeline->prepared;}
         obj->gif_width=(unsigned char)obj->bytes[6]|((unsigned char)obj->bytes[7]<<8);obj->gif_height=(unsigned char)obj->bytes[8]|((unsigned char)obj->bytes[9]<<8);
+#if defined(__EMSCRIPTEN__) && defined(TH175_SDL)
+        if(host(v).sdl && host(v).frameset_combine){
+            obj->image=host(v).sdl->stage_strip(obj->bytes,obj->gif_width,obj->gif_height,delays);
+            if(obj->image)obj->image->pending_gif_key=found->first;
+        }
+#endif
     }catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
 #ifdef TH175_SDL
     if(host(v).sdl) {
-        try {obj->image=host(v).sdl->image(obj->bytes,host(v).frameset_combine);printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frames.size());}
+        try {
+#ifdef __EMSCRIPTEN__
+            if(!gif && (path.rfind("data/event/pic/",0)==0 || path.rfind("data/sprite/",0)==0 || path=="data/resource/fog.png"))
+                obj->image=host(v).sdl->stage_png(obj->bytes,found->first);
+#endif
+            if(!obj->image)obj->image=host(v).sdl->image(obj->bytes,host(v).frameset_combine,found->first);
+            if(probe_verbose())printf("SDL decoded image %s size=%dx%d frames=%u\n",path.c_str(),obj->image->width,obj->image->height,(unsigned)obj->image->frame_count());
+        }
         catch(const std::exception &e){delete obj;return sq_throwerror(v,e.what());}
     }
 #endif
@@ -969,7 +1033,11 @@ static SQInteger create_resource(HSQUIRRELVM v) {
 #ifdef TH175_SDL
     if(host(v).sdl)implementation="SDL texture";
 #endif
-    printf("RESOURCE %s bytes=%u implementation=%s\n",path.c_str(),(unsigned)obj->bytes.size(),implementation);
+    if(probe_verbose())printf("RESOURCE %s bytes=%u implementation=%s\n",path.c_str(),resource_bytes,implementation);
+#if defined(__EMSCRIPTEN__) && defined(TH175_SDL)
+    // The SDL image and animation timeline own everything needed for drawing.
+    if(obj->image)std::vector<char>().swap(obj->bytes);
+#endif
     push_metadata(v,obj);++host(v).resources;
     // Every GIF resource gets an animation object (oracle: 301/301 GIFs, no PNG/def),
     // stored with sq_set on the resource instance before it is returned.
@@ -1241,7 +1309,7 @@ static SQInteger find_file(HSQUIRRELVM v) {
     sq_pushstring(v,"_nexti",-1);sq_newclosure(v,finder_next,0);sq_newslot(v,-3,SQFalse);
     sq_pushstring(v,"_get",-1);sq_newclosure(v,finder_get,0);sq_newslot(v,-3,SQFalse);
     sq_createinstance(v,-1);sq_remove(v,-2);sq_setinstanceup(v,-1,f);sq_setreleasehook(v,-1,release_finder);
-    printf("FIND %s pattern=%s entries=%u source=%s\n",directory.c_str(),mask,(unsigned)f->names.size(),found==host(v).files.end()?"missing-index":".index");return 1;
+    if(probe_verbose())printf("FIND %s pattern=%s entries=%u source=%s\n",directory.c_str(),mask,(unsigned)f->names.size(),found==host(v).files.end()?"missing-index":".index");return 1;
 }
 #ifdef TH175_SDL
 struct ShaderInstance {std::shared_ptr<ProbeGL::Shader> shader;};
@@ -1434,8 +1502,10 @@ static SQInteger text_settext(HSQUIRRELVM v){
                 for(auto &layer:b.layers)out.layers.push_back({std::shared_ptr<ProbeSDL::Image>(sdl->rgba(b.texture_width,b.texture_height,layer.rgba).release()),layer.tint});
                 text_cells(sdl,b,out);out.origin_x=b.origin_x;out.origin_y=b.origin_y;return out;};}
         t->width=bitmap.width;t->height=bitmap.height;t->bitmap=std::move(bitmap);
-        size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
-        printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
+        if(probe_verbose()){
+            size_t coverage=0;for(size_t i=0;i<t->bitmap.rgba.size();i+=4)if(t->bitmap.rgba[i])++coverage;
+            printf("TEXTBOX layout=%dx%d texture=%dx%d covered_pixels=%u\n",t->width,t->height,t->bitmap.texture_width,t->bitmap.texture_height,(unsigned)coverage);
+        }
         t->rendered_text=std::move(source);t->rendered_options=t->options;t->rendered_fonts=host(v).fonts.generation;t->rendered=true;
         return 0;
     }catch(const std::exception &e){return sq_throwerror(v,e.what());}
@@ -1462,8 +1532,7 @@ static SQInteger add_font(HSQUIRRELVM v){
     if(sq_gettop(v)!=3 || SQ_FAILED(sq_getstring(v,2,&path)) || SQ_FAILED(sq_getstring(v,3,&alias)))return sq_throwerror(v,"addfont(path, alias)");
     std::string logical=normalize(path);auto found=host(v).files.find(hash_path(logical));
     if(logical.empty() || found==host(v).files.end())return sq_throwerror(v,"font resource not mounted");
-    std::ifstream stream(found->second,std::ios::binary);if(!stream)return sq_throwerror(v,"cannot read font resource");
-    std::vector<char> bytes((std::istreambuf_iterator<char>(stream)),std::istreambuf_iterator<char>());
+    std::vector<char> bytes;if(!read_mounted(found->second,bytes))return sq_throwerror(v,"cannot read font resource");
     try{host(v).fonts.add(alias,bytes);}catch(const std::exception &e){return sq_throwerror(v,e.what());}
     printf("FONT loaded %s alias=%s bytes=%u\n",logical.c_str(),alias,(unsigned)bytes.size());
     // This original font_ft build returns E_FAIL even after successful alias insertion.
@@ -1511,13 +1580,13 @@ static SQInteger audio_create(HSQUIRRELVM v){
     sq_newclass(v,SQFalse);sq_settypetag(v,-1,&audio_tag);
     struct Method{const char *name;SQFUNCTION function;};for(auto m:{Method{"_get",audio_get},Method{"_set",audio_set},Method{"is_playing",audio_is_playing}}){sq_pushstring(v,m.name,-1);sq_newclosure(v,m.function,0);sq_newslot(v,-3,SQFalse);}
     sq_createinstance(v,-1);sq_remove(v,-2);sq_setinstanceup(v,-1,instance.release());sq_setreleasehook(v,-1,release_audio);
-    printf("AUDIO loaded type=%d path=%s samples=%u\n",(int)type,logical.c_str(),(unsigned)sound.frame_count);return 1;
+    if(probe_verbose())printf("AUDIO loaded type=%d path=%s samples=%u\n",(int)type,logical.c_str(),(unsigned)sound.frame_count);return 1;
 }
 static SQInteger audio_play(HSQUIRRELVM v){
     if(sq_gettop(v)!=2 && sq_gettop(v)!=3)return sq_throwerror(v,"_audio_play(sound[, repeats])");
     auto s=audio_instance(v,2);if(!s)return sq_gettype(v,2)==OT_NULL?0:SQ_ERROR;SQInteger repeats=1;
     if(sq_gettop(v)==3 && SQ_FAILED(sq_getinteger(v,3,&repeats)))return sq_throwerror(v,"audio repeats must be integer");
-    try{host(v).audio.play(s,repeats);printf("AUDIO play repeats=%d\n",(int)repeats);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
+    try{host(v).audio.play(s,repeats);if(probe_verbose())printf("AUDIO play repeats=%d\n",(int)repeats);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}
 }
 static SQInteger audio_stop(HSQUIRRELVM v){if(sq_gettop(v)!=2)return sq_throwerror(v,"_audio_stop(sound)");auto s=audio_instance(v,2);if(s)host(v).audio.stop(s);return 0;}
 static SQInteger audio_volume(HSQUIRRELVM v){
@@ -1703,8 +1772,21 @@ static void write_pads(HSQUIRRELVM v,const int *states){
         const int *st=states+(pad-1)*32;
         bool released=true;for(int i=4;i<32;i++)if(st[i])released=false;
         int &w=wait[pad-1];if(released)w=0;else if(w>0)--w;
-        sq_pushroottable(v);char name[8];snprintf(name,sizeof name,"_vpad%d",pad);sq_pushstring(v,name,-1);
-        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){sq_pushstring(v,pad_fields[i],-1);sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);}
+        sq_pushroottable(v);char name[]="_vpad0";name[5]+=(char)pad;sq_pushstring(v,name,6);
+        if(SQ_SUCCEEDED(sq_rawget(v,-2)))for(int i=0;i<32;i++){
+#ifdef __EMSCRIPTEN__
+            auto &key=host(v).pad_keys[i];
+            if(sq_type(key)==OT_STRING)sq_pushobject(v,key);
+            else{
+                sq_pushstring(v,pad_fields[i],-1);
+                sq_getstackobj(v,-1,&key);
+                sq_addref(v,&key);
+            }
+#else
+            sq_pushstring(v,pad_fields[i],-1);
+#endif
+            sq_pushinteger(v,!(i>=4 && w!=0)?st[i]:0);sq_newslot(v,-3,SQFalse);
+        }
         sq_settop(v,top);
     }
 }
@@ -2139,7 +2221,7 @@ static SQInteger space_handle_call(HSQUIRRELVM v,int operation){try{
     if(operation==0&&sq_gettype(v,2)==OT_NULL)return 0;
     // The native reads the handle with sq_getinteger (default 0); a non-integer is a no-op.
     SQInteger id=0;if(SQ_FAILED(sq_getinteger(v,2,&id)))return 0;
-    if(operation==0)host(v).space.remove((uint32_t)id);else if(operation==1){host(v).space.commit(v,(uint32_t)id);auto e=host(v).space.get(id);if(e&&host(v).space.commits()<=3)printf("VSPACE commit flags=%u pos=%d,%d rect=%d,%d,%d,%d shape=%d mask=%u barrier=%u\n",e->flags,e->x,e->y,e->left,e->top,e->width,e->height,e->shape,e->mask,e->barrier);}else host(v).space.restore(v,(uint32_t)id);return 0;
+    if(operation==0)host(v).space.remove((uint32_t)id);else if(operation==1){host(v).space.commit(v,(uint32_t)id);auto e=host(v).space.get(id);if(probe_verbose()&&e&&host(v).space.commits()<=3)printf("VSPACE commit flags=%u pos=%d,%d rect=%d,%d,%d,%d shape=%d mask=%u barrier=%u\n",e->flags,e->x,e->y,e->left,e->top,e->width,e->height,e->shape,e->mask,e->barrier);}else host(v).space.restore(v,(uint32_t)id);return 0;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger space_unregist(HSQUIRRELVM v){return space_handle_call(v,0);}
 static SQInteger space_commit(HSQUIRRELVM v){return space_handle_call(v,1);}
@@ -2346,7 +2428,7 @@ static void memory_report(unsigned frame){
 #endif
     size_t images=0,image_bytes=0;
 #ifdef TH175_SDL
-    for(auto *i:ProbeSDL::Image::live()){++images;image_bytes+=(size_t)i->width*i->height*4*i->frames.size();}
+    for(auto *i:ProbeSDL::Image::live()){++images;image_bytes+=(size_t)i->width*i->height*4*(i->strip?i->frame_count():i->frames.size());}
 #endif
     size_t sounds=0,decoded=0,pcm_bytes=0;
 #ifdef TH175_SDL
@@ -2370,6 +2452,9 @@ static void memory_report_vm(HSQUIRRELVM v,unsigned frame){
         );fflush(stdout);
 }
 static void close_vm(HSQUIRRELVM v){if(host(v).liquid_diagnostic){fclose(host(v).liquid_diagnostic);host(v).liquid_diagnostic=nullptr;}
+#ifdef __EMSCRIPTEN__
+    for(auto &key:host(v).pad_keys)if(sq_type(key)==OT_STRING)sq_release(v,&key);
+#endif
     // With original seeds: how often other start bounds would have changed a barrier check.
     {auto &s=host(v).space;if(!s.seeds.empty())fprintf(stderr,"vspace fresh barrier checks %llu: zero bounds differ %llu, first bounds differ %llu; seeds used %zu of %zu%s\n",
         (unsigned long long)s.fresh_checks,(unsigned long long)s.fresh_zero_differs,(unsigned long long)s.fresh_real_differs,s.next_seed,s.seeds.size(),s.seeds_lost?" (lost sync)":"");}host(v).objects.close();host(v).space.close();host(v).cgs.clear(v);probe_plang::closing()=true;sq_close(v);}
@@ -2391,6 +2476,8 @@ EM_JS(void,browser_error,(const char *message),{
     Module['th175Status']={...(Module['th175Status']||{}),phase:'failed',error:UTF8ToString(message)};
 });
 struct BrowserSession {
+    unsigned overloaded=0;
+    double recent_tick_ms=0;
     std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0;
     FILE *frame_hashes;   // --frame-hashes, numbered as the desktop loop numbers them
     std::vector<std::array<unsigned,3>> capture_ranges;std::string capture_dir;   // --capture-frames, --capture-dir
@@ -2469,12 +2556,22 @@ static void browser_frame(void *argument){
     if(perf.last_call)perf.call_gap_max=std::max(perf.call_gap_max,now-perf.last_call);
     perf.last_call=now;
     if(owed>max_ticks*step){++perf.capped;perf.capped_ms+=owed-max_ticks*step;}
+    // Four ticks can hide an occasional hitch. When every callback exhausts
+    // that allowance, drawing four pictures per present only adds latency.
+    // Keep the fixed step, all updates, draws and the same debt cap.
+    if(owed>=max_ticks*step)session.overloaded=std::min(3u,session.overloaded+1);
+    else if(owed+slack<2*step)session.overloaded=0;
+    // Avoid spending several display intervals inside one callback when
+    // already close to the CPU budget. Carry the outstanding time forward
+    // unchanged and allow a second update before the four-step debt cap.
+    const bool busy=session.recent_tick_ms>step*0.62;
+    const int batch_limit=busy && owed<2.5*step ? 1 : (busy || session.overloaded>=3 ? 2 : max_ticks);
     int ran=0;
     try{
       // Keep game time at 60 Hz across display refresh rates and RAF jitter.
       // Bound catch-up after browser suspension instead of replaying lost minutes.
       bool drew=false,stopped=false;
-      for(int ticks=0;ticks<max_ticks && session.remaining+slack>=step;++ticks){
+      for(int ticks=0;ticks<batch_limit && session.remaining+slack>=step;++ticks){
         double part[BrowserPerf::parts]={},mark=emscripten_get_now();
         auto lap=[&](int index){const double t=emscripten_get_now();part[index]+=t-mark;mark=t;};
         session.remaining-=step;
@@ -2496,7 +2593,7 @@ static void browser_frame(void *argument){
         h.sdl->queue_audio(h.audio.mix(800));
         lap(2);
         // Submit after the final draw, before the next script can resize the window.
-        if(drew && session.remaining+slack<step){h.sdl->present();drew=false;lap(3);perf.present(mark);}
+        if(drew && (session.remaining+slack<step || ticks+1==batch_limit)){h.sdl->present();drew=false;lap(3);perf.present(mark);}
         ++session.frames;
         const auto &trace = th175_trace::state();
         if(session.frames<session.limit) {
@@ -2513,8 +2610,18 @@ static void browser_frame(void *argument){
         lap(0);perf.tick(session.frames,part,v);++ran;
       }
       ++perf.per_call[ran];
+      if(ran){
+          const double cost=std::min(2*step,(emscripten_get_now()-now)/ran);
+          session.recent_tick_ms+=(cost-session.recent_tick_ms)*0.125;
+      }
       // An early stop may leave the final image waiting for submission.
       if(drew){h.sdl->present();perf.present(emscripten_get_now());}
+      // At most one upload between batches. A draw that gets there first
+      // prepares its own strip, so no sprite has to wait for an idle frame.
+      if(!stopped && ran==1 && !session.script_only && !h.sdl->pending_strips.empty() &&
+         emscripten_get_now()-now<step*0.4)h.sdl->warm_strip();
+      else if(!stopped && ran==1 && session.remaining<step && emscripten_get_now()-now<step*0.56)
+          h.audio.read_ahead();
       if(stopped){
           emscripten_cancel_main_loop();
           th175_trace::finish();
@@ -2679,8 +2786,7 @@ int main(int argc,char **argv) {
             // Native font_ft loads the mounted default face before scripts run.
             auto font=h.files.find(hash_path("data/font/default.fnt"));
             if(font!=h.files.end()){
-                std::ifstream input(font->second,std::ios::binary);if(!input)throw std::runtime_error("cannot read default font resource");
-                std::vector<char> bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+                std::vector<char> bytes;if(!read_mounted(font->second,bytes))throw std::runtime_error("cannot read default font resource");
                 h.fonts.add("_default",bytes);printf("FONT loaded mounted default bytes=%u\n",(unsigned)bytes.size());
             }
             if(!selftest_png.empty()){h.sdl->selftest(selftest_png,selftest_wav);close_vm(v);return 0;}
@@ -2720,8 +2826,7 @@ int main(int argc,char **argv) {
         // plang story VM (game.exe PLang + plang.avs PLangEx + lang_squirrel SqFunction).
         probe_plang::install(v,[&h](const std::string &path,std::vector<char> &bytes){
             auto found=h.files.find(hash_path(normalize(path)));if(found==h.files.end())return false;
-            std::ifstream input(found->second.c_str(),std::ios::binary);if(!input)return false;
-            bytes.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());return true;
+            return read_mounted(found->second,bytes);
         },reg);}
     if(!bare){reg(v,"_system_get_fileattributesraw",file_attributes);reg(v,"_system_find_file",find_file);reg(v,"_system_get_filename",find_filename);reg(v,"_system_find_next",find_advance);reg(v,"_system_find_close",find_close);register_file(v);}
     if(!bare) {

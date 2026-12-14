@@ -1,0 +1,36 @@
+{
+  "role": "yorigami_js",
+  "difficulty": "normal",
+  "stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "ending": "yorigami_js",
+  "frames": 83182,
+  "checks": 1386,
+  "knockdowns": 0,
+  "continues": 0,
+  "replay": "replays/yorigami_js-normal-windows-live.rpy",
+  "replayBytes": 245225,
+  "replaySha256": "ad8c7ad5509725ffdf2510b8e39c953b316668445e27fc0728172721b664bf02",
+  "identity": "ae3-c26abc4cbab6068a6a374acc92c58cc6cce87aab05ad80ffe286231f5531d9e2",
+  "audit": {
+    "verified": true,
+    "frames": 83182,
+    "checks": 1386,
+    "replaySha256": "ad8c7ad5509725ffdf2510b8e39c953b316668445e27fc0728172721b664bf02",
+    "identicalCanonicalFinalSave": true,
+    "error": null,
+    "statusSha256": "fdf99e63ba15fe4c4e8be818e70962238760a1365ac81de74e1985d1d3706dd7",
+    "recordingSaveSha256": "d90b5cf71270b3254a76e39f49a34641c19c75eb1d908981dcc2515ff4396eeb",
+    "playbackSaveSha256": "d90b5cf71270b3254a76e39f49a34641c19c75eb1d908981dcc2515ff4396eeb",
+    "attempts": 1,
+    "auditRunId": "a3-final-6a57a7-v"
+  },
+  "verification": "Full ordered Normal story and ending, zero knockdowns and continues. Independent Windows replay checks all embedded 60-frame sync hashes and canonical final save."
+}

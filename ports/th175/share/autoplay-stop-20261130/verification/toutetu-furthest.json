@@ -1,0 +1,23 @@
+{
+  "qualified": false,
+  "audit": {
+    "verified": true,
+    "frames": 123169,
+    "checks": 2052,
+    "mismatches": 0,
+    "missingChecks": 0,
+    "status": "frames 123169\nplayback 123169 123169\nsync 2052 0 0\n",
+    "replaySha256": "68bd238f9b190e99f3c2432475bf14b136b222596616279b2c59958e129087e2",
+    "recordingSaveSha256": "d44a88aa4a526f5b6b54fca9a3a5284476d38b3ee65738ec0f44d225788530b5",
+    "playbackSaveSha256": "d44a88aa4a526f5b6b54fca9a3a5284476d38b3ee65738ec0f44d225788530b5",
+    "identicalCanonicalFinalSave": true,
+    "observedAt": "2026-11-30T04:16:27.938158+08:00",
+    "checkInterval": 60
+  },
+  "knockdowns": 2,
+  "continues": 1,
+  "endingPersisted": false,
+  "furthestChapter": 8,
+  "furthestPhase": 4,
+  "phaseIndexing": "zero-based"
+}

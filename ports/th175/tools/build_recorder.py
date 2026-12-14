@@ -34,13 +34,13 @@ game.exe (Steam: right-click the game > Manage > Browse local files).
 Record: run th175rec.exe instead of game.exe and play. When you close the
 game, the replay is saved in the "replays" folder of the game folder.
 
-Watch: drag a .th175r file onto th175rec.exe (or run
-"th175rec.exe file.th175r"). The game plays the recording and closes at its
+Watch: drag a .rpy file onto th175rec.exe (or run
+"th175rec.exe file.rpy"). The game plays the recording and closes at its
 end. Watching never changes your own save: the replay carries the save it
 started from and uses a copy of it.
 
 While watching: P pauses and resumes, holding Tab plays at 4x speed.
-"th175rec.exe --speed 4 file.th175r" plays the whole replay faster
+"th175rec.exe --speed 4 file.rpy" plays the whole replay faster
 (up to 16). Speed and pauses do not change what happens in the replay.
 
 Notes
@@ -49,13 +49,15 @@ Notes
   not used (Steam does not need to be running). During playback your own
   controllers do nothing; the recorded ones play.
 - A replay covers a whole session from the title screen.
+- New replays include compact collision initialization data and require both
+  the updated EXE and DLL. This player also reads older replay files.
 - If a replay goes out of sync, the program says at which frame.
 
 th175 录像 mod（非官方）
 - 安装：把 th175rec.exe 和 th175rec.dll 放到游戏目录（game.exe 旁边）。
 - 录制：用 th175rec.exe 启动游戏并正常游玩，关闭游戏后录像保存在游戏目录的 replays 文件夹。
-- 回放：把 .th175r 文件拖到 th175rec.exe 上。回放使用录像自带的存档副本，不会改动你的存档。
-- 回放时按 P 暂停/继续，按住 Tab 以 4 倍速播放；"th175rec.exe --speed 4 文件.th175r" 整段加速（最多 16 倍）。加速和暂停不改变录像的内容。
+- 回放：把 .rpy 文件拖到 th175rec.exe 上。回放使用录像自带的存档副本，不会改动你的存档。
+- 回放时按 P 暂停/继续，按住 Tab 以 4 倍速播放；"th175rec.exe --speed 4 文件.rpy" 整段加速（最多 16 倍）。加速和暂停不改变录像的内容。
 - 只能在同一游戏版本上回放。录制键盘、XInput 和 DirectInput 手柄；Steam Input 不录制。回放时你自己的手柄不起作用，播放的是录下的操作。
 """
 

@@ -1,0 +1,19 @@
+{
+  "audit": {
+    "verified": true,
+    "frames": 22948,
+    "checks": 382,
+    "mismatches": 0,
+    "missingChecks": 0,
+    "status": "frames 22948\nplayback 22948 22948\nsync 382 0 0\n",
+    "replaySha256": "7dc609c3e74a1febf2837ae570185e491bba47eeb9365036df86ba33ee7212f5",
+    "recordingSaveSha256": "929348805087facd73fe5029308d9dc7ebd42977ccd4deb8f930c97cd114bd15",
+    "playbackSaveSha256": "929348805087facd73fe5029308d9dc7ebd42977ccd4deb8f930c97cd114bd15",
+    "identicalCanonicalFinalSave": true,
+    "observedAt": "2026-11-30T01:28:30.396509+08:00",
+    "checkInterval": 60
+  },
+  "fullCampaignWin": false,
+  "chapter8PracticeWin": true,
+  "knockdowns": 0
+}
