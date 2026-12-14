@@ -1,4 +1,5 @@
 import createTh175 from './th175.mjs';
+import {warmPngs} from './png-warmup.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 import {mountTouchPad} from './touch-pad.mjs';
 const canvas=document.querySelector('#canvas'),button=document.querySelector('#start'),status=document.querySelector('#status');
@@ -111,7 +112,13 @@ async function loadSelectedPackages(files){
       worker.onmessage=({data})=>{
         try{
           if(data.type==='batch'){
-            for(const row of data.entries){core.FS.writeFile('/assets/'+row.hash,row.bytes,{canOwn:true});hashes.push(row.hash);}
+            const assets=core.th175Assets??=new Map();
+            for(const row of data.entries){
+              const path='/assets/'+row.hash;
+              core.FS.writeFile(path,row.bytes,{canOwn:true});
+              assets.set(parseInt(row.hash,16),row.bytes);
+              hashes.push(row.hash);
+            }
             worker.postMessage({type:'ack'});
           }else if(data.type==='progress')status.textContent='导入原版资源 '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
           else if(data.type==='done')resolve(data.result);
@@ -176,6 +183,7 @@ button.addEventListener('click',async()=>{
     // --play runs to the replay's last frame; its starting saves go to /userdata/playback,
     // never over the player's own (entry_probe.cpp).
     if(replayBytes){core.FS.writeFile('/replay.th175r',replayBytes);args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    warmPngs(core);
     core.callMain(configureOracle?configureOracle(core,args):args);
     if(!core.th175Status)throw Error(replayError?'录像无法播放：'+replayError:'游戏未进入帧循环');
     button.hidden=true;document.querySelector('#import').hidden=true;

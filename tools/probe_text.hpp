@@ -188,9 +188,16 @@ template<class P> void build_cells(Bitmap &out,const std::vector<const P*> &orde
 }
 // font_ft default gamma/quantization, confirmed against all 256 snapshot LUT entries.
 inline unsigned char coverage(unsigned char value){
-    int power=(int)(std::pow(value/255.0,(double)0.6f)*255.0);
-    int scaled=std::min(255,std::max(0,(int)((power*2)/1.9)));
-    return value<15?(scaled&0xf0):(scaled|0x0f);
+    static const auto lut=[](){
+        std::array<unsigned char,256> table{};
+        for(int i=0;i<256;++i){
+            int power=(int)(std::pow(i/255.0,(double)0.6f)*255.0);
+            int scaled=std::min(255,std::max(0,(int)((power*2)/1.9)));
+            table[i]=i<15?(scaled&0xf0):(scaled|0x0f);
+        }
+        return table;
+    }();
+    return lut[value];
 }
 class Fonts {
     struct Face {

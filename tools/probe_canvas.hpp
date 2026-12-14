@@ -78,7 +78,18 @@ struct Canvas {
         std::array<int32_t,4> clip_area={{-1,-1,-1,-1}};   // ClipArea: left, top, right, bottom (-1 if not an integer)
     };
     size_t capacity,begin=0,write=0,read=0,end=0,published_begin=0,published_end=0;
-    std::vector<Command> commands;
+    // Large layer canvases reserve 25,600 slots each. Materialize pages on
+    // first write without moving existing commands or changing ring indices.
+    struct Pages {
+        static constexpr size_t slots=64;
+        std::vector<std::unique_ptr<Command[]>> pages;
+        explicit Pages(size_t n):pages((n+slots-1)/slots){}
+        Command &operator[](size_t i){
+            auto &page=pages[i/slots];
+            if(!page)page=std::make_unique<Command[]>(slots);
+            return page[i%slots];
+        }
+    } commands;
     std::shared_ptr<ProbeSDL::Image> target;
     size_t last=(size_t)-1;int filter=2;std::array<float,2> render_origin={{0,0}};
     // set_clippingarea (0f388530 -> Canvas +0x60, 0f378200) queues command type 9; the
@@ -107,13 +118,13 @@ struct Canvas {
             if(!reported_full){reported_full=true;printf("CANVAS queue full capacity=%u: commands dropped until it drains\n",(unsigned)capacity);}
             dropped=Command();dropped.kind=kind;last=(size_t)-1;return dropped;
         }
-        commands[write]=Command();commands[write].kind=kind;last=write;write=next;return commands[last];
+        auto &slot=commands[write];slot=Command();slot.kind=kind;last=write;write=next;return slot;
     }
     void clear(){append(Clear);}
     void origin(int x,int y){append(Origin).transform.translate={{(float)x,(float)y}};}
     Command &plot(const std::shared_ptr<ProbeSDL::Image> &image){
         // Multi-frame GIFs reach here only through a FramePointer (frame set by the caller).
-        if(!image || image->frames.empty())throw std::runtime_error("canvas.plot requires an image");
+        if(!image || image->frame_count()==0)throw std::runtime_error("canvas.plot requires an image");
         Command &command=append(Draw);command.image=image;return command;
     }
     Command *last_draw(){return last!=(size_t)-1 && commands[last].kind==Draw?&commands[last]:nullptr;}
@@ -187,6 +198,8 @@ public:
         const bool web_batch=false;
 #endif
         std::unique_ptr<ProbeGL::DrawBatch> batch;
+        std::vector<SDL_Texture*> sources;
+        sources.reserve(4);
         const auto finish_batch=[&]{
             if(batch){batch->check_error();batch.reset();}
         };
@@ -258,13 +271,18 @@ public:
                 // top to bottom (unless it was loaded with frameset combining off): frame k
                 // samples v = f32((k*height + y) / total), which shaders that work from the
                 // texture coordinate see too (notes/28 round 10).
+#ifdef __EMSCRIPTEN__
+                if(!image->pending_strip.empty()){finish_batch();backend.prepare_strip(*image);}
+                for(auto &extra:command.extra)if(!extra->pending_strip.empty()){finish_batch();backend.prepare_strip(*extra);}
+#endif
                 bool strip=image->strip && !command.text;
-                int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frames.size():0;
+                int strip_offset=strip?(int)command.frame*image->height:0,strip_height=strip?image->height*(int)image->frame_count():0;
                 auto quad=command.sprite?sprite_geometry(image->width,image->height,command.sprite_rect,transform,screen_width,screen_height,strip_offset,strip_height):geometry(image->width,image->height,transform,screen_width,screen_height,strip_offset,strip_height);
                 if(!trace_prefix.empty()){trace_quad_=quad;trace_has_quad_=true;}
-                struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),old(s.values),change(c){}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
+                struct ConstantsRestore{ProbeGL::Shader &shader;std::vector<float> old;bool change;ConstantsRestore(ProbeGL::Shader &s,bool c):shader(s),change(c){if(change)old=s.values;}~ConstantsRestore(){if(change)shader.values=std::move(old);}} constants(*shader,(bool)command.text);
                 if(command.text){if(shader->values.size()<2)shader->values.resize(2);shader->values[0]=1.0f/image->width;shader->values[1]=1.0f/image->height;}
-                std::vector<SDL_Texture*> sources={strip?image->strip:image->frames.at(command.text?0:command.frame)};for(auto &image:command.extra)sources.push_back(image->frames.at(0));
+                sources.clear();sources.push_back(strip?image->strip:image->frames.at(command.text?0:command.frame));
+                for(auto &image:command.extra)sources.push_back(image->frames.at(0));
                 // Geometry is normalized against the screen; preserve its pixel
                 // coordinates when the selected offscreen target is smaller.
                 int viewport_width=screen_width,viewport_height=screen_height;

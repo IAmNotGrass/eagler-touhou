@@ -3,6 +3,7 @@
 // as original-file resources, saves in /savesth175. The game itself starts as on the
 // standalone page (shell.mjs): the packages are decrypted in a worker into /assets.
 import createTh175 from './th175.mjs';
+import {warmPngs} from './png-warmup.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 import {launcherInput} from './launcher-input.mjs';
 
@@ -47,7 +48,13 @@ async function importOriginals(){
       worker.onmessage=({data})=>{
         try{
           if(data.type==='batch'){
-            for(const row of data.entries){core.FS.writeFile('/assets/'+row.hash,row.bytes,{canOwn:true});hashes.push(row.hash);}
+            const assets=core.th175Assets??=new Map();
+            for(const row of data.entries){
+              const path='/assets/'+row.hash;
+              core.FS.writeFile(path,row.bytes,{canOwn:true});
+              assets.set(parseInt(row.hash,16),row.bytes);
+              hashes.push(row.hash);
+            }
             worker.postMessage({type:'ack'});
           }else if(data.type==='progress'){
             loading.textContent='正在准备游戏数据… '+Math.floor(data.loadedBytes/data.totalBytes*100)+'%';
@@ -152,6 +159,7 @@ async function command(m){
     // to its last frame, with the starting saves it carries (as the standalone page's --play).
     const replay=localStorage.getItem('th175.playReplay');
     if(replay){core.FS.writeFile('/replay.th175r',Uint8Array.from(atob(replay),c=>c.charCodeAt(0)));args.splice(args.indexOf('--frames'),2,'--play','/replay.th175r');}
+    warmPngs(core);
     core.callMain(args);
     if(!core.th175Status)throw Error('TH175 did not enter its frame loop');
     launched=true;firstFrame=false;

@@ -10,6 +10,7 @@
 #include "probe_gif.hpp"
 #include "probe_gl.hpp"
 #include <cstdio>
+#include <deque>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -33,8 +34,14 @@ public:
         // stacked top to bottom in one texture, as composition does (0f37d3e0 hands the
         // flag to the loader; toutetu.nut turns it off for its sprites, which then have a
         // texture per frame): drawn with v = f32((k*height+y)/total) (notes/28 round 10).
-        // `frames` keeps one texture per frame as well, for the rest of the host.
+        // Web combined animations can have just the strip. Their frame count
+        // and geometry are available before the first texture upload.
         SDL_Texture *strip=nullptr;bool combined=false;
+        size_t frame_count()const{return frames.empty()?delays.size():frames.size();}
+#ifdef __EMSCRIPTEN__
+        std::vector<char> pending_strip;
+        uint32_t pending_png_key=0,pending_gif_key=0;
+#endif
         // Live images, for the host's --memstat report.
         static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
         Image(){live().insert(this);}
@@ -52,7 +59,70 @@ public:
         std::unique_ptr<Image> result(new Image);result->width=width;result->height=height;
         result->frames.push_back(texture);result->delays.push_back(0);return result;
     }
-    std::unique_ptr<Image> image(const std::vector<char> &bytes,bool combine=true) {
+#ifdef __EMSCRIPTEN__
+    // Keep dimensions and timelines synchronous. Single frames can also
+    // be used as auxiliary textures; prepare those before binding the batch.
+    std::deque<std::weak_ptr<Image>> pending_strips;
+    std::shared_ptr<Image> stage_png(std::vector<char> &bytes,uint32_t key){
+        if(!key || bytes.size()<33 || std::memcmp(bytes.data(),"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",16))return {};
+        const auto *p=(const unsigned char*)bytes.data();
+        const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
+        const uint32_t w=be32(p+16),h=be32(p+20);
+        if(!w || !h || w>2048 || h>2048 || w*h>512*1024)return {};
+        auto result=std::make_shared<Image>();
+        result->width=w;result->height=h;result->delays.push_back(0);
+        result->pending_strip.swap(bytes);result->pending_png_key=key;
+        if(pending_strips.size()<512)pending_strips.push_back(result);
+        return result;
+    }
+    std::shared_ptr<Image> stage_strip(std::vector<char> &bytes,int w,int h,const std::vector<unsigned> &delays){
+        if(delays.empty() || w<=0 || h<=0 || delays.size()>16384u/h ||
+           (size_t)w*h*delays.size()>512*1024 || getenv("TH175_NO_GIF_STRIP"))return {};
+        auto result=std::make_shared<Image>();
+        result->width=w;result->height=h;result->combined=delays.size()>1;
+        for(auto delay:delays)result->delays.push_back((int)delay*10);
+        result->pending_strip.swap(bytes);
+        if(pending_strips.size()<512)pending_strips.push_back(result);
+        return result;
+    }
+    void prepare_strip(Image &target){
+        if(target.pending_gif_key && EM_ASM_INT({
+            const cache=Module['th175Png'];
+            return cache && cache.ready($0>>>0)?1:0;
+        },target.pending_gif_key)){
+            // Width, height and frame count come from the original file.
+            // Only the pixel decode is speculative. Never change the timeline.
+            const int w=target.width,h=target.height*(int)target.frame_count();
+            std::vector<unsigned char> pixels((size_t)w*h*4);
+            if(EM_ASM_INT({
+                return Module['th175Png'].take($0>>>0,$1,$2,$3,HEAPU8)?1:0;
+            },target.pending_gif_key,w,h,pixels.data())){
+                auto surface=SDL_CreateSurfaceFrom(w,h,SDL_PIXELFORMAT_RGBA32,pixels.data(),w*4);
+                if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom GIF"));
+                SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);
+                SDL_DestroySurface(surface);
+                if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface GIF"));
+                if(target.combined)target.strip=texture;
+                else target.frames.push_back(texture);
+                std::vector<char>().swap(target.pending_strip);
+                return;
+            }
+        }
+        auto decoded=image(target.pending_strip,true,target.pending_png_key,target.combined);
+        if((target.combined && !decoded->strip) || decoded->width!=target.width || decoded->height!=target.height ||
+           decoded->frame_count()!=target.frame_count())throw std::runtime_error("decoded image disagrees with metadata");
+        std::swap(target.strip,decoded->strip);
+        target.frames.swap(decoded->frames);
+        std::vector<char>().swap(target.pending_strip);
+    }
+    void warm_strip(){
+        while(!pending_strips.empty()){
+            auto next=pending_strips.front().lock();pending_strips.pop_front();
+            if(next && !next->pending_strip.empty()){prepare_strip(*next);break;}
+        }
+    }
+#endif
+    std::unique_ptr<Image> image(const std::vector<char> &bytes,bool combine=true,uint32_t key=0,bool strip_only=false) {
         std::unique_ptr<Image> image(new Image);
         if(bytes.size()>=12 && std::memcmp(bytes.data(),"RenderTarget",12)==0) {
             std::istringstream definition(std::string(bytes.begin(),bytes.end()));std::string line;std::getline(definition,line);
@@ -75,6 +145,7 @@ public:
         } else if(bytes.size()>=6 && (std::memcmp(bytes.data(),"GIF89a",6)==0 || std::memcmp(bytes.data(),"GIF87a",6)==0)) {
             probe_gif::Image decoded=probe_gif::decode(bytes);image->width=decoded.width;image->height=decoded.height;
             for(auto &frame:decoded.frames) {
+                if(strip_only){image->delays.push_back(frame.delay_ms);continue;}
                 SDL_Surface *surface=SDL_CreateSurfaceFrom(decoded.width,decoded.height,SDL_PIXELFORMAT_RGBA32,frame.rgba.data(),decoded.width*4);
                 if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom"));
                 SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);SDL_DestroySurface(surface);
@@ -93,7 +164,7 @@ public:
             }
         } else {
             if(bytes.size()<8 || std::memcmp(bytes.data(),"\x89PNG\r\n\x1a\n",8)!=0)throw std::runtime_error("unsupported image/resource format");
-            SDL_Texture *texture=png(bytes);image->frames.push_back(texture);image->delays.push_back(0);
+            SDL_Texture *texture=png(bytes,key);image->frames.push_back(texture);image->delays.push_back(0);
             // Image files are the only textures with a mip chain in the original (d3dx11
             // loads them with every level; GIF strips, render targets and textures made from
             // pixels have one). ProbeGL builds the chain when a shader samples one on units 1-3.
@@ -214,8 +285,29 @@ public:
         if(!SDL_RenderPresent(renderer_))throw std::runtime_error(error("SDL_RenderPresent"));
 
     }
-    SDL_Texture *png(const std::vector<char> &bytes) {
-        SDL_Surface *surface=SDL_LoadPNG_IO(SDL_IOFromConstMem(bytes.data(),bytes.size()),true);
+    SDL_Texture *png(const std::vector<char> &bytes,uint32_t key=0) {
+        SDL_Surface *surface=nullptr;
+#ifdef __EMSCRIPTEN__
+        // Only immutable mounted PNGs can seed this cache. Texture creation,
+        // mipmaps and all resource handles stay on the ordinary loading path.
+        if(key && bytes.size()>=24 && EM_ASM_INT({
+            const cache=Module['th175Png'];
+            return cache && cache.ready($0>>>0) ? 1 : 0;
+        },key)){
+            const auto *p=(const unsigned char*)bytes.data();
+            const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
+            const uint32_t w=be32(p+16),h=be32(p+20);
+            if(w && h && w<=2048 && h<=2048)surface=SDL_CreateSurface(w,h,SDL_PIXELFORMAT_RGBA32);
+            if(surface && (surface->pitch!=(int)(w*4) || !EM_ASM_INT({
+                return Module['th175Png'].take($0>>>0,$1,$2,$3,HEAPU8) ? 1 : 0;
+            },key,w,h,surface->pixels))){
+                SDL_DestroySurface(surface);surface=nullptr;
+            }
+        }
+#else
+        (void)key;
+#endif
+        if(!surface)surface=SDL_LoadPNG_IO(SDL_IOFromConstMem(bytes.data(),bytes.size()),true);
         if(!surface)throw std::runtime_error(error("SDL_LoadPNG_IO"));
         // The original uploads every image as R8G8B8A8; an RGB PNG (title/logo_01.png and
         // 43 others) gets alpha 255. Left as RGB24, SDL makes an RGBX texture whose alpha the

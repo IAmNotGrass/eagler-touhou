@@ -75,22 +75,51 @@ static SQInteger tile_layer_put(HSQUIRRELVM v){try{auto o=tile_view(v);SQInteger
 static SQInteger tile_layer_clear(HSQUIRRELVM v){try{auto o=tile_view(v);if(sq_gettop(v)!=1)throw std::runtime_error("layer.clear()");auto &cells=o->tile_state->layers.at(o->tile_index);std::fill(cells.begin(),cells.end(),65535);return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger tile_layer_plot(HSQUIRRELVM v){try{
     auto o=tile_view(v);if(sq_gettop(v)!=2)throw std::runtime_error("layer.plot(canvas)");auto canvas=canvas_instance(v,2);if(!canvas)return SQ_ERROR;auto &s=*o->tile_state;
-    for(int y=0;y<s.rows;++y)for(int x=0;x<s.cols;++x){int xx=x*s.grid,yy=y*s.grid;if(xx<s.active[0]||xx>s.active[2]||yy<s.active[1]||yy>s.active[3])continue;uint16_t id=s.get(o->tile_index,x,y);auto c=s.chips.find(id);if(c==s.chips.end())continue;
+    // The active area tests the tile origin, including the right/bottom edge.
+    // Clamp before dividing so negative bounds and INT_MAX remain well-defined.
+    auto first=[&](int edge){return edge<=0?0:1+(edge-1)/s.grid;};
+    auto last=[&](int edge,int n){return edge<0?-1:std::min(n-1,edge/s.grid);};
+    int x0=first(s.active[0]),y0=first(s.active[1]),x1=last(s.active[2],s.cols),y1=last(s.active[3],s.rows);
+    for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+        int xx=x*s.grid,yy=y*s.grid;
+        uint16_t id=s.get(o->tile_index,x,y);auto c=s.chips.find(id);if(c==s.chips.end())continue;
         auto &command=canvas->plot(o->tile_images->at(id));command.sprite=true;command.sprite_rect=c->second.sprite.rect;command.transform.translate={{(float)xx,(float)yy}};
         if(!c->second.sprite.animated)command.sprite_prepared=c->second.sprite.prepared;   // the chip's Sprite: first draw has no area
     }host(v).composition.chain.reset();return 0;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static probe_tilemap::Bytes tile_read(HSQUIRRELVM v,const char *name){
     std::string path=normalize(name);if(path.empty())throw std::runtime_error("invalid tilemap resource path");auto file=host(v).files.find(hash_path(path));if(file==host(v).files.end())throw std::runtime_error("tilemap resource not mounted: "+path);
-    std::ifstream input(file->second,std::ios::binary);if(!input)throw std::runtime_error("tilemap resource cannot be opened");return probe_tilemap::Bytes(std::istreambuf_iterator<char>(input),{});
+    probe_tilemap::Bytes bytes;
+    if(!read_mounted(file->second,bytes))throw std::runtime_error("tilemap resource cannot be read");
+    return bytes;
 }
 static SQInteger tile_restore(HSQUIRRELVM v){try{
     const SQChar *definition,*map;SQBool unused=SQFalse;SQInteger count=sq_gettop(v);if((count!=3&&count!=4)||SQ_FAILED(sq_getstring(v,2,&definition))||SQ_FAILED(sq_getstring(v,3,&map))||(count==4&&SQ_FAILED(sq_getbool(v,4,&unused))))throw std::runtime_error("_tilemap_restorefile(definition, map[, load_unused])");
     // Original RestoreFile wrapper 0f3f77a0 returns no value for a missing file.
     for(auto name:{definition,map})if(!host(v).files.count(hash_path(normalize(name)))){printf("TILEMAP missing %s native_null=true\n",name);return 0;}
     auto state=std::make_shared<probe_tilemap::State>(probe_tilemap::restore(tile_read(v,definition),tile_read(v,map),unused!=0));auto images=std::make_shared<probe_canvas::TileImages>();std::map<std::string,std::shared_ptr<ProbeSDL::Image>> cache;
-    for(auto &entry:state->chips){const std::string &path=entry.second.sprite.path;auto image=cache.find(path);if(image==cache.end()){auto decoded=host(v).sdl->image(tile_read(v,path.c_str()));if(decoded->frames.size()!=1 && !entry.second.sprite.animated)throw std::runtime_error("multi-frame tile image without a Frameset");image=cache.emplace(path,std::move(decoded)).first;}images->emplace(entry.first,image->second);}
-    printf("TILEMAP restored cols=%d rows=%d grid=%d layers=%u chips=%u textures=%u\n",state->cols,state->rows,state->grid,(unsigned)state->layers.size(),(unsigned)state->chips.size(),(unsigned)cache.size());push_tile_map(v,state,images);return 1;
+    for(auto &entry:state->chips){
+        const auto &sprite=entry.second.sprite;
+        auto image=cache.find(sprite.path);
+        if(image==cache.end()){
+            auto bytes=tile_read(v,sprite.path.c_str());
+            std::shared_ptr<ProbeSDL::Image> decoded;
+            auto &sdl=*host(v).sdl;
+#ifdef __EMSCRIPTEN__
+            // Keep animated chip frames individually addressable as before.
+            if(bytes.size()>=13 && !std::memcmp(bytes.data(),"GIF89a",6)){
+                auto delays=probe_animation::gif_delays(bytes);
+                auto dimension=[&](int i){return (unsigned char)bytes[i]|((unsigned char)bytes[i+1]<<8);};
+                if(delays.size()==1)decoded=sdl.stage_strip(bytes,dimension(6),dimension(8),delays);
+            }else decoded=sdl.stage_png(bytes,hash_path(normalize(sprite.path)));
+#endif
+            if(!decoded)decoded=sdl.image(bytes);
+            if(decoded->frame_count()!=1 && !sprite.animated)throw std::runtime_error("multi-frame tile image without a Frameset");
+            image=cache.emplace(sprite.path,std::move(decoded)).first;
+        }
+        images->emplace(entry.first,image->second);
+    }
+    if(probe_verbose())printf("TILEMAP restored cols=%d rows=%d grid=%d layers=%u chips=%u textures=%u\n",state->cols,state->rows,state->grid,(unsigned)state->layers.size(),(unsigned)state->chips.size(),(unsigned)cache.size());push_tile_map(v,state,images);return 1;
 }catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger tile_destroy(HSQUIRRELVM v){try{if(sq_gettop(v)!=2)throw std::runtime_error("_tilemap_destroy(map)");auto o=tile_view(v,2);o->tile_state->destroyed=true;o->tile_images->clear();return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}}
 static SQInteger tile_activearea(HSQUIRRELVM v){try{if(sq_gettop(v)!=6)throw std::runtime_error("_tilemap_set_activearea(map,x,y,width,height)");auto o=tile_view(v,2);SQInteger a[4];for(int i=0;i<4;++i)if(SQ_FAILED(sq_getinteger(v,i+3,a+i)))throw std::runtime_error("tilemap active area must be integers");o->tile_state->active={{a[0],a[1],(int32_t)((uint32_t)a[0]+(uint32_t)a[2]),(int32_t)((uint32_t)a[1]+(uint32_t)a[3])}};return 0;}catch(const std::exception &e){return sq_throwerror(v,e.what());}}

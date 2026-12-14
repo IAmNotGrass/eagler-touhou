@@ -76,6 +76,9 @@ struct Grid {
     int32_t cols = 0, rows = 0;
     uint32_t count = 0;
     std::vector<int16_t> published, accum;       // particle counts per cell
+    // Most of the 3x padded grid is empty. Track the cells that need
+    // clearing instead of streaming through the entire world every tick.
+    std::vector<int32_t> dynamic_cells, published_cells, accum_cells;
     int32_t offsets[36] = {}, noffsets = 0;      // 0f51eb08 / 0f51eb98
 
     void build(int32_t cells_x, int32_t cells_y) {
@@ -93,6 +96,7 @@ struct Grid {
             for (int64_t dx = -3; dx < 4; ++dx)
                 if (std::sqrt((double)(dx * dx + dy * dy)) <= 3.0) offsets[noffsets++] = (int32_t)(cols * dy + dx);
         published.clear(); accum.clear();
+        dynamic_cells.clear();published_cells.clear();accum_cells.clear();
         if (count) { published.assign(count, 0); accum.assign(count, 0); }
     }
     bool cell(float x, float y, int32_t &index) const {
@@ -112,12 +116,19 @@ struct Grid {
         else return;
         if (p->stamp != version) { p->hnext = nullptr; p->hprev = nullptr; }
         Particle *old = (*bucket)[index];
+        if(!old && bucket==&dynamics)dynamic_cells.push_back(index);
         (*bucket)[index] = p;
         if (old) old->hprev = p;
         p->hnext = old;
         p->hprev = nullptr;
         p->stamp = version;
+        if(!accum[index])accum_cells.push_back(index);
         accum[index] = (int16_t)(accum[index] + 1);
+    }
+    void reset_dynamics(){
+        for(auto i:dynamic_cells)dynamics[i]=nullptr;
+        dynamic_cells.clear();
+        ++dynamic_version;
     }
     // 0f423630 (exclude = the particle itself) and 0f4237a0 (exclude = null).
     void around(float x, float y, const Particle *exclude, std::vector<Particle *> &out) const {
@@ -273,8 +284,7 @@ struct Engine {
     // Command 4 (0f422930)
     void clear_dynamics_now() {
         for (Particle *p = dynamic_head; p;) { Particle *n = p->next; remove(p); p = n; }
-        std::fill(grid.dynamics.begin(), grid.dynamics.end(), nullptr);
-        ++grid.dynamic_version;
+        grid.reset_dynamics();
     }
 
     void run(const Command &c) {
@@ -337,8 +347,7 @@ struct Engine {
             if (out) remove(p);
             p = next;
         }
-        std::fill(grid.dynamics.begin(), grid.dynamics.end(), nullptr);
-        ++grid.dynamic_version;
+        grid.reset_dynamics();
         for (Particle *p = dynamic_head; p; p = p->next) grid.insert(p);
         // Density, pressure system (0f423b60).
         for (Particle *p = dynamic_head; p; p = p->next) {
@@ -435,8 +444,10 @@ struct Engine {
     }
     void publish() {
         if (grid.published.empty() || grid.accum.empty()) return;
-        grid.published = grid.accum;
-        std::fill(grid.accum.begin(), grid.accum.end(), (int16_t)0);
+        grid.published.swap(grid.accum);
+        grid.published_cells.swap(grid.accum_cells);
+        for(auto i:grid.accum_cells)grid.accum[i]=0;
+        grid.accum_cells.clear();
     }
 
     // ---- one worker batch (0f4218b0, between two waits)

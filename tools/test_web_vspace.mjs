@@ -16,6 +16,38 @@ _vspace_unregist(h);collectgarbage();if(w.ref()!=null)throw "leaked entity";
 local C=class{handle=0;function _get(k){if(k=="x"){::_vspace_unregist(handle);return 5;}if(k=="y")return 6;throw "unknown";}};
 local p=C();local id=_vspace_regist(p,1);p.handle=id;_vspace_commit(id);_vspace_restore(id);
 print("WEB_VSPACE_OK");
+`},{name:'reads',flags:['--bare'],marker:'WEB_VM_READS_OK',source:`
+local parent={k=41};
+local t={x=1};
+t.setdelegate(parent);
+local name="x";
+if(t[name]!=1 || t.k!=41)throw "table or delegate";
+delete t.x;
+parent.x<-2;
+if(t[name]!=2)throw "stale slot";
+t.x<-3;
+for(local i=0;i<128;i++)t[i]<-i;
+if(t.x!=3 || t[83]!=83)throw "rehash";
+local a=[t,19];
+local idx=1;
+if(a[idx]!=19 || a[0].x!=3)throw "array";
+local caught=false;
+try { local unused=a[10]; } catch(e) { caught=true; }
+if(!caught)throw "missing bounds error";
+local calls=0;
+local Base=class { value=7; function read(){return this.value;} };
+local Child=class extends Base { function _get(k){calls++;return k=="missing"?17:null;} };
+local c=Child();
+if(c.read()!=7 || c["missing"]!=17 || calls!=1)throw "instance fallback";
+local key="read";
+c.value=9;
+if(c[key]()!=9 || calls!=1)throw "method binding";
+local target={z=4};
+t.w<-target.weakref();
+if(t.w.z!=4)throw "weak value";
+target=null;collectgarbage();
+if(t.w!=null)throw "dead weak value";
+print("WEB_VM_READS_OK");
 `},{name:'bare',flags:['--bare'],marker:'BARE_VSPACE_OK',source:'foreach(k in ["_vspace_regist","_vspace_commit","_vspace_restore","_vspace_unregist"])if(k in getroottable())throw "bare exposed native API";print("BARE_VSPACE_OK");'}];
 try{
  const page=await browser.newPage(),checks=[];await page.goto(option('--url','http://127.0.0.1:8176/'));

@@ -213,12 +213,12 @@ class ProbeGL {
         return true;
     }
     static GLuint texture(SDL_Texture *texture) {
-#ifdef TH175_GLES
-        Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER,0);
-#else
-        Sint64 id=SDL_GetNumberProperty(SDL_GetTextureProperties(texture),SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER,0);
-#endif
         SDL_PropertiesID props=SDL_GetTextureProperties(texture);
+#ifdef TH175_GLES
+        Sint64 id=SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER,0);
+#else
+        Sint64 id=SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER,0);
+#endif
         if(id<=0)throw std::runtime_error("SDL texture has no OpenGL texture object; use a renderer-native format");
 #ifndef TH175_GLES
         if(SDL_GetNumberProperty(props,SDL_PROP_TEXTURE_OPENGL_TEXTURE_TARGET_NUMBER,0)!=GL_TEXTURE_2D || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_W_FLOAT,0)!=1 || SDL_GetFloatProperty(props,SDL_PROP_TEXTURE_OPENGL_TEX_H_FLOAT,0)!=1)throw std::runtime_error("shader texture requires normalized GL_TEXTURE_2D coordinates");
@@ -238,10 +238,64 @@ public:
         SDL_Texture *target_=nullptr;
         GLuint output_=0;
 
+        // Never share the cache with another batch: SDL can change all these
+        // bindings between flushes. select_target only changes the FBO, and
+        // ensure_mips restores the active texture and unit 3's binding.
+        int width_=0,height_=0,blend_=-1,filter_=0,active_unit_=-1;
+        GLuint program_=0,inputs_[4]={},samplers_[4]={};
+        // SDL properties are guarded by a lock. Source lifetimes span the
+        // batch, so reuse the last lookup per unit until SDL takes over.
+        SDL_Texture *sources_[4]={};
+        GLuint names_[4]={};
+        bool mips_[4]={};
+        // Text, tile and effect textures frequently alternate on unit 0.
+        // All are owned by commands until this batch ends. Never carry SDL
+        // pointers across an upload, a draw batch boundary or a frame.
+        struct TextureName { SDL_Texture *source=nullptr; GLuint id=0; };
+        TextureName textures_[64];
+        GLuint name(SDL_Texture *source){
+            auto &entry=textures_[((uintptr_t)source>>5)&63];
+            if(entry.source!=source)entry={source,texture(source)};
+            return entry.id;
+        }
+        bool clipped_=false;
+        std::array<GLint,4> clip_={};
+        float tie_w_=0,tie_h_=0;
+        std::vector<float> vertices_,constants_;
+        size_t constant_words_=0;
+
+        // Pending vertices use the *current* GL state. Submit before changing
+        // any part of that state, including a texture binding or UBO contents.
+        // No deferred pointers to commands, shader values or SDL resources.
+#ifdef __EMSCRIPTEN__
+        bool pending_=false;
+        size_t source_count_=0;
+#endif
+        void flush_quads() noexcept {
+#ifdef __EMSCRIPTEN__
+            if(!pending_)return;
+            gl_.BufferData(GL_ARRAY_BUFFER,vertices_.size()*sizeof(float),vertices_.data(),GL_STREAM_DRAW);
+            gl_.DrawArrays(GL_TRIANGLES,0,(GLsizei)(vertices_.size()/8));
+            vertices_.clear();
+            pending_=false;
+#endif
+        }
+
+        void bind_input(int unit,GLuint input,GLuint sampler) {
+            if(inputs_[unit]!=input || samplers_[unit]!=sampler)flush_quads();
+            if(inputs_[unit]!=input){
+                if(active_unit_!=unit){gl_.ActiveTexture(GL_TEXTURE0+unit);active_unit_=unit;}
+                gl_.BindTexture(GL_TEXTURE_2D,input);
+                inputs_[unit]=input;
+            }
+            if(samplers_[unit]!=sampler){gl_.BindSampler(unit,sampler);samplers_[unit]=sampler;}
+        }
+
         void select_target(SDL_Texture *target) {
             if(target==target_)return;
+            flush_quads();
             if(target){
-                output_=texture(target);
+                output_=name(target);
                 gl_.BindFramebuffer(GL_FRAMEBUFFER,gl_.fbo_);
                 gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,output_,0);
                 if(!gl_.complete_.count(output_)){
@@ -262,18 +316,23 @@ public:
         }
         DrawBatch(const DrawBatch&)=delete;
         DrawBatch &operator=(const DrawBatch&)=delete;
+        ~DrawBatch(){flush_quads();} // before State restores SDL, also on unwinding
         void clear(SDL_Texture *target) {
+            flush_quads();
             select_target(target);
             gl_.Disable(GL_SCISSOR_TEST);
+            clipped_=false;
             gl_.ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
             const GLfloat transparent[4]={};
             gl_.ClearBufferfv(GL_COLOR,0,transparent);
         }
-        void check_error() const {
+        void check_error() {
+            flush_quads();
 #ifdef __EMSCRIPTEN__
-            // The error flag stays set until read, so looking once a second (60 batches) still
-            // reports an error, a little after the draw that raised it.
-            if(gl_.error_checks_++%60)return;
+            // WebGL getError waits on the GPU. Check the first batch and
+            // periodically thereafter; diagnostic runs keep the short interval.
+            static const unsigned interval=getenv("TH175_VERBOSE")?60:600;
+            if(gl_.error_checks_++%interval)return;
 #endif
             GLenum error=gl_.GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL canvas draw error: "+std::to_string(error));
         }
@@ -317,6 +376,10 @@ public:
         if(major<3 || (major==3 && minor<3))throw std::runtime_error("OpenGL 3.3 is required for pixel shaders");
 #endif
         activate();State state(*this);GenVertexArrays(1,&vao_);GenBuffers(1,&vbo_);GenBuffers(1,&ubo_);GenFramebuffers(1,&fbo_);GenSamplers(1,&sampler_);
+        // Both immediate and batched draws use this private VAO and VBO.
+        // BufferData replaces storage without invalidating the layout.
+        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);
+        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,GL_NEAREST);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         SamplerParameteri(sampler_,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);SamplerParameteri(sampler_,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         // composition binds a sampler to slot 0 only (the canvas filter); a shader's
@@ -625,8 +688,7 @@ public:
     void draw(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
               const Quad &quad,const std::array<float,4> &color,int blend,int filter,DrawBatch *batch=nullptr) {
         if(sources.empty())throw std::runtime_error("unsupported canvas output/sampler count");
-        std::vector<std::array<float,4>> points(quad.begin(),quad.end());
-        draw_primitive(shader,sources,target,width,height,points,color,blend,filter,GL_TRIANGLE_FAN,batch);
+        draw_primitive(shader,sources,target,width,height,quad.data(),quad.size(),color,blend,filter,GL_TRIANGLE_FAN,batch);
     }
     // canvas.line (composition 0f376ff0 kind 2): a two-vertex line list in NDC,
     // the vertex colour only (the built-in pixel shader is `mov o0, v1`).
@@ -675,11 +737,11 @@ public:
         if(ax==bx && ay==by)return;
         if(std::llabs(bx-ax)>=std::llabs(by-ay))walk(ax,ay,bx,by,true);else walk(ay,ax,by,bx,false);
         if(points.empty())return;
-        draw_primitive(shader,{},target,width,height,points,color,blend,1,GL_TRIANGLES,batch);
+        draw_primitive(shader,{},target,width,height,points.data(),points.size(),color,blend,1,GL_TRIANGLES,batch);
     }
 private:
     void draw_primitive(Shader &shader,const std::vector<SDL_Texture*> &sources,SDL_Texture *target,int width,int height,
-              const std::vector<std::array<float,4>> &points,const std::array<float,4> &color,int blend,int filter,GLenum mode,DrawBatch *batch) {
+              const std::array<float,4> *points,size_t count,const std::array<float,4> &color,int blend,int filter,GLenum mode,DrawBatch *batch) {
         if(width<=0 || height<=0 || sources.size()>4)throw std::runtime_error("unsupported canvas output/sampler count");
         if(filter!=1 && filter!=2)throw std::runtime_error("canvas filter supports point(1) or linear(2)");
         if(blend<0 || blend>5)throw std::runtime_error("canvas blend mode outside 0..5");
@@ -687,14 +749,39 @@ private:
         if(!batch){single.reset(new DrawBatch(*this,target,true));batch=single.get();}
         if(&batch->gl_!=this)throw std::runtime_error("canvas batch belongs to a different renderer");
         batch->select_target(target);
-        std::vector<GLuint> inputs;bool mipmapped[4]={};
-        for(auto *source:sources){
-            GLuint input=texture(source);
+#ifdef __EMSCRIPTEN__
+        // Keep standalone draws (including per-command captures) and lines
+        // immediate. Bound scratch memory to 256 expanded quads (48 KiB).
+        const bool defer=!single && mode==GL_TRIANGLE_FAN && count==4;
+        if(!defer || batch->source_count_!=sources.size() || batch->vertices_.size()>=256*6*8)
+            batch->flush_quads();
+        batch->source_count_=sources.size();
+#endif
+        for(size_t i=0;i<sources.size();++i){
+            bool changed=batch->sources_[i]!=sources[i];
+            GLuint input=changed?batch->name(sources[i]):batch->names_[i];
             if(input==batch->output_)throw std::runtime_error("canvas source/target feedback is invalid");
-            if(!inputs.empty())mipmapped[inputs.size()]=ensure_mips(source,input);
-            inputs.push_back(input);
+            // A new auxiliary input may create mip levels via a framebuffer
+            // readback before bind_input. Existing inputs already have them.
+            if(i && input!=batch->inputs_[i])batch->flush_quads();
+            if(changed){
+                batch->sources_[i]=sources[i];batch->names_[i]=input;
+                batch->mips_[i]=i && ensure_mips(sources[i],input);
+            }
+            bool mipmapped=batch->mips_[i];
+            batch->bind_input((int)i,input,!i?sampler_:mipmapped?default_mip_sampler_:default_sampler_);
         }
-        Viewport(0,0,width,height);for(GLenum cap:batch->state_.caps)Disable(cap);ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        if(batch->blend_<0){
+            for(GLenum cap:batch->state_.caps)if(cap!=GL_BLEND)Disable(cap);
+            ColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);Enable(GL_BLEND);
+            // BufferData replaces storage, not the VBO referenced by the VAO.
+            BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);
+        }
+        if(width!=batch->width_ || height!=batch->height_){
+            batch->flush_quads();
+            Viewport(0,0,width,height);batch->width_=width;batch->height_=height;
+        }
+        if(scissor_on_!=batch->clipped_)batch->flush_quads();
         if(scissor_on_){
             // Target pixels, top row first: SDL target textures keep their top row at low
             // GL Y. The window framebuffer counts from the bottom and may be a scaled
@@ -702,35 +789,88 @@ private:
             int64_t l=scissor_[0],t=scissor_[1],r=scissor_[2],b=scissor_[3];
             if(!target){l=l*width/scissor_screen_[0];r=r*width/scissor_screen_[0];
                 const int64_t top=t*height/scissor_screen_[1],bottom=b*height/scissor_screen_[1];t=height-bottom;b=height-top;}
-            Enable(GL_SCISSOR_TEST);Scissor((GLint)l,(GLint)t,(GLsizei)std::max<int64_t>(0,r-l),(GLsizei)std::max<int64_t>(0,b-t));
-        }
+            const std::array<GLint,4> clip={{(GLint)l,(GLint)t,(GLsizei)std::max<int64_t>(0,r-l),(GLsizei)std::max<int64_t>(0,b-t)}};
+            if(!batch->clipped_)Enable(GL_SCISSOR_TEST);
+            if(!batch->clipped_ || clip!=batch->clip_){
+                batch->flush_quads();
+                Scissor(clip[0],clip[1],clip[2],clip[3]);batch->clip_=clip;
+            }
+        }else if(batch->clipped_)Disable(GL_SCISSOR_TEST);
+        batch->clipped_=scissor_on_;
         // Native DX11 alpha descriptor stays ONE + ONE for all composition modes.
         const GLenum src[6]={GL_ONE,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_SRC_ALPHA,GL_ZERO,GL_DST_COLOR};
         const GLenum dst[6]={GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE,GL_SRC_COLOR,GL_ONE};
-        Enable(GL_BLEND);BlendFuncSeparate(src[blend],dst[blend],GL_ONE,GL_ONE);
-        BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
-        UseProgram(shader.program);for(size_t i=0;i<inputs.size();++i){ActiveTexture(GL_TEXTURE0+i);BindTexture(GL_TEXTURE_2D,inputs[i]);BindSampler(i,!i?sampler_:mipmapped[i]?default_mip_sampler_:default_sampler_);}
-        SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
+        if(blend!=batch->blend_){
+            batch->flush_quads();
+            BlendFuncSeparate(src[blend],dst[blend],GL_ONE,GL_ONE);
+            BlendEquationSeparate(blend==3?GL_FUNC_REVERSE_SUBTRACT:GL_FUNC_ADD,GL_FUNC_ADD);
+            batch->blend_=blend;
+        }
+        bool program_changed=shader.program!=batch->program_;
+        if(program_changed){batch->flush_quads();UseProgram(shader.program);batch->program_=shader.program;}
+        if(filter!=batch->filter_){
+            batch->flush_quads();
+            SamplerParameteri(sampler_,GL_TEXTURE_MIN_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
+            SamplerParameteri(sampler_,GL_TEXTURE_MAG_FILTER,filter==1?GL_NEAREST:GL_LINEAR);
+            batch->filter_=filter;
+        }
         for(size_t i=0;i<shader.samplers.size();++i){int unit=shader.sampler_units[i];
-            if((size_t)unit>=inputs.size()){
+            if((size_t)unit>=sources.size()){
                 if(unit<0 || unit>=4)throw std::runtime_error("shader texture slot outside the four saved units");
                 // An unbound source reads as transparent black.
-                ActiveTexture(GL_TEXTURE0+unit);BindTexture(GL_TEXTURE_2D,texture(zero_));BindSampler(unit,unit?default_sampler_:sampler_);}
-            Uniform1i(shader.samplers[i],unit);}
+                batch->bind_input(unit,batch->name(zero_),unit?default_sampler_:sampler_);}
+            if(program_changed)Uniform1i(shader.samplers[i],unit);}
         if(shader.tie>=0){static const bool tie_bias=getenv("TH175_NO_TIE_BIAS")==nullptr;float w=0,h=0;
             if(tie_bias && filter==1 && !sources.empty())SDL_GetTextureSize(sources[0],&w,&h);
-            Uniform2f(shader.tie,w>0 && h>0?w:0.0f,w>0 && h>0?h:0.0f);}
-        if(shader.block_bytes){std::vector<float> constants((size_t)(shader.block_bytes+3)/4,0);
-            std::copy_n(shader.values.begin(),std::min(constants.size(),shader.values.size()),constants.begin());
-            BindBuffer(GL_UNIFORM_BUFFER,ubo_);BufferData(GL_UNIFORM_BUFFER,constants.size()*sizeof(float),constants.data(),GL_STREAM_DRAW);BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);}
-        std::vector<float> vertices(points.size()*8);
-        for(size_t i=0;i<points.size();++i){for(size_t j=0;j<4;++j)vertices[i*8+j]=points[i][j];
+            if(!(w>0 && h>0))w=h=0;
+            if(program_changed || w!=batch->tie_w_ || h!=batch->tie_h_){
+                batch->flush_quads();
+                Uniform2f(shader.tie,w,h);batch->tie_w_=w;batch->tie_h_=h;
+            }
+        }
+        if(shader.block_bytes){
+            // One shared UBO at binding 0. Compare the actual words, including
+            // signed zeros and integers stored in floats, never the shader pointer.
+            auto &constants=batch->constants_;
+            size_t words=(size_t)(shader.block_bytes+3)/4,used=std::min(words,shader.values.size());
+            if(constants.size()!=words || batch->constant_words_!=used ||
+               (used && std::memcmp(constants.data(),shader.values.data(),used*sizeof(float)))){
+                batch->flush_quads();
+                if(constants.empty())BindBuffer(GL_UNIFORM_BUFFER,ubo_);
+                bool resized=constants.size()!=words;
+                constants.assign(words,0);
+                if(used)std::memcpy(constants.data(),shader.values.data(),used*sizeof(float));
+                batch->constant_words_=used;
+                BufferData(GL_UNIFORM_BUFFER,words*sizeof(float),constants.data(),GL_STREAM_DRAW);
+                if(resized)BindBufferBase(GL_UNIFORM_BUFFER,0,ubo_);
+            }
+        }
+        auto &vertices=batch->vertices_;
+        auto write_vertex=[&](float *out,size_t i){
+            for(size_t j=0;j<4;++j)out[j]=points[i][j];
             // SDL target textures store their top row at low GL Y, as static uploads do.
-            if(target)vertices[i*8+1]=-vertices[i*8+1];
-            for(size_t j=0;j<4;++j)vertices[i*8+4+j]=color[j];}
-        BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
-        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
-        DrawArrays(mode,0,(GLsizei)points.size());
+            if(target)out[1]=-out[1];
+            for(size_t j=0;j<4;++j)out[4+j]=color[j];
+        };
+#ifdef __EMSCRIPTEN__
+        if(defer){
+            // Preserve both triangles of each fan, their diagonal, winding
+            // and submission order. The vertex shader uses attributes only.
+            size_t start=batch->pending_?vertices.size():0;
+            vertices.resize(start+6*8);
+            float *dst=vertices.data()+start;
+            for(size_t i=0;i<3;++i)write_vertex(dst+i*8,i);
+            std::memcpy(dst+24,dst,8*sizeof(float));
+            std::memcpy(dst+32,dst+16,8*sizeof(float));
+            write_vertex(dst+40,3);
+            batch->pending_=true;
+            return;
+        }
+#endif
+        vertices.resize(count*8);
+        for(size_t i=0;i<count;++i)write_vertex(vertices.data()+i*8,i);
+        BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
+        DrawArrays(mode,0,(GLsizei)count);
         if(single)single->check_error();
     }
 public:
@@ -758,7 +898,6 @@ public:
         std::vector<float> vertices;const float quad[4][4]={{-1,-1,0,1},{1,-1,1,1},{-1,1,0,0},{1,1,1,0}};
         for(const auto &point:quad){vertices.insert(vertices.end(),point,point+4);vertices.insert(vertices.end(),color.begin(),color.end());}
         BindVertexArray(vao_);BindBuffer(GL_ARRAY_BUFFER,vbo_);BufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(float),vertices.data(),GL_STREAM_DRAW);
-        for(int i=0;i<3;++i){EnableVertexAttribArray(i);VertexAttribPointer(i,i==2?4:2,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(uintptr_t)(i*2*sizeof(float)));}
         DrawArrays(GL_TRIANGLE_STRIP,0,4);BindBuffer(GL_PIXEL_PACK_BUFFER,0);PixelStorei(GL_PACK_ALIGNMENT,1);PixelStorei(GL_PACK_ROW_LENGTH,0);PixelStorei(GL_PACK_SKIP_ROWS,0);PixelStorei(GL_PACK_SKIP_PIXELS,0);std::vector<unsigned char> pixels((size_t)width*height*4);ReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
         GLenum error=GetError();if(error!=GL_NO_ERROR)throw std::runtime_error("OpenGL shader draw error: "+std::to_string(error));
         for(int y=0;y<height/2;++y)for(int x=0;x<width*4;++x)std::swap(pixels[(size_t)y*width*4+x],pixels[(size_t)(height-y-1)*width*4+x]);
