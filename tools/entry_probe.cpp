@@ -2494,6 +2494,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on
 // Where the browser loop's time goes, for development: Module._th175_perf(reset) publishes it
 // as Module.th175Perf. A tick is one 60 Hz game frame, timed in four parts: script (input and
 // the Squirrel frame), draw (the canvas queues to WebGL), audio (mix and queue) and present.
+// "mips" counts the mip chains built in that time (ProbeGL::mip_stats, part of draw).
 struct BrowserPerf {
     static constexpr int parts=4;
     unsigned calls=0,ticks=0,capped=0,per_call[5]={},long_ticks[4]={},late_presents[4]={};
@@ -2526,14 +2527,16 @@ extern "C" EMSCRIPTEN_KEEPALIVE void th175_perf(int reset){
     add("\"presentGapMax\":%.1f,\"presentsLate\":{\"20\":%u,\"34\":%u,\"50\":%u,\"100\":%u},",p.present_gap_max,p.late_presents[0],p.late_presents[1],p.late_presents[2],p.late_presents[3]);
     add("\"ticksOver\":{\"8\":%u,\"16.7\":%u,\"33\":%u,\"50\":%u},",p.long_ticks[0],p.long_ticks[1],p.long_ticks[2],p.long_ticks[3]);
     add("\"meanMs\":{\"script\":%.2f,\"draw\":%.2f,\"audio\":%.2f,\"present\":%.2f},",p.sum[0]/n,p.sum[1]/n,p.sum[2]/n,p.sum[3]/n);
-    add("\"maxMs\":{\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f},\"worst\":[",p.max[0],p.max[1],p.max[2],p.max[3]);
+    add("\"maxMs\":{\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f},",p.max[0],p.max[1],p.max[2],p.max[3]);
+    const auto &mips=ProbeGL::mip_stats;
+    add("\"mips\":{\"count\":%u,\"ms\":%.1f,\"maxMs\":%.1f,\"maxSize\":[%d,%d]},\"worst\":[",mips.count,mips.ms,mips.max_ms,mips.max_w,mips.max_h);
     for(size_t i=0;i<p.worst.size();++i){auto &s=p.worst[i];
         add("%s{\"frame\":%u,\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f,\"scene\":\"",i?",":"",s.frame,s.part[0],s.part[1],s.part[2],s.part[3]);
         for(char c:s.scene)if(c!='"' && c!='\\' && (unsigned char)c>=32)out+=c;
         out+="\"}";}
     out+="]}";
     browser_perf_publish(out.c_str());
-    if(reset)p=BrowserPerf();
+    if(reset){p=BrowserPerf();ProbeGL::mip_stats={};}
 }
 static void browser_frame(void *argument){
     auto &session=*(BrowserSession*)argument;auto &h=*session.host;auto v=session.vm;

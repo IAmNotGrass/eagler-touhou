@@ -9,7 +9,7 @@ const {values:o}=parseArgs({options:{
   url:{type:'string',default:'http://127.0.0.1:8176/'},game:{type:'string'},replay:{type:'string'},
   browser:{type:'string'},playwright:{type:'string'},work:{type:'string',default:'work/mobile-profile'},
   rates:{type:'string',default:'1'},dpr:{type:'string',default:'2.75'},'use-angle':{type:'string'},
-  verify:{type:'string'},compare:{type:'string'},
+  verify:{type:'string'},compare:{type:'string'},'audio-gaps':{type:'boolean'},
 }});
 if((o.verify && (!o.replay || !['trace','pixels'].includes(o.verify) || o.rates!=='1')) || (o.compare && !o.verify))
   throw Error('Use --verify trace|pixels with --replay, no throttling and optionally --compare path/to/digest.json');
@@ -45,6 +45,31 @@ async function run(){
   await context.route('**/*',r=>new URL(r.request().url()).origin===url.origin?r.continue():r.abort());
   const page=await context.newPage(),cdp=await context.newCDPSession(page);
   page.on('pageerror',err=>console.error(err.message));
+  // --audio-gaps: an AudioWorklet behind the game's ScriptProcessor (SDL's Web Audio output) records
+  // every run of exact silence of 4 render quanta (10.7 ms) or more in what it outputs. Silence while
+  // music plays is a dropout: the main thread did not fill the next buffer in time.
+  if(o['audio-gaps'])await page.addInitScript(()=>{
+    window.audioGaps={runs:[],ready:false,error:null};
+    const code=`class R extends AudioWorkletProcessor{constructor(){super();this.run=0;this.start=0;}
+      process(inputs){const ch=inputs[0];let silent=true;
+        if(ch&&ch.length)outer:for(const c of ch)for(let i=0;i<c.length;i++)if(c[i]!==0){silent=false;break outer;}
+        if(silent){if(!this.run)this.start=currentTime;this.run++;}
+        else if(this.run){if(this.run>=4)this.port.postMessage({start:this.start,ms:this.run*128/sampleRate*1000});this.run=0;}
+        return true;}}registerProcessor('gap-recorder',R);`;
+    const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    const create=AudioContext.prototype.createScriptProcessor;
+    AudioContext.prototype.createScriptProcessor=function(...args){
+      const node=create.apply(this,args),ctx=this;
+      ctx.audioWorklet.addModule(url).then(()=>{
+        const rec=new AudioWorkletNode(ctx,'gap-recorder'),mute=ctx.createGain();mute.gain.value=0;
+        node.connect(rec);rec.connect(mute);mute.connect(ctx.destination);
+        rec.port.onmessage=e=>{const s=window.th175Module?.th175Status;
+          window.audioGaps.runs.push({ms:+e.data.ms.toFixed(1),frame:s?.frames,scene:s?.scene});};
+        window.audioGaps.ready=true;
+      }).catch(e=>{window.audioGaps.error=String(e);});
+      return node;
+    };
+  });
   // Verification is a separate run. GPU readback must not affect the benchmark.
   if(o.verify){
     report.shadow=[];
@@ -134,7 +159,7 @@ async function run(){
   const begin=()=>page.evaluate(()=>{
     const m=window.th175Module;
     m._th175_perf(1);
-    window.sampleStart={t:performance.now(),frame:m.th175Status.frames,scene:m.th175Status.scene};
+    window.sampleStart={t:performance.now(),frame:m.th175Status.frames,scene:m.th175Status.scene,gaps:window.audioGaps?.runs.length??0};
   });
   const end=async (name,slowdown)=>{
     const win=await page.evaluate(()=>{
@@ -144,11 +169,13 @@ async function run(){
       const p=m.th175Perf,s=m.th175Status;
       const presents=p.calls-p.perCall[0];
       return {from:start.frame,to:s.frames,scene:[start.scene,s.scene],seconds,logicFps:p.ticks/seconds,
-        submitFps:presents/seconds,presents,heap:s.wasmHeapMiB,warmup:m.th175PngStats,performance:p};
+        submitFps:presents/seconds,presents,heap:s.wasmHeapMiB,warmup:m.th175PngStats,performance:p,
+        audioGaps:window.audioGaps?{ready:window.audioGaps.ready,error:window.audioGaps.error,runs:window.audioGaps.runs.slice(start.gaps)}:undefined};
     });
     report.windows.push({name,slowdown,...win});save();
     console.log(name,slowdown,win.from,win.to,win.scene,'logic',win.logicFps.toFixed(1),'submit',win.submitFps.toFixed(1),
-      'max gap',win.performance.presentGapMax,'late',win.performance.presentsLate,'cost',win.performance.meanMs);
+      'max gap',win.performance.presentGapMax,'late',win.performance.presentsLate,'cost',win.performance.meanMs,
+      'mips',win.performance.mips,...(win.audioGaps?['silences',win.audioGaps.runs.map(r=>r.ms+'ms@'+r.frame)]:[]));
   };
   const sample=async(name,index,from,to)=>{
     const r=rates[index]??rates[0];
