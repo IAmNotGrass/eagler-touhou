@@ -174,12 +174,20 @@ class ProbeGL {
         }
         return out;
     }
+public:
+    // Mip chains built so far (the browser's _th175_perf reports and clears them): how many,
+    // their total and longest time including the level 0 readback, and that one's size.
+    struct MipStats{unsigned count;double ms,max_ms;int max_w,max_h;};
+    static inline MipStats mip_stats{};
+private:
     bool ensure_mips(SDL_Texture *source,GLuint id){
         SDL_PropertiesID props=SDL_GetTextureProperties(source);
         if(!SDL_GetBooleanProperty(props,"th175.mip_chain",false))return false;
         if(SDL_GetBooleanProperty(props,"th175.mipmapped",false))return true;
+        const Uint64 started=SDL_GetTicksNS();
         float fw=0,fh=0;if(!SDL_GetTextureSize(source,&fw,&fh))throw std::runtime_error(SDL_GetError());
         int w=(int)fw,h=(int)fh;std::vector<unsigned char> level((size_t)w*h*4);
+        const int full_w=w,full_h=h;
         // Level 0 back from the GPU (GLES has no glGetTexImage), through a private framebuffer.
         // Every pack/unpack setting is reset for these transfers and restored after (SDL's
         // own readbacks leave e.g. GL_PACK_ROW_LENGTH set).
@@ -210,6 +218,8 @@ class ProbeGL {
         BindBuffer(GL_PIXEL_PACK_BUFFER,(GLuint)packbuffer);BindBuffer(GL_PIXEL_UNPACK_BUFFER,(GLuint)unpackbuffer);
         BindTexture(GL_TEXTURE_2D,(GLuint)bound);ActiveTexture((GLenum)active);
         SDL_SetBooleanProperty(props,"th175.mipmapped",true);
+        const double ms=(double)(SDL_GetTicksNS()-started)/1e6;auto &stats=mip_stats;++stats.count;stats.ms+=ms;
+        if(ms>stats.max_ms){stats.max_ms=ms;stats.max_w=full_w;stats.max_h=full_h;}
         return true;
     }
     static GLuint texture(SDL_Texture *texture) {
