@@ -1,6 +1,6 @@
 # th175 移植计划（接手说明）
 
-最后更新：2026-12-12。没完成的在前，完成的放在后面的"已完成"。完成一项后把它从"待办"移到"已完成"；细节写进 `notes/` 下的分篇。
+最后更新：2026-12-15。没完成的在前，完成的放在后面的"已完成"。完成一项后把它从"待办"移到"已完成"；细节写进 `notes/` 下的分篇。
 
 ## 目标
 
@@ -8,42 +8,61 @@
 
 ## 待办
 
-字母只是分组，不是严格的先后。
+字母只是分组，不是严格的先后。每项写明还差什么、做到什么程度算完成，做法和细节在对应的分篇里。
 
 ### B. 录像覆盖（主线）
 
-主线要继续，就需要覆盖更多内容的录像，每份都要对到全部一致。还没有录的：
+移植以原版录像为准：每份新录像都要在逻辑、液体和画面上与原版全部一致，再加入回归。已经对上的录像见"已完成"（七机体 Easy、Normal 通关，Hard 故事分章 38 份，剛欲な挑戦第一场，手柄，菜单类录像等）。还缺这些录像：
 
-- 七机体 Hard 一局打到结局的完整录像（故事模式的 Hard 分章 38 份已对上，第 22 篇第二十四轮）。练习模式的分关录像另计。魔理沙、灵梦以外的角色还缺真人录像。
-- 其他结局、staff roll、通关后的解锁画面。
-- 挑战（「剛欲な挑戦」）赢下一场之后的流程和挑战的通关（第一场已对上，第 22 篇第十八轮；用的是补了饕餮结局的存档副本，现有 agent 打不赢）；free battle（`freebattle.nut` 没有被任何脚本引用，标题菜单没有入口）。
+| 缺的录像 | 现状 | 做到什么算完成 |
+| --- | --- | --- |
+| 七机体 Hard 一局从第一话打到结局 | 只有 38 份分章录像，每份一话（第 22 篇第二十四轮），Hard 的结局和话与话之间的衔接还没有原版对照 | 每个角色一份整局录像通过逻辑、液体、画面对照 |
+| 练习模式 | 回归里只有魔理沙的两份宿主录像（practice-marisa-1/2），验收样本里有 6 份 | 其余角色和难度的分关录像 |
+| 真人录像 | 魔理沙、灵梦以外的角色都只有 agent 录的 | 每个角色至少一份真人录像 |
+| 其他结局、staff roll、通关后的解锁画面 | 没有录 | 各有一份对上的录像 |
+| 剛欲な挑戦 | 第一场已对上（第 22 篇第十八轮，用补了饕餮结局的存档副本），现有 agent 打不赢 | 赢下一场之后的流程和挑战通关 |
 
-每份新录像的做法（第 22 篇第十一、十二轮）：
+free battle 不用录：`freebattle.nut` 没有被任何脚本引用，标题菜单没有入口。
 
-1. 原版基准仅在做逐条对照时生成。Linux 用 `run_recorder.py <名字> --play <录像> --no-record --trace --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`，Windows 用 `run_recorder_windows.py`。宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`，Windows 将 `--saves` 换成 `--fixture`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。
-2. 宿主：`rectrace.py input` 把原版 trace 转成输入，`run_entry_probe.py --replay … --saves-from … --trace … --no-liquid-streams --vspace-memory <同一次原版运行的 vspace-memory.bin> --liquid-diagnostic …`，`rectrace.py compare --port` 和 `tools/compare_liquid_state.py` 对照。
+每份新录像的做法（第 22 篇第十一、十二、二十四轮；`work/autoplay-in/hard_chain.sh` 和 `hard_web.sh` 是一批录像的完整例子）：
+
+1. 原版基准：只在做逐条对照时生成。Linux 用 `run_recorder.py <名字> --play <录像> --no-record --trace --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`，Windows 用 `run_recorder_windows.py`。宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`，Windows 把 `--saves` 换成 `--fixture`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。原版回放时核对录像里的同步哈希，必须全部通过。
+2. 宿主逻辑：`rectrace.py input` 把原版 trace 转成输入，`run_entry_probe.py --replay … --saves-from … --trace … --no-liquid-streams --vspace-memory <同一次原版运行的 vspace-memory.bin> --liquid-diagnostic …`，再用 `rectrace.py compare --port` 和 `tools/compare_liquid_state.py` 对照。
 3. 网页版：`tools/run_web_oracle.mjs --script-only --no-liquid-streams --vspace-memory …`，trace 应与 Linux 宿主逐字节相同。
-4. 截图（第 28 篇）：原版 `--capture`，宿主 `--capture-frames`，`work/capture_match`。
-5. 改了宿主之后，把全部已有录像重跑一遍（第 22 篇"回归"）。
+4. 画面：原版 `--render-sync --frame-hashes`，宿主 `--play --batch --frame-hashes`，`tools/frame_hashes.py compare` 逐帧比较（见 A）。原版不画开机的第 12–17 帧，不算差异。
+5. 对上之后加入 `work/autoplay-in/regress_all.sh`。改了宿主之后，把全部已有录像重跑一遍（第 22 篇"回归"）。
+6. 结果写进第 22 篇新的一轮，并在这里的"已完成"加一行。
 
 ### A. 绘制
 
-对照方法（第 28 篇、第 30 篇）：原版 `run_recorder.py --play 录像 --liquid-frame-sync --render-sync --frame-hashes --speed 8`（每个逻辑帧恰好画一次，记下每帧哈希），宿主 `run_entry_probe.py --play 录像 --batch --frame-hashes 文件`，`tools/frame_hashes.py compare` 逐帧比较（`work/autoplay-in/frame_compare.sh` 一次跑完两边）。不同的帧用原版 `--capture`、宿主 `--capture-frames` 截图（帧号直接对应，宿主是 N+1），找哪一条绘制开始不同用原版 `--capture-draws F`（渲染同步下截的就是第 F 帧）对宿主 `--trace-frame F+1`，`work/draw_best` 配对。
+目前没有已知的画面差异：回归录像、35 份验收样本、七机体 Normal 通关和 Hard 分章都与原版逐帧相同（第 28 篇，第 30 篇，第 22 篇第二十三、二十四轮）。还没实现、现有录像里也没用到的只有固定气泡的 wordwrap（台词都是手动换行，第 28 篇"剩下的差异"）。
 
-- 13 份回归录像逐帧相同（第 28 篇第二十轮"重跑"）：宿主 `host_hashes.sh r23` 对按最后的录制器重录的 13 份基准（`fh3-`/`fh4-`，共 986,995 帧，没有超时、跳帧和抢跑）从第 11 帧到最后没有一帧不同，共 986,788 帧；原版只缺启动的第 12–17 帧。验收（G）已通过。
+新录像出现不同的帧时这样查（第 28 篇、第 30 篇）：原版 `run_recorder.py --play 录像 --liquid-frame-sync --render-sync --frame-hashes --speed 8`（每个逻辑帧恰好画一次，记下每帧哈希），宿主 `run_entry_probe.py --play 录像 --batch --frame-hashes 文件`，`tools/frame_hashes.py compare` 逐帧比较（`work/autoplay-in/frame_compare.sh` 一次跑完两边）。不同的帧用原版 `--capture`、宿主 `--capture-frames` 截图（帧号直接对应，宿主是 N+1）。要找从哪一条绘制开始不同，用原版 `--capture-draws F`（渲染同步下截的就是第 F 帧）对宿主 `--trace-frame F+1`，`work/draw_best` 配对。
 
-### G. 启动器验收（eagler-touhou `docs/adaptation/reconstruction.md`，第 30 篇）
+### G. 启动器（eagler-touhou，第 30 篇）
 
-门槛已通过，th175 已作为 `ports/th175` 子树接进 eagler-touhou，BUILD-01～06 已验证（2026-12-11，见"已完成"）。剩下的都在那边的适配表 `ports/th175/ADAPTATION.md` 里：
+th175 以 `ports/th175` 子树接在 eagler-touhou fork 的 `feat/th175` 分支上，BUILD-01～06 已验证（见"已完成"），每次同步后重新构建运行时。剩下的都记在那边的适配表 `ports/th175/ADAPTATION.md` 里：
 
-- 触摸（TOUCH-09、TOUCH-14）还需把本地运行时接到真实启动器，用手机确认控件布局、按住吸水和组合操作，再跑共享检查。映射与本地协议验证见第 30 篇。
-- 手柄（INPUT-04）、画面呈现（DISPLAY-01～03）、即时音效（AUDIO-07）：共享检查要求接入 `common/` 的接口，宿主现在用自己的实现。
+- 触屏：th175 已能接收启动器的格斗式触屏协议（A/B/C/D、摇杆、单指拖动，第 30 篇"启动器触摸输入"）。但启动器的产品目录还没给 th175 登记 `inputProfile: "fighting"` 和 `touchMovementModes`，现在仍显示射击游戏的触屏层，适配表也还写着"Runtime 接受触摸命令但不使用"。登记之后在手机上确认控件布局、按住吸水、双指操作和切后台恢复，再复测 TOUCH-09、TOUCH-14。
+- 共享接口：手柄（INPUT-04）、画面呈现（DISPLAY-01～03）、即时音效（AUDIO-07）的共享检查要求接入 `common/` 的接口，宿主现在用自己的实现。
 - CI 打包：`build-runtime-candidate.mjs` 还没有 th175 的配方，CI 拿不到依赖源码（Squirrel、giflib、FreeType、着色器工具）。
-- 书架封面 `th175.webp` 是用 ImageMagick 按启动器的参数编码的；启动器的 `npm run artwork:covers` 用 Pillow 编码，字节不同，`--check` 会报过期。要在装了 Pillow 的环境里重新生成。
-- 35 份验收样本已经用过，之后只当回归样本；再做一轮验收要重新录一批未见的样本。
-- 网页版流畅度（第 31 篇"还剩的"）：场景切换的同步加载还要 200–390 ms，标题到菜单时开场曲会断约 0.2 秒，因为声音输出（SDL 的 ScriptProcessor）在主线程上。要彻底不断，得把声音输出移到 AudioWorklet，BGM 由音频线程按位置自己读。
+- 书架封面：`th175.webp` 是用 ImageMagick 按启动器的参数编码的。启动器的 `npm run artwork:covers` 用 Pillow 编码，字节不同，`--check` 会报过期，要在装了 Pillow 的环境里重新生成。
+- 上游：要不要、什么时候向上游 eagler-touhou 提 PR，由仓库所有者决定。
+- 验收样本：35 份已经用过，之后只当回归样本；再做一轮验收要重新录一批没见过的样本。
 
-- [手机性能模拟（第 32 篇）](notes/32-mobile-performance.md)已在 `codex/mobile-performance` 完成四轮优化。灵梦 Hard 第一关 8,821 帧的脚本摘要及画面哈希与优化前一致。低端模拟第 1,945 帧脚本与宿主调用 346 → 270～304 ms，分段实战提交率 59.7 和 58.7 帧/秒，持续低端降速两次实战为 52.3～58.0 帧/秒。待定位第 1,757 帧、继续拆分剧情初始化，并在 Android 和 iOS 真机复测。
+### H. 网页流畅度（第 31、32 篇）
+
+手机性能优化已在 2026-12-14 合入 main。这台机器上用同一口径比较优化前后（无头 Chromium，桌面 Intel Arc 显卡，只用 CPU 降速模拟手机，独立页面，每项跑一次）：
+
+- 低端档（CPU 降速 8.25 倍）：灵梦 Hard 第一关三段实战的提交帧率从 13.9～26.6 升到 58.6～60 帧/秒，换场最长停顿从 3,292 降到 338 ms；新存档用触屏进入故事从 11.1 升到 54.5 帧/秒，最长停顿从 2,394 降到 344 ms。
+- 中端档（CPU 降速 2.3 倍）：实战前后都约 60 帧/秒；换场最长停顿从 889 降到 108 ms，进入故事从 651 降到 87 ms。
+
+还剩：
+
+- 换场的同步加载：低端档的选人、进入故事和菜单仍有 320～345 ms 的停顿。第 32 篇记的最慢脚本帧在剧情初始化（第 1,757 帧，308～335 ms），要继续拆分。
+- 声音：输出仍在主线程（SDL 的 ScriptProcessor）。第 31 篇记的标题到菜单时开场曲断约 0.2 秒，优化后没有复测。要彻底不断，得把输出移到 AudioWorklet，BGM 由音频线程按位置自己读。
+- 第 31 篇的 mip 链首次生成（一张 9～13 ms）和 `requestAnimationFrame` 漏拍（约 12% 的提交隔 25 ms），优化后都没有复测。
+- 真机：还没在 Android、iOS 真机上测过。模拟不含手机 GPU，也没有在启动器里测过（启动器的构建同样用 `-O3 -flto`）。
 
 ### F. 以后：联机
 
@@ -75,7 +94,8 @@ python3 -I tools/run_port_oracle.py <名称>
 | --- | --- |
 | 触屏输入（本地） | 已接入启动器的格斗按键、摇杆、单指拖动和双指吸水。独立网页提供八方向摇杆和四键操作。Chrome 模拟测试通过，手机验收仍在 G 项 |
 | 七机体 Normal 通关对照 | 第 22 篇第十七、十九、二十一、二十三轮。芙兰 67,696 帧、尤魔 119,345 帧均到达结局，逻辑、粒子及画面对照通过 |
-| 七机体 Hard 分章对照 | 第 22 篇第二十四轮。38 份故事模式分章录像共 640,058 帧，脚本 1,118,338,572 条、粒子状态及画面 639,472 帧全部一致，不用改 |
+| 七机体 Hard 分章对照 | 第 22 篇第二十四轮。38 份故事模式分章录像共 640,058 帧，脚本 1,118,338,572 条、粒子状态及画面 639,472 帧全部一致，不用改；网页版 trace 与 Linux 宿主逐字节相同 |
+| 手机性能优化（第 32 篇） | 2026-12-14 合入 main（`3b9679e`）：网页合批绘制、GL 状态缓存、PNG 和 GIF 在 worker 里预解码、Squirrel 读取快速路径、`-O3 -flto`。合入前逻辑与画面都与原版一致（31 份逻辑回归、35 份验收样本、15 份不带 trace 的 autoplay 录像、网页画面和 trace）；优化前后的流畅度比较见 H |
 | 录制器：确定性录制、回放脚本、对照工具 | 完成（第 21 篇） |
 | 移植版 trace 与对照 | 完成（第 22 篇） |
 | human-3（帧号 0–9,004）对齐 | 全部一致：12,591,449 条，浮点容忍 0（第 22 篇第六轮） |
@@ -119,5 +139,8 @@ python3 -I tools/run_port_oracle.py <名称>
 - `notes/27-liquid.md`：液体引擎：工作线程调度、原生函数、粒子与网格、每一步的计算顺序、粒子快照对照。
 - `notes/28-frame-capture.md`：逐帧截图对照：录制器截原版后备缓冲、宿主截图、帧的对应、液体绘制的结果和剩下的画面差异。
 - `notes/29-memory.md`：宿主内存：`TH175_MEMSTAT` 测量、BGM 解码、vspace 节点释放、音频队列。
+- `notes/30-launcher-gate.md`：启动器验收：渲染同步、逐帧哈希、录像直接播放、验收结果，以及接入 eagler-touhou 和启动器触摸输入。
+- `notes/31-browser-performance.md`：网页版的流畅度：卡顿的来源和已做的改动。
+- `notes/32-mobile-performance.md`：手机性能模拟（CPU 降速校准、回放和触屏测量）与四轮优化。
 - `AUTOPLAY.md`：给另一台设备的 autoplay 任务说明与接口需求。
 - `HANDOFF.md`：从项目开始到现在的阶段记录。
