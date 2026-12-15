@@ -430,7 +430,7 @@ PLAN 的 E 里一直写着端口宿主不模拟手柄，手柄录的录像只能
 
 `autoplay` 分支的 `share/hard-native-20261215/replays/chapters/` 交来 38 份 Hard 故事模式的分章录像（Windows 原版录制，格式 2，带 `VBND` 和内嵌存档，每份打一话，零败北）：灵梦、魔理沙各 5 份，神奈子、村纱各 7 份，依神姐妹 6 份，芙兰、尤魔各 4 份，共 640,058 帧。这是第一次有 Hard 难度的整话录像。原版基准照旧加 `--liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log --speed 8`，同步检查 10,667 次全部通过。
 
-结果：宿主一开始就与原版全部一致，不用改。脚本 1,118,338,572 条逐条相同，粒子状态逐位一致，vspace 记录的新实体边界全部用上。画面（原版 `--render-sync --frame-hashes`，宿主 `--play --batch --frame-hashes`）639,472 帧逐帧相同，原版只是不画开机的第 12–17 帧。这一轮没有在网页版跑。38 份已加入 `regress_all.sh`。
+结果：宿主一开始就与原版全部一致，不用改。脚本 1,118,338,572 条逐条相同，粒子状态逐位一致，vspace 记录的新实体边界全部用上。画面（原版 `--render-sync --frame-hashes`，宿主 `--play --batch --frame-hashes`）639,472 帧逐帧相同，原版只是不画开机的第 12–17 帧。网页版（main 重新编译的独立页面，无头 Chromium，原版 trace 转成的输入加 vspace 记录）38 份 trace 都与 Linux 宿主逐字节相同，共 22,023,626,855 字节（`work/autoplay-in/hard_web.sh`）。38 份已加入 `regress_all.sh`。
 
 ## 用法
 
