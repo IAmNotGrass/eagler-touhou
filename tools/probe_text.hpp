@@ -277,7 +277,6 @@ public:
                 bool escaped=byte+1<t.size() && t[byte]=='\\' && (t[byte+1]=='n'||t[byte+1]=='r'||t[byte+1]=='t');byte+=escaped?2:cp.bytes;}}
         if(codepoints.empty())return out; // Empty text needs neither a face nor a placeholder texture.
         if(o.codepage!=65001)throw std::runtime_error("textbox only supports UTF-8 codepage 65001");
-        if(o.wordwrap!=0)throw std::runtime_error("textbox automatic wordwrap is not implemented");
         if(o.quality!=0)throw std::runtime_error("textbox nondefault quality is not implemented");
         struct Placement{Glyph glyph;int x,y;uint32_t codepoint;std::array<float,3> tint;float lx=0,ly=0;std::string key;};std::vector<Placement> placed;
         // Ruby (0f375460, layout 0f375b10, drawing 0f374440): the ruby runs use their
@@ -299,24 +298,48 @@ public:
                 if(l.glyphs.empty())throw std::runtime_error("textbox ruby without ruby text");
                 l.tint=glyph_tints[l.first_cp];rubies.push_back(std::move(l));}}
         struct Line{size_t first,last;int width,height,y;};std::vector<Line> lines;
-        // Layout 0f375b10: every run but a line's last adds char_spacing to the
-        // line width. A '\n' is a glyphless run counted at the start of the next
-        // line, so lines after a newline are char_spacing wider (this changes
-        // width and alignment, not glyph positions).
-        size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size,lead=0;
-        auto finish=[&](bool newline){int w=lead+x;if(!newline && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;y+=line_height+o.line_spacing;line_height=o.size;lead=newline?o.char_spacing:0;};
+        // Layout 0f375b10: every run but the text's last adds char_spacing to the
+        // line width, so a line ended by wrapping keeps its trailing spacing. A '\n'
+        // is a glyphless run counted at the start of the next line, so lines after a
+        // newline are char_spacing wider (this changes width and alignment, not glyph
+        // positions).
+        //
+        // Automatic wrapping (wordwrap +0x454: 0 none, 1 trim, any other value break;
+        // wrap width +0x464, box height +0x468). With a wordwrap and a wrap width of 0
+        // or more, a run starts a new line when the advances of the runs already on
+        // the line (char_spacing not counted) plus its own exceed the wrap width: a
+        // break at any character, no word or kinsoku rules. Trim also stops the
+        // layout at the first run whose line would end below the box height (the
+        // line's height so far, before this run, plus its y); that line and every run
+        // after it are not placed. The runs were all built, and their glyphs cached,
+        // before layout. A run wider than the wrap width on its own makes the original
+        // wrap empty lines forever; the host refuses it. Trim's other test (+0x454 == 1,
+        // width - advance < line advance) is the wrap test rearranged, so it never
+        // fires after the wrap test has passed.
+        enum{TextEnd,Newline,Wrap};
+        size_t first=0,ink_pixels=0;int x=0,y=0,line_height=o.size,lead=0,line_advance=0;bool trimmed=false;
+        auto finish=[&](int why){int w=lead+x;if(why==TextEnd && placed.size()>first)w-=o.char_spacing;lines.push_back({first,placed.size(),w,line_height,y});out.width=std::max(out.width,w);out.height=std::max(out.height,y+line_height+o.line_spacing);first=placed.size();x=0;line_advance=0;y+=line_height+o.line_spacing;line_height=o.size;lead=why==Newline?o.char_spacing:0;};
         for(size_t ci=0;ci<codepoints.size();++ci){auto cp=codepoints[ci];
-            if(cp.value=='\n'){finish(true);continue;}
+            if(cp.value=='\n'){if(!trimmed)finish(Newline);continue;}
             if(cp.value=='\r'||cp.value=='\t')continue; // The run builder (0f375460) frees these runs.
             if(cp.value<32)throw std::runtime_error("unsupported textbox control character");
             Glyph g=cached(cp.value,cp.bytes,o,glyph_sizes[ci],glyph_weights[ci]);ink_pixels+=g.alpha.size();if(ink_pixels>16*1024*1024)throw std::runtime_error("textbox glyph masks exceed prototype limit");
+            if(trimmed)continue;
+            if(o.wordwrap!=0 && o.wrap_width>=0 && o.wrap_width<line_advance+g.advance){
+                if(line_advance==0)throw std::runtime_error("textbox glyph wider than its wrap width (the original wraps empty lines forever)");
+                finish(Wrap);}
+            if(o.wordwrap==1 && o.box_height>=0 && o.box_height<line_height+y){
+                trimmed=true;placed.resize(first);
+                for(auto &r:rubies)if(r.placed){if(r.first_glyph>=first)r.placed=false;
+                    else if(r.last_cp>=ci)throw std::runtime_error("textbox ruby cut by wordwrap trim is not implemented");}
+                continue;}
             int run_height=g.cell_height;
             for(auto &r:rubies){if(r.first_cp==ci){run_height=r.glyphs[0].cell_height+g.cell_height+1;r.first_glyph=placed.size();r.placed=true;}if(r.last_cp==ci)r.last_glyph=placed.size();}
             line_height=std::max(line_height,run_height);
-            placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci],0,0,glyph_key(o.face,glyph_sizes[ci],glyph_weights[ci],o.margin,cp.value)});x+=placed.back().glyph.advance+o.char_spacing;
+            placed.push_back({std::move(g),x,0,cp.value,glyph_tints[ci],0,0,glyph_key(o.face,glyph_sizes[ci],glyph_weights[ci],o.margin,cp.value)});x+=placed.back().glyph.advance+o.char_spacing;line_advance+=placed.back().glyph.advance;
             if(std::abs(x)>32768 || std::abs(y)>32768)throw std::runtime_error("textbox layout exceeds prototype limit");
         }
-        if(codepoints.back().value!='\n')finish(false);
+        if(!trimmed && codepoints.back().value!='\n')finish(TextEnd);
         int min_x=0,min_y=0,max_x=0,max_y=0;
         for(auto line:lines){
             float shift=o.h_align==1?(o.wrap_width-line.width)*0.5f:o.h_align==2?o.wrap_width-line.width:0;

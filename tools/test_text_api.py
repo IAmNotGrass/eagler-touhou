@@ -61,7 +61,8 @@ def main():
         run(prefix+'t.texture_margin=5;',1,'unsupported textbox property')
         run(prefix+'t.settext(1);',1,'expects a string')
         run(prefix+'t.codepage=932;t.settext("A");',1,'only supports UTF-8')
-        run(prefix+'t.wordwrap=1;t.settext("A");',1,'wordwrap is not implemented')
+        run(prefix+'t.settext("A");local w=t.width;t.settext("AA\\nAA");local h=t.height,w2=t.width;t.wordwrap=2;t.width=w*2;t.settext("AAAA");if(t.height!=h || t.width!=w2) throw "wordwrap break";')
+        run(prefix+'t.wordwrap=2;t.width=1;t.settext("A");',1,'wider than its wrap width')
         run(prefix+'t.quality=1;t.settext("A");',1,'quality is not implemented')
         # Run builder 0f375460: unknown \\X[..] commands are consumed; \\S/\\W restyle the glyphs after them.
         run(prefix+'t.settext("A");local w=t.width;t.settext("\\\\c[255,0,0]A");if(t.width!=w)throw "ignored command changed layout";')

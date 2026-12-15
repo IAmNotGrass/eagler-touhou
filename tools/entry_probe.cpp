@@ -379,13 +379,13 @@ static PlangText &plang_text(Host &h,probe_plang::Balloon &b){
     if(b.render)return *(PlangText*)b.render.get();
     probe_text::Options o;o.face=b.face;o.size=b.size;o.weight=b.weight;o.char_spacing=b.char_spacing;o.line_spacing=b.line_spacing;
     // A STATIC balloon's textbox (plang 0f8e6640) is sized to the definition's width and
-    // height, or the balloon image's when they are -1, then given its alignment: the text
-    // is centred in the box, not laid out at its top-left (notes/28 round 8). Its wordwrap
-    // setting is not applied: automatic wrapping is not implemented and the game's lines
-    // are broken by hand.
+    // height, or the balloon image's when they are -1, then given the definition's
+    // wordwrap (textbox +0x80), alignment (+0x98) and vertical alignment (+0xa0): the
+    // text is centred in the box, not laid out at its top-left (notes/28 round 8), and
+    // lines wider than the box wrap (notes/07). DYNAMIC balloons set none of these.
     if(b.def.type==0)if(auto image=plang_image(h,b.def.image)){
         o.wrap_width=b.def.width>=0?b.def.width:image->width;o.box_height=b.def.height>=0?b.def.height:image->height;
-        o.h_align=b.def.align;o.v_align=b.def.valign;}
+        o.wordwrap=b.def.wordwrap;o.h_align=b.def.align;o.v_align=b.def.valign;}
     auto text=std::make_shared<probe_canvas::TextResource>();
     auto bitmap=h.fonts.render(b.text,o);
     if(!bitmap.rgba.empty())text->image=std::shared_ptr<ProbeSDL::Image>(h.sdl->rgba(bitmap.texture_width,bitmap.texture_height,bitmap.rgba).release());
