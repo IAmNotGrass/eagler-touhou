@@ -14,7 +14,7 @@ Ghidra 新增 `work/ghidra-runtime/font.gpr`；原版反编译仅存在 ignore �
 | textbox 构造 | `0f373b30` | 字号 16，weight 400，UTF-8 65001，宽/高初值 -1，字距/行距 0 |
 | `_get` / `_set` | `0f38a640` / `0f38ace0` | 字体、字号、weight、codepage、quality、wordwrap、对齐、字距/行距；未知项报错 |
 | `settext` / `set_text` | `0f38b3f0` → `0f374bf0` | 非空文本真实排版、栅格化和 SDL 上传；失败保留旧纹理 |
-| 普通布局 | `0f375b10` | 按字形度量排布；对齐基于 wrap width，默认 -1 也参与运算 |
+| 普通布局 | `0f375b10` | 按字形度量排布；对齐基于 wrap width，默认 -1 也参与运算；自动换行见下面"自动换行" |
 | `_composition_addfont(path, alias)` | `0f386850` → `0f37a380` → font_ft `07da1870` | 读取挂载字体、注册别名与 family/style 名；返回原版负 HRESULT |
 | font_ft 初始化 / 选字体 | `07da1680` / `07da2380` | 先加载 `data/font/default.fnt` 为 `_default`，未知别名回退此字体 |
 | 字形加载 / 度量 / 位图 | `07da2970` / `07da2b90` / `07da2c40` | FreeType 真正生成字形，使用原版加载标志、笔画调整单位和基线计算 |
@@ -28,7 +28,7 @@ Ghidra 新增 `work/ghidra-runtime/font.gpr`；原版反编译仅存在 ignore �
 
 ## 纹理与限制
 
-`tools/probe_text.hpp` 负责字体字节生命周期、FreeType face、严格 UTF-8、普通字形、显式换行、行距/字距和对齐。`entry_probe.cpp` 接入 Squirrel，`ProbeSDL::rgba` 创建原生 RGBA32 静态纹理，避免 SDL 包装格式丢失可用 GL 句柄。
+`tools/probe_text.hpp` 负责字体字节生命周期、FreeType face、严格 UTF-8、普通字形、显式换行、自动换行、行距/字距和对齐。`entry_probe.cpp` 接入 Squirrel，`ProbeSDL::rgba` 创建原生 RGBA32 静态纹理，避免 SDL 包装格式丢失可用 GL 句柄。
 
 原版字形 atlas 为 **R8**，`font_border.fx` 采样红色通道。本次 RGBA 载体采用 R=覆盖值、G=B=0、A=255，不能把覆盖值只放 alpha。灰度先 gamma/量化，再由 shader 生成最终颜色与 alpha。`work/text-tests/japanese-preview.png` 来自实际 GL 字体 shader 输出，合到深色背景便于观察；它是字体测试图，不是游戏截图。
 
@@ -45,6 +45,19 @@ Ghidra 新增 `work/ghidra-runtime/font.gpr`；原版反编译仅存在 ignore �
 Murasa 的对话（村纱的台词 `\S[14]\C[40,40,40]…`）用到 `\S`，宿主原来报"未实现"（第 22 篇第十一轮）。
 
 canvas setter 只保存目标，符合原版延迟绘制语义，不会立即更换 SDL 全局目标。持有共享纹理避免脚本资源实例回收后悬空；游戏 `plot/publish` 仍未实现。
+
+## 自动换行（2026-12-15）
+
+布局 0f375b10 读文字框样式里的三项：wordwrap（+0x454）、换行宽度（+0x464，脚本的 `width` / `wordwrap_width`）和框高（+0x468，脚本建的文字框一直是 −1，plang 的固定气泡设成框高）。
+
+- wordwrap 为 0 时不折行，为 1 是 trim，其他值都按 break。换行宽度小于 0 时都不折行。
+- 逐个字块排。这一行已有字块的前进宽度之和（不算字距）加上当前字块的前进宽度，大于换行宽度时，就在当前字块前换行。任意字符处都能断，没有按词断行，也没有避头尾。
+- 折行结束的那一行保留最后一个字的字距，因为整段文字只有最后一个字块不加字距。下一行从 0 开始，不像 `\n` 那样把换行符的字距算进下一行。
+- trim 在每个字块排进去之前还要检查：这一行到目前为止的行高加上这一行的 y，如果超过框高，就停止排版。这一行和之后的字块都不放、不画，之前的行照常。字块和字形在排版前已经建好并缓存，所以停下不影响字形缓存。
+- trim 还有一个分支，在"换行宽度减当前前进宽度小于行宽"时记下起始字块。这个条件只是折行条件的移项，折行没触发时它也不会成立。
+- 如果一个字块单独就比换行宽度宽，原版会不停折出空行、不再返回；宿主遇到这种情况会报错。
+
+plang 0f8e6640 只给固定（STATIC）气泡依次设框宽、框高、wordwrap（文字框 +0x80）、对齐（+0x98）和竖直对齐（+0xa0），动态（DYNAMIC）气泡这几项都不设。游戏的固定气泡都是 `wordwrap:break`，台词都手动换好了行，现有录像里从没折过行。和原版的对照见第 28 篇第二十一轮。
 
 ## 可复现验证
 

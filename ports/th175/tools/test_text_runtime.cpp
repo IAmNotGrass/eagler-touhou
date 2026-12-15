@@ -97,6 +97,23 @@ int main(int argc,char **argv){
         for(size_t i=0;i<spaces.rgba.size();i+=4)require(spaces.rgba[i]==0,"space draws ink");
         auto a=fonts.render("A",o);o.char_spacing=3;auto aa=fonts.render("AA",o);require(aa.width==2*a.width+3,"character spacing");
         o.char_spacing=0;auto trailing=fonts.render("A\n",o);require(trailing.height==a.height,"trailing newline adds an extra empty line");
+        // Automatic wrapping (layout 0f375b10): break before the run that would take the
+        // line's advances past the wrap width; trim also drops lines below the box height.
+        {probe_text::Options w=o;auto two=fonts.render("AA\nAA",w);w.wordwrap=2;
+            auto unbounded=fonts.render("AAAA",w);require(unbounded.height==a.height && unbounded.width==4*a.width,"wordwrap without a wrap width");
+            w.wrap_width=2*a.width;auto wrapped=fonts.render("AAAA",w);
+            require(wrapped.width==two.width && wrapped.height==two.height && wrapped.glyphs.size()==4,"wordwrap break lines");
+            require(wrapped.glyphs[2].x==wrapped.glyphs[0].x && wrapped.glyphs[2].y==two.glyphs[2].y,"wordwrap break position");
+            auto exact=fonts.render("AA",w);require(exact.height==a.height,"a line exactly as wide as the wrap width stays whole");
+            w.wrap_width=2*a.width-1;auto split=fonts.render("AA",w);require(split.height==two.height,"wrap when the advances pass the width");
+            w.char_spacing=3;w.wrap_width=2*a.width+3;auto spaced=fonts.render("AAA",w);
+            require(spaced.width==2*a.width+6 && spaced.height==two.height,"a wrapped line keeps its trailing character spacing");
+            w.char_spacing=0;w.wrap_width=a.width-1;bool refused=false;try{fonts.render("A",w);}catch(const std::exception&){refused=true;}
+            require(refused,"a glyph wider than the wrap width is refused");
+            w.wrap_width=2*a.width;w.wordwrap=1;auto loose=fonts.render("AAAAAA",w);require(loose.glyphs.size()==6,"trim without a box height wraps like break");
+            w.box_height=a.height;auto trimmed=fonts.render("AAAAAA",w);
+            require(trimmed.glyphs.size()==2 && trimmed.height==a.height && trimmed.width==2*a.width,"trim keeps the lines inside the box");
+            w.box_height=a.height-1;auto none=fonts.render("AA",w);require(none.glyphs.empty() && none.rgba.empty(),"trim drops a first line taller than the box");}
         auto colored=fonts.render("\\C[255,0,0]A\\C[255,0,0]",o),plain=fonts.render("A",o);
         require(colored.rgba==plain.rgba && colored.width==plain.width && colored.height==plain.height,"color command changes glyph layout");
         require(colored.tint==std::array<float,3>{{1,0,0}} && plain.tint==std::array<float,3>{{-1,-1,-1}},"uniform text color/reset mismatch");   // -1: no \C, the textbox colour
