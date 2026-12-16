@@ -811,7 +811,7 @@ export const PRODUCT_GAMES = Object.freeze({
         cardArtwork: "th175-card.webp",
         storage: Object.freeze({saveRoot: "/savesth175", scoreFile: "save.dat", configFiles: Object.freeze(["system.dat"])}),
         runtime: "./runtime/th175/th175.html", runtimeFileLayout: "directory", runtimeFileTree: true,
-        runtimeAssets: Object.freeze(["th175.html", "manifest.json", "eagler-shell.mjs", "th175.mjs", "th175.wasm", "packages.mjs", "package-worker.mjs", "shader-runtime.mjs", "shader-compiler.mjs", "shader-compiler.wasm"]),
+        runtimeAssets: Object.freeze(["th175.html", "manifest.json", "eagler-shell.mjs", "th175.mjs", "th175.wasm", "packages.mjs", "package-worker.mjs", "shader-runtime.mjs", "shader-compiler.mjs", "shader-compiler.wasm", "local-replay.mjs"]),
         requiredShared: Object.freeze([]),
         // The player's data.cga, data.cgb and game.exe, handed to the Runtime as they are; it
         // decrypts the packages itself (ports/th175/web/packages.mjs).
@@ -825,7 +825,10 @@ export const PRODUCT_GAMES = Object.freeze({
         musicRuntime: Object.freeze({localOggConfigureMode: "runtime-selection", embeddedOgg: true}),
         touchFire: TOGGLE_TOUCH_FIRE,
         support: Object.freeze({highRefreshRate: false, sourceRepository: "https://github.com/IAmNotGrass/th175"}),
-        replay: Object.freeze({prefix: "th175", extensions: Object.freeze(["th175r"])}),
+        // The replay mod's files (ports/th175/notes/25-replay-mod.md): th175_<date>_<time>.rpy, played
+        // from the game's start in the replay workspace (ports/th175/web/eagler-shell.mjs). Its older
+        // .th175r files have the same content and import once renamed to .rpy.
+        replay: Object.freeze({prefix: "th175", extensions: Object.freeze(["rpy"]), naming: "filename"}),
         features: Object.freeze({thprac: false, languages: false, focusHitbox: false}),
     }),
     th15: Object.freeze({
