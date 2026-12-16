@@ -2,6 +2,11 @@
 static int liquid_frame_sync;
 static unsigned liquid_wait_epoch, liquid_worker_event;
 static unsigned liquid_frame_barriers, liquid_extra_barriers;
+/* Time the logic thread spent at frame barriers, in microseconds: the cost of
+ * the frame sync, reported by finish(). One wait is under the 5 s timeout, so
+ * 32 bits of counter ticks hold it (no 64-bit division in this freestanding DLL). */
+static unsigned long long liquid_wait_total_us;
+static unsigned liquid_wait_max_us, liquid_wait_slow, liquid_ticks_per_us;   /* slow: 4 ms or more */
 typedef int (__attribute__((thiscall)) *liquid_event_fn)(void *);
 static liquid_event_fn liquid_wait_real, liquid_signal_real;
 
@@ -32,6 +37,8 @@ static int __attribute__((thiscall)) liquid_signal_hook(void *self) {
     if (!liquid_is_event(self) || (!frame_signal && !extra_signal)) return liquid_signal_real(self);
 
     DWORD start = GetTickCount();
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
     while (__atomic_load_n(&liquid_worker_event, __ATOMIC_ACQUIRE) != (unsigned)self) {
         if (GetTickCount() - start >= 5000) liquid_barrier_timeout(caller);
         Sleep(1);
@@ -43,7 +50,20 @@ static int __attribute__((thiscall)) liquid_signal_hook(void *self) {
         if (GetTickCount() - start >= 5000) liquid_barrier_timeout(caller);
         Sleep(1);
     }
-    if (frame_signal) ++liquid_frame_barriers;
+    if (frame_signal) {
+        ++liquid_frame_barriers;
+        QueryPerformanceCounter(&t1);
+        if (!liquid_ticks_per_us) {
+            LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+            liquid_ticks_per_us = f.u.HighPart || f.u.LowPart < 1000000 ? 0 : f.u.LowPart / 1000000;
+        }
+        if (liquid_ticks_per_us) {
+            unsigned us = (t1.u.LowPart - t0.u.LowPart) / liquid_ticks_per_us;
+            liquid_wait_total_us += us;
+            if (us > liquid_wait_max_us) liquid_wait_max_us = us;
+            if (us >= 4000) ++liquid_wait_slow;
+        }
+    }
     else ++liquid_extra_barriers;
     return result;
 }

@@ -40,6 +40,11 @@ static void tell(unsigned icon, const char *f, ...) {
     MessageBoxW(NULL, w, L"th175 replay", icon);
 }
 
+/* New recordings hold the liquid worker to the frame (notes/27): the water then
+ * plays back exactly as it was played, the replay carries no liquid results, and
+ * it doubles as a comparison baseline. Playback follows the replay's own flag. */
+#define LIQUID_SYNC_DEFAULT 1
+
 static void usage(void) {
     say("usage: th175rec.exe [options] [replay.rpy]\n"
         "  (no file)          play normally and record replays\\th175_<date>.rpy\n"
@@ -53,9 +58,12 @@ static void usage(void) {
         "  --speed N          playback: run N times as fast (1-16; the game plays the same)\n"
         "  --input FILE       developer: synthetic input script (tools/rectrace.py input)\n"
         "  --pins HEX         developer: determinism pins for a recording (default %x)\n"
+        "  --liquid-frame-sync / --no-liquid-frame-sync\n"
+        "                     record with the liquid worker held to the frame, so water replays\n"
+        "                     exactly (default %s); playback follows the replay\n"
         "  --steam            keep steam_api.avs (needs Steam running; Steam Input is not recorded)\n"
         "  --game-dir DIR     folder of game.exe (default: this program's folder)\n"
-        "  --batch            no dialogs\n", PIN_DEFAULT);
+        "  --batch            no dialogs\n", PIN_DEFAULT, LIQUID_SYNC_DEFAULT ? "on" : "off");
 }
 
 /* ---------------------------------------------------------------- command line */
@@ -415,7 +423,7 @@ void __stdcall start(void) {
     split_args(GetCommandLineW());
     WCHAR exe_dir[600], game_dir[600], play[600], record[600], trace_dir[600], log_dir[600], input[600], pins_s[32];
     play[0] = record[0] = trace_dir[0] = log_dir[0] = input[0] = pins_s[0] = game_dir[0] = 0;
-    unsigned frames = 0, speed = 1; int no_record = 0, steam = 0, bad = 0;
+    unsigned frames = 0, speed = 1; int no_record = 0, steam = 0, bad = 0, liquid_sync = -1;
 
     DWORD n = GetModuleFileNameW(NULL, exe_dir, 560);
     while (n && exe_dir[n - 1] != '\\' && exe_dir[n - 1] != '/') --n;
@@ -453,6 +461,8 @@ void __stdcall start(void) {
         else if (warg_is(a, "--pins") && v) { wcopy(pins_s, 32, v, NULL); ++i; continue; }
         else if (warg_is(a, "--no-record")) { no_record = 1; continue; }
         else if (warg_is(a, "--steam")) { steam = 1; continue; }
+        else if (warg_is(a, "--liquid-frame-sync")) { liquid_sync = 1; continue; }
+        else if (warg_is(a, "--no-liquid-frame-sync")) { liquid_sync = 0; continue; }
         else if (warg_is(a, "--batch")) { batch = 1; continue; }
         else if (warg_is(a, "--help") || warg_is(a, "-h") || warg_is(a, "/?")) { usage(); ExitProcess(0); }
         else if (a[0] == '-' && a[1] == '-') { say("th175rec: unknown option %S\n", a); bad = 1; continue; }
@@ -517,6 +527,14 @@ void __stdcall start(void) {
     setenv_w("TH175REC_PINS", pins_s[0] ? pins_s : NULL);
     setenv_w("TH175REC_SETTLE", NULL);
     setenv_a("TH175REC_NOSTEAM", steam ? "0" : "1");
+    /* A replay's RF_LIQUID_SYNC turns the frame sync on in the DLL. Forcing it on for a
+     * replay recorded without it drops that replay's liquid results (developer baselines). */
+    {
+        WCHAR given[8];   /* tools/run_recorder.py --liquid-frame-sync sets the variable itself */
+        if (liquid_sync < 0 && !GetEnvironmentVariableW(L"TH175REC_LIQUID_FRAME_SYNC", given, 8))
+            liquid_sync = play[0] || input[0] ? 0 : LIQUID_SYNC_DEFAULT;
+        if (liquid_sync >= 0) setenv_a("TH175REC_LIQUID_FRAME_SYNC", liquid_sync ? "1" : "0");
+    }
     /* Keeps steam_api.dll from relaunching the game through Steam. */
     WCHAR appid[16];
     if (!GetEnvironmentVariableW(L"SteamAppId", appid, 16)) { setenv_a("SteamAppId", "1440500"); setenv_a("SteamGameId", "1440500"); }

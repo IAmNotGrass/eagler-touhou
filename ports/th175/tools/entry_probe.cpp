@@ -2496,6 +2496,7 @@ EM_JS(void,browser_error,(const char *message),{
 struct BrowserSession {
     unsigned overloaded=0;
     double recent_tick_ms=0;
+    bool ended=false;   // stepped by the replay player (th175_replay_step) and at its last frame
     std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0,interval=0;
     FILE *frame_hashes;   // --frame-hashes, numbered as the desktop loop numbers them
     std::vector<std::array<unsigned,3>> capture_ranges;std::string capture_dir;   // --capture-frames, --capture-dir
@@ -2509,6 +2510,8 @@ static probe_audio::Mixer *browser_audio=nullptr;
 static bool browser_bgm_muted=false;
 extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;probe_web_audio::hold(browser_paused);}
 extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on!=0;if(browser_audio)browser_audio->bgm_muted=browser_bgm_muted;}
+// The running session, for the launcher's replay player (below).
+static BrowserSession *browser_current=nullptr;
 // Where the browser loop's time goes, for development: Module._th175_perf(reset) publishes it
 // as Module.th175Perf. A tick is one 60 Hz game frame, timed in four parts: script (input and
 // the Squirrel frame), draw (the canvas queues to WebGL), audio (mix and queue) and present.
@@ -2678,6 +2681,7 @@ static void browser_frame(void *argument){
           th175_trace::finish();
           probe_web_audio::hold(true);
           EM_ASM({Module['th175Status'].phase='stopped';});
+          if(browser_current==&session)browser_current=nullptr;
           close_vm(v);delete &session;
       }
     }catch(const std::exception &e){
@@ -2685,8 +2689,68 @@ static void browser_frame(void *argument){
         emscripten_cancel_main_loop();
         th175_trace::finish();
         browser_error(e.what());
+        if(browser_current==&session)browser_current=nullptr;
         close_vm(v);delete &session;
     }
+}
+// The launcher's replay player (eagler-touhou common/browser/local-replay.mjs through
+// web/eagler-shell.mjs) runs a --play session in its own instance of this program and paces it
+// itself: th175_replay_hold takes the session off requestAnimationFrame, then each
+// th175_replay_step is one 60 Hz tick of browser_frame, in the same order (draw the last frame's
+// canvas queues, audio, present, input, the Squirrel frame). Seeking runs ticks without drawing:
+// the canvas queues are drained as in the script-only runs, whose traces match the drawn ones
+// (notes/22), so the game plays the same. Without audio the mixer still steps every voice and
+// nothing is sent to the output. At the replay's last frame the session stays, holding its picture,
+// until th175_replay_close.
+extern "C" EMSCRIPTEN_KEEPALIVE int th175_replay_hold(){
+    if(!browser_current)return 0;
+    emscripten_cancel_main_loop();
+    return 1;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE int th175_replay_step(int render,int audio){
+    BrowserSession *current=browser_current;if(!current || current->ended)return 0;
+    auto &session=*current;auto &h=*session.host;auto v=session.vm;
+    if(browser_audio!=&h.audio){browser_audio=&h.audio;h.audio.bgm_muted=browser_bgm_muted;}
+    try{
+        if(render)h.composition.flush(*h.sdl);
+        else h.composition.flush([](auto &, const auto &){});
+        if(!audio){h.audio.mix(800,h.sdl->worklet());h.audio.stopped.clear();}
+        else if(h.sdl->worklet())probe_web_audio::tick(h.audio);
+        else h.sdl->queue_audio(h.audio.mix(800));
+        if(render)h.sdl->present();
+        ++session.frames;
+        const auto &trace = th175_trace::state();
+        if(session.frames<session.limit) {
+            if(trace.on || trace.replay || h.input_log.file) th175_trace::begin_frame();
+            if(trace.on) write_engine_globals(v);
+            if(session.startup && session.frames==1){msvc_holdrand=1;h.ripple_shared.seed=1;}
+            update_input(v);
+        }
+        browser_report(session.frames,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
+        if(h.sdl->quit() || session.frames>=session.limit){session.ended=true;return 1;}
+        if(SQ_FAILED(sq_wakeupvm(v,SQFalse,SQFalse,SQTrue,SQFalse))){sq_getlasterror(v);const SQChar *error=nullptr;sq_getstring(v,-1,&error);throw std::runtime_error(error?error:"Squirrel frame failed");}
+        if(sq_getvmstate(v)!=SQ_VMSTATE_SUSPENDED)throw std::runtime_error("game main returned before the frame boundary");
+        return 1;
+    }catch(const std::exception &e){
+        fprintf(stderr,"WEB_FRAME_ERROR %s\n",e.what());
+        browser_error(e.what());
+        session.ended=true;
+        return 0;
+    }
+}
+// Ticks run, the replay's frames, and whether it has reached them.
+extern "C" EMSCRIPTEN_KEEPALIVE unsigned th175_replay_frame(){return browser_current?browser_current->frames:0;}
+extern "C" EMSCRIPTEN_KEEPALIVE unsigned th175_replay_total(){return browser_current?browser_current->limit:0;}
+extern "C" EMSCRIPTEN_KEEPALIVE int th175_replay_ended(){return !browser_current || browser_current->ended;}
+// Ends the session and SDL (its window's event handlers), so the page can drop this instance.
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_replay_close(){
+    BrowserSession *current=browser_current;if(!current)return;
+    browser_current=nullptr;
+    emscripten_cancel_main_loop();
+    th175_trace::finish();
+    probe_web_audio::hold(true);
+    auto v=current->vm;
+    close_vm(v);delete current;
 }
 #endif
 int main(int argc,char **argv) {
@@ -2931,6 +2995,7 @@ int main(int argc,char **argv) {
     }
     if(SQ_SUCCEEDED(result) && frame_limit && h.sdl && sq_getvmstate(v)==SQ_VMSTATE_SUSPENDED){
         h.frame_pumping=true;auto *session=new BrowserSession(std::move(owned_host),v,frame_limit,startup,oracle_script_only,frame_hashes);frame_hashes=nullptr;
+        browser_current=session;
         session->capture_ranges=capture_ranges;session->capture_dir=capture_dir;
         browser_report(0,sq_getvmstate(v),h.attempts,h.completed,h.canvases,h.resources,browser_scene_label(v).c_str());
         emscripten_set_main_loop_arg(browser_frame,session,0,1);
