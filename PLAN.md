@@ -12,11 +12,11 @@
 
 ### B. 录像覆盖（主线）
 
-移植以原版录像为准：每份新录像都要在逻辑、液体和画面上与原版全部一致，再加入回归。已经对上的录像见"已完成"（七机体 Easy、Normal 通关，Hard 故事分章 38 份，存档里开放的全部练习关，剛欲な挑戦第一场，手柄，菜单类录像等）。还缺这些录像：
+移植以原版录像为准：每份新录像都要在逻辑、液体和画面上与原版全部一致，再加入回归。已经对上的录像见"已完成"（七机体 Easy、Normal 通关，Hard 故事分章 38 份，六个角色的 Hard 整局，存档里开放的全部练习关，剛欲な挑戦第一场，手柄，菜单类录像等）。还缺这些录像：
 
 | 缺的录像 | 现状 | 做到什么算完成 |
 | --- | --- | --- |
-| 七机体 Hard 一局从第一话打到结局 | 只有 38 份分章录像，每份一话（第 22 篇第二十四轮），Hard 的结局和话与话之间的衔接还没有原版对照 | 每个角色一份整局录像通过逻辑、液体、画面对照 |
+| 村纱 Hard 第六、七话和结局 | 七份 Linux 上录的 Hard 整局里六份在原版上打到结局并全部对上（第 22 篇第二十六轮）。村纱那份的 `VBND` 只写到第 58,091 帧，原版之后与录制分开，第五话重来三次后回到标题退出，没打到第六话 | 村纱一份打到结局的 Hard 整局录像（`VBND` 覆盖全程，或在 Windows 原版上录）通过逻辑、液体、画面对照 |
 | 练习模式的后几关 | `work/play-saves` 里开放的 41 个练习关都已对上（第 22 篇第二十五轮）。菜单只开到 `character_reach_stage` + 1 关，这份存档里灵梦、魔理沙到第 6 关，神奈子、村纱、依神姐妹到第 7 关，饕餮到第 8 关；芙兰没有练习关 | 如果故事还有更后面的关，用打得更远的存档各录一份 |
 | 真人录像 | 魔理沙、灵梦以外的角色都只有 agent 录的 | 每个角色至少一份真人录像 |
 | 其他结局、staff roll、通关后的解锁画面 | 没有录 | 各有一份对上的录像 |
@@ -26,7 +26,7 @@ free battle 不用录：`freebattle.nut` 没有被任何脚本引用，标题菜
 
 每份新录像的做法（第 22 篇第十一、十二、二十四轮；`work/autoplay-in/hard_chain.sh` 和 `hard_web.sh` 是一批录像的完整例子）：
 
-1. 原版基准：只在做逐条对照时生成。Linux 用 `run_recorder.py <名字> --play <录像> --no-record --trace --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`，Windows 用 `run_recorder_windows.py`。宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`，Windows 把 `--saves` 换成 `--fixture`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。原版回放时核对录像里的同步哈希，必须全部通过。
+1. 原版基准：只在做逐条对照时生成。Linux 用 `run_recorder.py <名字> --play <录像> --no-record --trace --liquid-frame-sync --liquid-diagnostic-from 1 --vspace-log`，Windows 用 `run_recorder_windows.py`。宿主上录的按键脚本用 `--input <input.txt> --saves <saves> --frames N` 代替 `--play`，Windows 把 `--saves` 换成 `--fixture`。录像录制时也要加 `--liquid-frame-sync`（否则有水之后回放会与实际操作分开），旧的异步录像先用 `tools/replay_without_liquid.py` 去掉液体结果流。原版回放时核对录像里的同步哈希，必须全部通过。宿主上录的 `.rpy` 要带覆盖全程的 `VBND`：写回完之后原版新实体的起始边界是堆里的旧内容，回放可能与录制分开（第 22 篇第二十六轮）。
 2. 宿主逻辑：`rectrace.py input` 把原版 trace 转成输入，`run_entry_probe.py --replay … --saves-from … --trace … --no-liquid-streams --vspace-memory <同一次原版运行的 vspace-memory.bin> --liquid-diagnostic …`，再用 `rectrace.py compare --port` 和 `tools/compare_liquid_state.py` 对照。
 3. 网页版：`tools/run_web_oracle.mjs --script-only --no-liquid-streams --vspace-memory …`，trace 应与 Linux 宿主逐字节相同。
 4. 画面：原版 `--render-sync --frame-hashes`，宿主 `--play --batch --frame-hashes`，`tools/frame_hashes.py compare` 逐帧比较（见 A）。原版不画开机的第 12–17 帧，不算差异。
@@ -35,7 +35,7 @@ free battle 不用录：`freebattle.nut` 没有被任何脚本引用，标题菜
 
 ### A. 绘制
 
-目前没有已知的画面差异：回归录像、35 份验收样本、七机体 Normal 通关和 Hard 分章都与原版逐帧相同（第 28 篇，第 30 篇，第 22 篇第二十三、二十四轮）。固定气泡的自动换行（游戏的台词都手动换行，现有录像用不到）也已实现，并用改窄了框宽的资源包副本对过原版（第 28 篇第二十一轮）。
+目前没有已知的画面差异：回归录像、35 份验收样本、七机体 Normal 通关、Hard 分章和 Hard 整局都与原版逐帧相同（第 28 篇，第 30 篇，第 22 篇第二十三、二十四、二十六轮）。固定气泡的自动换行（游戏的台词都手动换行，现有录像用不到）也已实现，并用改窄了框宽的资源包副本对过原版（第 28 篇第二十一轮）。
 
 新录像出现不同的帧时这样查（第 28 篇、第 30 篇）：原版 `run_recorder.py --play 录像 --liquid-frame-sync --render-sync --frame-hashes --speed 8`（每个逻辑帧恰好画一次，记下每帧哈希），宿主 `run_entry_probe.py --play 录像 --batch --frame-hashes 文件`，`tools/frame_hashes.py compare` 逐帧比较（`work/autoplay-in/frame_compare.sh` 一次跑完两边）。不同的帧用原版 `--capture`、宿主 `--capture-frames` 截图（帧号直接对应，宿主是 N+1）。要找从哪一条绘制开始不同，用原版 `--capture-draws F`（渲染同步下截的就是第 F 帧）对宿主 `--trace-frame F+1`，`work/draw_best` 配对。
 
@@ -94,6 +94,7 @@ python3 -I tools/run_port_oracle.py <名称>
 | 触屏输入（本地） | 已接入启动器的格斗按键、摇杆、单指拖动和双指吸水。独立网页提供八方向摇杆和四键操作。Chrome 模拟测试通过，手机验收仍在 G 项 |
 | 七机体 Normal 通关对照 | 第 22 篇第十七、十九、二十一、二十三轮。芙兰 67,696 帧、尤魔 119,345 帧均到达结局，逻辑、粒子及画面对照通过 |
 | 七机体 Hard 分章对照 | 第 22 篇第二十四轮。38 份故事模式分章录像共 640,058 帧，脚本 1,118,338,572 条、粒子状态及画面 639,472 帧全部一致，不用改；网页版 trace 与 Linux 宿主逐字节相同 |
+| 七机体 Hard 整局对照（B） | 第 22 篇第二十六轮。autoplay 在 Linux 宿主上录的七份 Hard 整局共 803,631 帧，六份在原版上打到结局：脚本 1,321,672,354 条逐条一致，液体逐位一致，画面 701,552 帧逐帧相同，网页版 trace 与宿主逐字节相同。改了两处：换世界时已入树的实体留在根格（#75，第 24 篇），网页版 LTO 让浮点转整数变成饱和转换（#76，`build_web_probe.py` 链接时不再用 LTO 系统库）。村纱的 `VBND` 只写到第 58,091 帧，原版之后与录制分开，到它结束的 121,619,681 条也一致。已加入回归 |
 | 固定气泡的自动换行（A） | 第 7 篇"自动换行"、第 28 篇第二十一轮。按原版布局 0f375b10 实现 break 和 trim，plang 把固定气泡的 wordwrap 传给文字框。复制一份 `data.cga`、原位改窄 `balloon.pl` 的框宽，原版与宿主在神奈子、村纱 Hard 两段里两种写法都逐帧相同，网页版也相同 |
 | 练习模式分关录像（B） | 第 22 篇第二十五轮。验收 agent 在宿主上玩、原版按同一份按键录制，给六个角色其余 35 个开放的练习关各录 12,000 帧（Easy 11、Normal 12、Hard 12）。同步检查 7,000 次全过，脚本 644,266,838 条逐条相同，液体逐位一致，画面 419,421 帧逐帧相同，网页版 35 份 trace 逐字节相同（12,716,559,180 字节）；已加入回归（`work/autoplay-in/practice_chain.sh`） |
 | 声音输出移到 AudioWorklet（H） | 第 31 篇"声音输出移到 AudioWorklet"。音效每帧交给音频线程排队，BGM 由音频线程按自己的位置读主线程提前解码的 PCM，和原版一样按真实时间播放；没有 AudioWorklet 时退回 SDL 的输出。三档音乐中途都不再断音（低端原来 11～64 ms 的 6 处），换曲的静音变成游戏里真实的间隔（低端进入故事约 280 ms，夹着那一帧的加载）。逻辑与画面不变，启动器的 `audio-health` 报 `worklet` |

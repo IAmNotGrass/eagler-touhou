@@ -57,8 +57,8 @@ public:
         uint32_t id=0;Snap cur,prev,older;uint32_t flags=0,mask=0xffffffffu,barrier=15;
         Ref instance;Node *parent=nullptr;uint32_t bit=0;std::vector<Node*> subs;
         bool initialized=false,offscreen=false,alive=true;
-        // Quadtree node: level -1 is unlinked; `listed` is false for nodes a world
-        // change left in a dropped cell array (they stay unreachable).
+        // Quadtree node: level -1 is unlinked; `listed` is false for a level-0
+        // node a world change found outside the root cell (it stays unreachable).
         // Unlinked: level -1 and code all ones, as 01323aa0 and the constructor leave it.
         int level=-1;uint64_t code=~0ull;bool listed=false;std::list<Node*>::iterator where;std::array<int32_t,4> node_bounds{};
         std::vector<Node*> contacts,filtered;
@@ -462,13 +462,19 @@ public:
         for(Node *d:destroyed_)nodes_.erase(d->id);
         destroyed_.clear();
     }
-    // 01323350: nodes in cells move to the root, then the cell array is
-    // replaced, so linked nodes keep level 0 but are reachable again only after
-    // their bounds are recomputed.
+    // 01323350: nodes in the other cells move to the front of the root cell
+    // (cells in index order, each newest first; unlink + link, two revisions
+    // each), then the new cell array's root takes over the old root's list. So
+    // they stay linked at level 0 and every query sees them until their bounds
+    // are recomputed (marisa hard frame 33,632, a mid-stage world change).
     void world(int32_t w,int32_t h,int32_t depth,int32_t margin){
         if(w<0||h<0)return;
-        for(auto &c:cells_)for(Node *n:c.second.nodes){n->listed=false;n->level=0;n->code=0;}
-        cells_.clear();++revision_;build_tree(w,h,depth,margin);
+        std::vector<Node*> moving;
+        for(auto &c:cells_)if(c.first!=0)for(Node *n:c.second.nodes)moving.push_back(n);
+        for(Node *n:moving){if(n->level!=0)to_root(*n);else{n->listed=false;n->code=0;}}
+        for(auto c=cells_.begin();c!=cells_.end();)if(c->first!=0)c=cells_.erase(c);else ++c;
+        Cell &root=cells_[0];root.snapshot.clear();
+        ++revision_;build_tree(w,h,depth,margin);directory_[0]=&root;
     }
     void viewport(int32_t x,int32_t y,int32_t w,int32_t h){view_x_=(x+(int32_t)((uint32_t)(x>>31)&63u))&~63;view_y_=(y+(int32_t)((uint32_t)(y>>31)&63u))&~63;view_w_=w;view_h_=h;}
     void enable_offscreen(uint32_t id,bool on){if(Node *n=find(id))n->offscreen=on;}
