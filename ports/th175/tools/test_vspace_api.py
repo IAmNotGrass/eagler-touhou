@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check VSpace script ownership, flags, commits and partial restore semantics."""
-import argparse,json,subprocess,tempfile
+import argparse,json,os,subprocess,tempfile
 from pathlib import Path
 
 def main():
@@ -31,11 +31,15 @@ def main():
  case('bad_handle_type','_vspace_commit("wrong");')
  case('bad_commit_args','_vspace_commit();','requires one handle')
  case('bad_numeric_property','_vspace_commit(_vspace_regist({x="bad",y=0},1));','integer property required: x')
+ # A world change (01323350) moves linked entities into the root cell; unchanged ones stay there, reachable from every query.
+ case('world_change_keeps_entities','_vspace_set_worldmetrics(1024,1024,4,0);local a={x=100,y=100,left=0,top=0,width=32,height=32,shape=3,maskbits=1,barrier=15},b=clone a;b.x=110;local ha=_vspace_regist(a,0x28b),hb=_vspace_regist(b,0x28b);_vspace_commit(ha);_vspace_commit(hb);_vspace_lookup_collisions(ha,1);if(!_vspace_lookup_collisions(hb,1))throw "before";_vspace_set_worldmetrics(1024,1024,4,0);if(!_vspace_lookup_collisions(ha,1))throw "after";',flags=('--sdl',))
  case('many_entities',fixture+'local hs=[];for(local i=0;i<1024;++i){local h=_vspace_regist(clone o,0x28b);_vspace_commit(h);hs.append(h);}foreach(h in hs)_vspace_unregist(h);')
  results=[]
  with tempfile.TemporaryDirectory(prefix='th175-space-') as directory:
   root=Path(directory);script=root/'test.nut';mount=root/'mount.tsv';mount.write_text(f'540ad5f4\t{script}\n')
+  # The world metrics are registered with --sdl only; run SDL on its dummy drivers.
+  env=dict(os.environ,SDL_VIDEO_DRIVER='dummy',SDL_AUDIO_DRIVER='dummy',SDL_RENDER_DRIVER='software')
   for name,source,error,flags in cases:
-   script.write_text(source);r=subprocess.run([str(a.binary.resolve()),str(mount),'test.nut',*flags],capture_output=True,text=True,timeout=10);(a.work/(name+'.log')).write_text(r.stdout+r.stderr);assert r.returncode==(1 if error else 0) and (not error or error in r.stdout+r.stderr),(name,r.returncode,r.stdout,r.stderr);results.append({'name':name,'expectedFailure':bool(error),'exit':r.returncode})
+   script.write_text(source);r=subprocess.run([str(a.binary.resolve()),str(mount),'test.nut',*flags],capture_output=True,text=True,timeout=10,env=env);(a.work/(name+'.log')).write_text(r.stdout+r.stderr);assert r.returncode==(1 if error else 0) and (not error or error in r.stdout+r.stderr),(name,r.returncode,r.stdout,r.stderr);results.append({'name':name,'expectedFailure':bool(error),'exit':r.returncode})
  (a.work/'api-result.json').write_text(json.dumps({'success':True,'checks':results},indent=2)+'\n');print(f'{len(results)} VSpace API checks passed')
 if __name__=='__main__':main()

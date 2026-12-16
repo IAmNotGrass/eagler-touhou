@@ -5,6 +5,7 @@ Generated assets come from the user's local extraction and stay under ignored wo
 The .wasm/.mjs executable has no embedded original game files.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -131,18 +132,35 @@ def main():
     for name in ('dgif_lib','gifalloc','gif_err','openbsd-reallocarray'):
         source=gif/(name+'.c');obj=output/(name+'.o');objects.append(obj)
         subprocess.run([sys.executable,str(sdk/'upstream/emscripten/emcc.py'),'-O2','-mno-nontrapping-fptoint','-DHAVE_REALLOCARRAY','-I',str(gif),'-c',str(source),'-o',str(obj)],env=env,check=True)
-    # Optimize across VM/host boundaries while retaining the original FP and conversion flags.
-    command=[sys.executable,str(compiler),*common,'-O3','-flto','-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),*map(str,sources),*map(str,objects),
+    # Optimize across VM/host boundaries while retaining the original FP and conversion flags:
+    # the host and VM are compiled to LTO bitcode and optimized together at link time, but the
+    # link itself is not -flto. With -flto at the link Emscripten links its LTO system libraries,
+    # built with nontrapping-fptoint, and the WebAssembly backend gives every function the union
+    # of the module's features, so -mno-nontrapping-fptoint stops applying and float->int
+    # conversions saturate (NaN -> 0); the stage result's calc_bonus depends on it (notes/22).
+    compile_command=[sys.executable,str(compiler),*common,'-O3','-flto','-std=c++17','-include','cmath','-include','limits','-DTH175_SDL','-DSQ_EXCLUDE_DEFAULT_MEMFUNCTIONS','-I',str(vendor/'include'),'-I',str(vendor/'squirrel'),'-I',str(gif),'-c']
+    link_command=[sys.executable,str(compiler),*common,'-O3',
         '-sMODULARIZE=1','-sEXPORT_ES6=1','-sEXPORT_NAME=createTh175','-sENVIRONMENT=web','-sINVOKE_RUN=0','-sEXIT_RUNTIME=0',
         '-sALLOW_MEMORY_GROWTH=1','-sINITIAL_MEMORY=134217728','-sMAXIMUM_MEMORY=2147483648','-sSTACK_SIZE=4194304',
         '-sMIN_WEBGL_VERSION=2','-sMAX_WEBGL_VERSION=2','-sGL_ENABLE_GET_PROC_ADDRESS=1','-sASSERTIONS=0','--emit-symbol-map',
         '-sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,requestFullscreen','-lidbfs.js','-o',str(output/'th175.mjs')]
+    command=dict(compile=compile_command,sources=[source_name(path) for path in sources],link=link_command)
     print('BUILD_WEB Emscripten / SDL3 / WebGL2 / Wasm OGG',flush=True)
+    bitcode=output/'lto';bitcode.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='th175-sqvm-') as tmp:
         original=vendor/'squirrel/sqvm.cpp'
         vm=Path(tmp)/'sqvm.cpp'
         vm.write_text(web_vm_source(original.read_text(encoding='utf-8')),encoding='utf-8')
-        subprocess.run([str(vm) if arg==str(original) else arg for arg in command],env=env,check=True)
+        units=[(vm if path==original else path,bitcode/f'{index:02d}-{path.stem}.o') for index,path in enumerate(sources)]
+        def compile_unit(unit):
+            subprocess.run([*compile_command,str(unit[0]),'-o',str(unit[1])],env=env,check=True)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:list(pool.map(compile_unit,units))
+        subprocess.run([*link_command[:2],*[str(obj) for _,obj in units],*map(str,objects),*link_command[2:]],env=env,check=True)
+    # The VM and the probe_* runtimes must keep x86 conversions (SDL, libc and Vorbis may saturate).
+    text=subprocess.run([str(sdk/'upstream/bin'/('wasm-dis.exe' if os.name=='nt' else 'wasm-dis')),str(output/'th175.wasm')],env=env,check=True,capture_output=True,text=True).stdout
+    own=re.compile(r'\$"?(SQVM::|sq_|default_delegate_|probe_[a-z]+::)')
+    saturating=sorted(body.split('(',1)[0].strip() for body in text.split('\n (func ')[1:] if own.match(body) and 'trunc_sat' in body)
+    if saturating:raise ValueError('saturating float->int conversions (x86 gives INT_MIN) in '+', '.join(saturating[:8]))
     # Background decode only. Do not instantiate the full game or a GL context in the worker.
     decoder=project/'tools/web_png_decoder.cpp'
     subprocess.run([sys.executable,str(compiler),'-O2','-fwasm-exceptions','--use-port=sdl3',

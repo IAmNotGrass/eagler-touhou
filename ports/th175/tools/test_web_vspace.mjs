@@ -48,6 +48,12 @@ if(t.w.z!=4)throw "weak value";
 target=null;collectgarbage();
 if(t.w!=null)throw "dead weak value";
 print("WEB_VM_READS_OK");
+`},{name:'float-to-int',flags:['--bare'],marker:'WEB_FTOI_OK',source:`
+// x86 cvttss2si, as the original: NaN and out-of-range values give INT_MIN (notes/22 #56, #76).
+local zero=0.0,nan=zero/0;
+foreach(v in [nan,1e20,-1e20,zero/zero*2])if(v.tointeger()!=-2147483648)throw "float->int "+v+" gave "+v.tointeger();
+if((-0.5).tointeger()!=0||(2.75).tointeger()!=2)throw "truncation";
+print("WEB_FTOI_OK");
 `},{name:'bare',flags:['--bare'],marker:'BARE_VSPACE_OK',source:'foreach(k in ["_vspace_regist","_vspace_commit","_vspace_restore","_vspace_unregist"])if(k in getroottable())throw "bare exposed native API";print("BARE_VSPACE_OK");'}];
 try{
  const page=await browser.newPage(),checks=[];await page.goto(option('--url','http://127.0.0.1:8176/'));
