@@ -84,10 +84,33 @@ try{
   assert.deepEqual(pixels,strip);
   assert.equal(core.th175PngStats.gifHits,1);
   timers[1]();
+  // The host may turn ready pixels into a texture between frames: each entry
+  // is handed out once, read by rows, then counted until the script opens the
+  // file (or the cache closes) and the host releases it.
+  warmPngs(core);
+  const upload=core.th175Png, uploadWorker=workers.at(-1);
+  const pair=Uint8Array.of(1,2,3,4,5,6,7,8);
+  uploadWorker.onmessage({data:pair});
+  const job=upload.next();
+  assert.deepEqual([job.key,job.width,job.height],[key('reimu'),2,1]);
+  assert.equal(upload.next(),null); // Claimed; the next portrait is not decoded yet.
+  const rows=new Uint8Array(12);
+  assert.equal(upload.rows(key('reimu'),1,1,0,rows),false);
+  assert.ok(upload.rows(key('reimu'),0,1,4,rows));
+  assert.deepEqual(rows.slice(4),pair);
+  assert.ok(upload.uploaded(key('reimu')));
+  assert.equal(upload.take(key('reimu'),2,1,0,rows),false);
+  assert.equal(core.th175PngStats.bytes,8);
+  upload.release(key('reimu'),true);
+  assert.deepEqual([core.th175PngStats.bytes,core.th175PngStats.gpuHits,core.th175PngStats.hits],[0,1,1]);
+  upload.release(key('reimu'),true); // Already gone.
+  assert.equal(core.th175PngStats.hits,1);
+  timers.at(-1)();
+  assert.equal(core.th175Png,undefined);
   globalThis.Worker=class {constructor(){throw Error('worker unavailable');}};
   warmPngs(core);
   assert.equal(core.th175Png,undefined);
-  console.log('PNG warmup: race, size limit, pixel transfer, expiry and fallback passed');
+  console.log('PNG warmup: race, size limit, pixel transfer, texture upload, expiry and fallback passed');
 }finally{
   Object.assign(globalThis,saved);
 }

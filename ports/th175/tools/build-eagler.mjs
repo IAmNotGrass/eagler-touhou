@@ -3,8 +3,9 @@
 // --game=th175, which runs this from ports/th175 with EMSDK set). Builds the browser host
 // with tools/build_web_probe.py (no game files) and assembles the directory Runtime in
 // build-eagler/: th175.html, the launcher shell, the host, the shader compiler, the package
-// reader, licences, manifest.json and runtime-files.json. Inside the eagler-touhou tree it
-// also runs the launcher's own Runtime checks; on its own it only builds.
+// reader, the audio output (AudioWorklet), licences, manifest.json and runtime-files.json.
+// Inside the eagler-touhou tree it also runs the launcher's own Runtime checks; on its own it
+// only builds.
 //
 //   EMSDK=/path/to/emsdk [TH175_VENDOR=/path/to/vendor] node tools/build-eagler.mjs
 //   node tools/build-eagler.mjs --print-inputs
@@ -23,7 +24,7 @@ const flags = ['-O3', '-flto', '-g2', '-ffp-contract=off', '-mno-nontrapping-fpt
   '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2'];
 const runtimeFiles = ['th175.html', 'eagler-shell.mjs', 'launcher-input.mjs', 'packages.mjs', 'package-worker.mjs', 'shader-runtime.mjs',
   'shader-compiler.mjs', 'shader-compiler.wasm', 'th175.mjs', 'th175.wasm',
-  'png-warmup.mjs', 'png-worker.mjs', 'png-decoder.mjs', 'png-decoder.wasm'];
+  'png-warmup.mjs', 'png-worker.mjs', 'png-decoder.mjs', 'png-decoder.wasm', 'audio-output.mjs', 'audio-worklet.mjs'];
 
 if (process.argv.includes('--print-inputs')) {
   if (!inMonorepo) throw Error('--print-inputs needs the eagler-touhou tree (tools/build/runtime-inputs.mjs)');

@@ -155,7 +155,7 @@ struct Sound {
         frame_count=pcm.size()/2;
     }
 };
-struct Voice {std::shared_ptr<Sound> sound;size_t position=0;int repeats=1;};
+struct Voice {std::shared_ptr<Sound> sound;size_t position=0;int repeats=1;uint32_t serial=0;};
 class Mixer {
     std::vector<Voice> voices_;
     // The original streams BGM (audio_xa2); decoding whole tracks and keeping
@@ -170,8 +170,14 @@ class Mixer {
             if(kept.size()<2 || has_voice(old.get()))kept.push_back(old);else old->unload();}
         recent_bgm_.swap(kept);
     }
+    uint32_t serials_=0;
 public:
     uint64_t frames=0;float bgm_position=0;int bgm_loops=0;
+    // For an output that plays BGM itself (the browser's audio thread, tools/probe_web_audio.hpp):
+    // each play is a voice with its own serial, and with track_stops set, stop() lists the BGM
+    // voices it ends, so that output can tell a stop from a track that played to its end.
+    bool track_stops=false;std::vector<uint32_t> stopped;
+    const std::vector<Voice> &voices()const{return voices_;}
     // A player setting outside the game (the launcher's "no music"): BGM still plays and
     // advances as the scripts see it, it is only left out of the output.
     bool bgm_muted=false;
@@ -217,6 +223,7 @@ public:
         return freq_table_[index];
     }
     void stop(const std::shared_ptr<Sound> &s){
+        if(track_stops && s->type==4)for(auto &v:voices_)if(v.sound==s)stopped.push_back(v.serial);
         voices_.erase(std::remove_if(voices_.begin(),voices_.end(),[&](const Voice &v){return v.sound==s;}),voices_.end());}
     bool playing(const std::shared_ptr<Sound> &s)const{
         for(auto &v:voices_)if(v.sound==s)return true;return false;}
@@ -233,7 +240,7 @@ public:
             if(oldest==voices_.end())throw std::runtime_error("audio voice limit reached");
             auto victim=oldest->sound;stop(victim);
         }
-        Voice voice;voice.sound=s;voice.repeats=repeats;voices_.push_back(voice);s->last_play=frames;
+        Voice voice;voice.sound=s;voice.repeats=repeats;voice.serial=++serials_;voices_.push_back(voice);s->last_play=frames;
         if(s->type==4){bgm_position=0;bgm_loops=0;remember_bgm(s);}
     }
 #ifdef __EMSCRIPTEN__
@@ -259,7 +266,9 @@ public:
             s.frame_count=s.pcm.size()/2;
         }
     }
-    std::vector<float> mix(size_t count){
+    // split: BGM is left out of the sum (an output that plays it itself), and the sum is not
+    // clamped (that output clamps it with the BGM). Every voice still advances the same way.
+    std::vector<float> mix(size_t count,bool split=false){
         std::vector<float> out(count*2,0);
         for(auto &v:voices_){auto &s=*v.sound;
             // A track still decoding gets this mix and the next frequency-analysis block
@@ -272,7 +281,7 @@ public:
             for(size_t i=0;i<count;){
                 if(v.position>=end){if(v.repeats==1 || s.loop_begin>=end){v.position=total;break;}if(v.repeats>1)--v.repeats;v.position=s.loop_begin;if(s.type==4)++bgm_loops;}
                 const size_t n=std::min(count-i,end-v.position);
-                if(s.type!=4 || !bgm_muted){
+                if(s.type!=4 || (!split && !bgm_muted)){
                     const float *src=s.pcm.data()+2*v.position;
                     float *dst=out.data()+2*i;
                     for(size_t j=0;j<2*n;++j)dst[j]+=src[j]*s.volume;
@@ -282,7 +291,8 @@ public:
             if(s.type==4)bgm_position=(float)v.position/48000;
         }
         voices_.erase(std::remove_if(voices_.begin(),voices_.end(),[](const Voice &v){return v.position>=v.sound->pcm.size()/2;}),voices_.end());
-        for(float &x:out)x=std::max(-1.0f,std::min(1.0f,x));frames+=count;return out;
+        if(!split)for(float &x:out)x=std::max(-1.0f,std::min(1.0f,x));
+        frames+=count;return out;
     }
 };
 }

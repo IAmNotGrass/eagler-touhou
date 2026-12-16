@@ -15,9 +15,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -147,48 +149,118 @@ class ProbeGL {
         activate();
         return *this;
     }
-    // An image file (ProbeSDL marks them "th175.mip_chain") gets its mip chain the first
-    // time a shader reads it on units 1-3: the original's default sampler there is
-    // trilinear with no LOD limit, and its image textures carry every level.
     // The original's levels (recorder --capture-draws, -tK-mMM.cap) are a bilinear
     // resample of the previous level in float32: texel c reads as c * (1/255.0f), each
     // axis samples at i*r + (r-1)/2 (r = old/new size), a(1-t)+bt across the row pair
     // then down the column pair, and the result is rounded half to even from v*255.
     // That is every texel of the halving levels; a 45 -> 22 step differs in about 1 in
     // 1,000 channels (notes/28 round 7).
-    static std::vector<unsigned char> mip_level(const std::vector<unsigned char> &in,int w,int h,int nw,int nh){
+    struct MipLevel{int w,h;std::vector<unsigned char> pixels;};
+    // Rows [y0,y1) of the level below `in` (w x h); each texel is computed alone.
+    static void mip_rows(const unsigned char *in,int w,int h,unsigned char *out,int nw,int nh,int y0,int y1){
         struct Tap{int i0,i1;float t;};
-        auto taps=[](int n,int m){std::vector<Tap> out((size_t)m);const float r=(float)n/(float)m;const float half=(r-1.0f)*0.5f;
-            for(int i=0;i<m;++i){const float p=(float)i*r;const float s=p+half;const float base=std::floor(s);const int i0=(int)base;const float t=s-base;
-                out[(size_t)i]={std::max(i0,0),std::min(i0+1,n-1),t};}
+        auto taps=[](int n,int m,int from,int to){std::vector<Tap> out((size_t)(to-from));const float r=(float)n/(float)m;const float half=(r-1.0f)*0.5f;
+            for(int i=from;i<to;++i){const float p=(float)i*r;const float s=p+half;const float base=std::floor(s);const int i0=(int)base;const float t=s-base;
+                out[(size_t)(i-from)]={std::max(i0,0),std::min(i0+1,n-1),t};}
             return out;};
         auto lerp=[](float a,float b,float t){const float u=1.0f-t;const float x=a*u;const float y=b*t;return x+y;};
         static float unit[256];static bool ready=false;if(!ready){const float inv=1.0f/255.0f;for(int c=0;c<256;++c)unit[c]=(float)c*inv;ready=true;}
-        std::vector<Tap> tx=taps(w,nw),ty=taps(h,nh);std::vector<unsigned char> out((size_t)nw*nh*4);
-        for(int y=0;y<nh;++y)for(int x=0;x<nw;++x)for(int c=0;c<4;++c){
-            const Tap &u=tx[(size_t)x],&v=ty[(size_t)y];
+        std::vector<Tap> tx=taps(w,nw,0,nw),ty=taps(h,nh,y0,y1);
+        for(int y=y0;y<y1;++y)for(int x=0;x<nw;++x)for(int c=0;c<4;++c){
+            const Tap &u=tx[(size_t)x],&v=ty[(size_t)(y-y0)];
             auto at=[&](int xx,int yy){return unit[in[((size_t)yy*w+xx)*4+c]];};
             const float top=lerp(at(u.i0,v.i0),at(u.i1,v.i0),u.t),bottom=lerp(at(u.i0,v.i1),at(u.i1,v.i1),u.t);
             const float value=lerp(top,bottom,v.t)*255.0f;
             out[((size_t)y*nw+x)*4+c]=(unsigned char)std::nearbyint(value);
         }
-        return out;
+    }
+    // A chain worked out from a copy of level 0, a few rows at a time between frames.
+    struct MipJob{uint32_t key;int w,h;std::vector<unsigned char> level0;std::vector<MipLevel> levels;std::vector<unsigned char> out;int row=0;double ms=0;};
+    static inline std::deque<MipJob> mip_jobs_;
+    // Chains by image file. Level 0 is the decoded file, so every texture of one file
+    // has the same chain; a second load only uploads it.
+    static inline std::unordered_map<uint32_t,std::vector<MipLevel>> mip_cache_;
+    static inline size_t mip_cache_bytes_=0;
+    static inline double mip_ms_per_texel_=1e-4;
+    static bool keep_mips(uint32_t key,std::vector<MipLevel> &levels){
+        size_t bytes=0;for(auto &l:levels)bytes+=l.pixels.size();
+        if(!key || mip_cache_.count(key) || mip_cache_bytes_+bytes>16u*1024*1024)return false;
+        mip_cache_bytes_+=bytes;mip_cache_.emplace(key,std::move(levels));return true;
+    }
+    // Whole rows until `until` (SDL_GetTicksNS; UINT64_MAX for all of it). True once every level is there.
+    static bool advance(MipJob &j,Uint64 until){
+        for(;;){
+            const MipLevel *src=j.levels.empty()?nullptr:&j.levels.back();
+            const int w=src?src->w:j.w,h=src?src->h:j.h;
+            if(w==1 && h==1)return true;
+            const int nw=std::max(w/2,1),nh=std::max(h/2,1);
+            if(j.out.empty()){j.out.resize((size_t)nw*nh*4);j.row=0;}
+            int rows=nh-j.row;
+            const Uint64 started=SDL_GetTicksNS();
+            if(until!=UINT64_MAX){
+                const double left=started<until?(double)(until-started)/1e6:0.0;
+                rows=std::min(rows,std::max(left>=0.5?1:0,(int)(left/(mip_ms_per_texel_*nw))));
+                if(rows<1)return false;
+            }
+            mip_rows(src?src->pixels.data():j.level0.data(),w,h,j.out.data(),nw,nh,j.row,j.row+rows);
+            const double ms=(double)(SDL_GetTicksNS()-started)/1e6;j.ms+=ms;
+            if(rows*nw>=256)mip_ms_per_texel_=std::max(1e-6,mip_ms_per_texel_*0.75+0.25*ms/(rows*nw));
+            j.row+=rows;
+            if(j.row==nh){j.levels.push_back({nw,nh,std::move(j.out)});j.out.clear();std::vector<unsigned char>().swap(j.level0);}
+        }
     }
 public:
-    // Mip chains built so far (the browser's _th175_perf reports and clears them): how many,
-    // their total and longest time including the level 0 readback, and that one's size.
-    struct MipStats{unsigned count;double ms,max_ms;int max_w,max_h;};
+    // Mip chains given where a shader first read the image (the browser's _th175_perf reports and
+    // clears them): how many, their total and longest time including any level 0 readback, and
+    // that one's size; how many of those only uploaded a chain worked out before (reused); and
+    // the chains worked out between frames (ahead, aheadMs).
+    struct MipStats{unsigned count;double ms,max_ms;int max_w,max_h;unsigned reused,ahead;double ahead_ms;};
     static inline MipStats mip_stats{};
+    // Image files whose chain is worked out between frames as soon as one loads.
+    static inline std::unordered_set<uint32_t> mip_hints;
+    static bool wants_level0(uint32_t key){
+        if(!key || !mip_hints.count(key) || mip_cache_.count(key))return false;
+        for(auto &j:mip_jobs_)if(j.key==key)return false;
+        return true;
+    }
+    static void schedule_mips(uint32_t key,std::vector<unsigned char> &&level0,int w,int h){
+        if(w<=0 || h<=0 || level0.size()!=(size_t)w*h*4 || !wants_level0(key))return;
+        MipJob job;job.key=key;job.w=w;job.h=h;job.level0=std::move(level0);mip_jobs_.push_back(std::move(job));
+    }
+    // Work on queued chains for up to `budget_ms`. False when there is nothing to do.
+    static bool mip_idle(double budget_ms){
+        if(mip_jobs_.empty())return false;
+        const Uint64 until=SDL_GetTicksNS()+(Uint64)(std::max(0.0,budget_ms)*1e6);
+        while(!mip_jobs_.empty() && SDL_GetTicksNS()<until){
+            auto &j=mip_jobs_.front();
+            if(!advance(j,until))break;
+            ++mip_stats.ahead;mip_stats.ahead_ms+=j.ms;
+            keep_mips(j.key,j.levels);mip_jobs_.pop_front();
+        }
+        return true;
+    }
 private:
+    // An image file (ProbeSDL marks them "th175.mip_chain", and "th175.key" with the file) gets its
+    // mip chain the first time a shader reads it on units 1-3: the original's default sampler there
+    // is trilinear with no LOD limit, and its image textures carry every level. A chain already
+    // worked out for the same file (between frames, or for an earlier texture) is only uploaded.
     bool ensure_mips(SDL_Texture *source,GLuint id){
         SDL_PropertiesID props=SDL_GetTextureProperties(source);
         if(!SDL_GetBooleanProperty(props,"th175.mip_chain",false))return false;
         if(SDL_GetBooleanProperty(props,"th175.mipmapped",false))return true;
         const Uint64 started=SDL_GetTicksNS();
         float fw=0,fh=0;if(!SDL_GetTextureSize(source,&fw,&fh))throw std::runtime_error(SDL_GetError());
-        int w=(int)fw,h=(int)fh;std::vector<unsigned char> level((size_t)w*h*4);
-        const int full_w=w,full_h=h;
-        // Level 0 back from the GPU (GLES has no glGetTexImage), through a private framebuffer.
+        const int w=(int)fw,h=(int)fh;
+        // TH175_MIPDUMP=DIR also writes every level as DIR/mip-<texture>-<level>.rgba (u32 width, height, RGBA).
+        const char *dump=getenv("TH175_MIPDUMP");
+        const uint32_t key=dump?0:(uint32_t)SDL_GetNumberProperty(props,"th175.key",0);
+        if(key)for(auto job=mip_jobs_.begin();job!=mip_jobs_.end();++job)if(job->key==key){
+            advance(*job,UINT64_MAX);keep_mips(key,job->levels);mip_jobs_.erase(job);break;
+        }
+        const std::vector<MipLevel> *levels=nullptr;std::vector<MipLevel> computed;
+        if(key){auto cached=mip_cache_.find(key);
+            if(cached!=mip_cache_.end() && !cached->second.empty() && cached->second[0].w==std::max(w/2,1) && cached->second[0].h==std::max(h/2,1))levels=&cached->second;}
+        const bool reused=levels!=nullptr;
         // Every pack/unpack setting is reset for these transfers and restored after (SDL's
         // own readbacks leave e.g. GL_PACK_ROW_LENGTH set).
         const GLenum store[]={GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS,
@@ -197,29 +269,37 @@ private:
         GLint fb,active,bound,packbuffer,unpackbuffer;GetIntegerv(GL_FRAMEBUFFER_BINDING,&fb);GetIntegerv(GL_ACTIVE_TEXTURE,&active);
         GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packbuffer);GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpackbuffer);
         BindBuffer(GL_PIXEL_PACK_BUFFER,0);BindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
-        GLuint read=0;GenFramebuffers(1,&read);BindFramebuffer(GL_FRAMEBUFFER,read);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,id,0);
-        ReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
-        BindFramebuffer(GL_FRAMEBUFFER,(GLuint)fb);DeleteFramebuffers(1,&read);
+        if(!levels){
+            // Level 0 back from the GPU (GLES has no glGetTexImage), through a private framebuffer.
+            std::vector<unsigned char> level((size_t)w*h*4);
+            GLuint read=0;GenFramebuffers(1,&read);BindFramebuffer(GL_FRAMEBUFFER,read);FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,id,0);
+            ReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+            BindFramebuffer(GL_FRAMEBUFFER,(GLuint)fb);DeleteFramebuffers(1,&read);
+            MipJob job;job.w=w;job.h=h;job.level0=level;advance(job,UINT64_MAX);
+            if(dump)for(int n=0;n<=(int)job.levels.size();++n){
+                const int lw=n?job.levels[n-1].w:w,lh=n?job.levels[n-1].h:h;const auto &pixels=n?job.levels[n-1].pixels:level;
+                std::string path=std::string(dump)+"/mip-"+std::to_string(id)+"-"+std::to_string(n)+".rgba";
+                if(FILE *out=fopen(path.c_str(),"wb")){uint32_t head[2]={(uint32_t)lw,(uint32_t)lh};fwrite(head,4,2,out);fwrite(pixels.data(),1,pixels.size(),out);fclose(out);}
+            }
+            computed=std::move(job.levels);
+            const uint32_t file=(uint32_t)SDL_GetNumberProperty(props,"th175.key",0);
+            if(file && keep_mips(file,computed))levels=&mip_cache_[file];else levels=&computed;
+        }
         ActiveTexture(GL_TEXTURE3);GetIntegerv(GL_TEXTURE_BINDING_2D,&bound);BindTexture(GL_TEXTURE_2D,id);
-        // TH175_MIPDUMP=DIR also writes every level as DIR/mip-<texture>-<level>.rgba (u32 width, height, RGBA).
-        const char *dump=getenv("TH175_MIPDUMP");
-        for(int n=0;;++n){
-            if(dump){std::string path=std::string(dump)+"/mip-"+std::to_string(id)+"-"+std::to_string(n)+".rgba";
-                if(FILE *out=fopen(path.c_str(),"wb")){uint32_t head[2]={(uint32_t)w,(uint32_t)h};fwrite(head,4,2,out);fwrite(level.data(),1,level.size(),out);fclose(out);}}
-            if(w==1 && h==1)break;
-            const int nw=std::max(w/2,1),nh=std::max(h/2,1);level=mip_level(level,w,h,nw,nh);w=nw;h=nh;
+        for(size_t n=0;n<levels->size();++n){
+            const auto &l=(*levels)[n];
 #ifdef TH175_GLES
-            TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+            TexImage2D(GL_TEXTURE_2D,(GLint)n+1,GL_RGBA,l.w,l.h,0,GL_RGBA,GL_UNSIGNED_BYTE,l.pixels.data());
 #else
-            TexImage2D(GL_TEXTURE_2D,n+1,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,level.data());
+            TexImage2D(GL_TEXTURE_2D,(GLint)n+1,GL_RGBA8,l.w,l.h,0,GL_RGBA,GL_UNSIGNED_BYTE,l.pixels.data());
 #endif
         }
         for(int i=0;i<10;++i)PixelStorei(store[i],saved[i]);
         BindBuffer(GL_PIXEL_PACK_BUFFER,(GLuint)packbuffer);BindBuffer(GL_PIXEL_UNPACK_BUFFER,(GLuint)unpackbuffer);
         BindTexture(GL_TEXTURE_2D,(GLuint)bound);ActiveTexture((GLenum)active);
         SDL_SetBooleanProperty(props,"th175.mipmapped",true);
-        const double ms=(double)(SDL_GetTicksNS()-started)/1e6;auto &stats=mip_stats;++stats.count;stats.ms+=ms;
-        if(ms>stats.max_ms){stats.max_ms=ms;stats.max_w=full_w;stats.max_h=full_h;}
+        const double ms=(double)(SDL_GetTicksNS()-started)/1e6;auto &stats=mip_stats;++stats.count;stats.ms+=ms;if(reused)++stats.reused;
+        if(ms>stats.max_ms){stats.max_ms=ms;stats.max_w=w;stats.max_h=h;}
         return true;
     }
     static GLuint texture(SDL_Texture *texture) {

@@ -69,6 +69,28 @@ static void test_audio(){
             assert(mixer.bgm_loops==loops);
         }
     }
+    // Split mixing (the browser's AudioWorklet output plays BGM itself): the BGM is left out of
+    // the sum, nothing is clamped, and every voice steps as in a full mix.
+    for(int repeats:{1,0}){
+        probe_audio::Mixer full,split,effects_only;split.track_stops=true;
+        auto bgm=std::make_shared<probe_audio::Sound>(),se=std::make_shared<probe_audio::Sound>();
+        bgm->type=4;bgm->loop_begin=7;bgm->loop_end=20;se->type=1;se->volume=0.5f;
+        for(int i=0;i<50;++i)bgm->pcm.push_back(0.9f-(i%11)*0.01f);
+        for(int i=0;i<34;++i)se->pcm.push_back(0.8f-(i%5)*0.125f);
+        full.play(bgm,repeats);split.play(bgm,repeats);
+        full.play(se,1);split.play(se,1);effects_only.play(se,1);
+        for(size_t count:{3,9,17,40,800}){
+            const auto a=full.mix(count),b=split.mix(count,true),c=effects_only.mix(count);
+            assert(b==c && full.bgm_position==split.bgm_position && full.bgm_loops==split.bgm_loops);
+            assert(full.playing(bgm)==split.playing(bgm) && full.playing(se)==split.playing(se));
+            if(count==3)assert(a[0]==1.0f && b[0]==0.4f);
+        }
+        assert(split.stopped.empty());
+        split.play(bgm,repeats);
+        assert(split.stopped.size()==(repeats==1?0u:1u));
+        const uint32_t serial=split.voices().back().serial;
+        split.stop(bgm);assert(split.stopped.back()==serial && split.voices().empty());
+    }
 }
 
 #ifdef __EMSCRIPTEN__
@@ -76,22 +98,28 @@ static void test_audio(){
 // against the former 200 ms preload, both with and without idle callbacks.
 static void test_stream(const char *path){
     using namespace probe_audio;
-    Mixer before,after;
-    auto ref=std::make_shared<Sound>(),now=std::make_shared<Sound>();
-    for(auto sound:{ref,now}){
+    Mixer before,after,split;
+    auto ref=std::make_shared<Sound>(),now=std::make_shared<Sound>(),far=std::make_shared<Sound>();
+    for(auto sound:{ref,now,far}){
         sound->path=path;sound->type=4;
     }
     ref->open_ogg();ref->decode_until(9600);
-    before.play(ref,2);after.play(now,2);
-    before.analyze=after.analyze=true;
+    before.play(ref,2);after.play(now,2);split.play(far,2);
+    before.analyze=after.analyze=split.analyze=true;
     assert(now->source_rate>=24000);
     bool ahead=false;
     for(int frame=0;frame<900 && before.playing(ref);++frame){
         if(frame%13==0)for(unsigned k=0;k<56;++k)
-            assert(before.freq_amount(k)==after.freq_amount(k));
+            assert(before.freq_amount(k)==after.freq_amount(k) && before.freq_amount(k)==split.freq_amount(k));
         assert(before.mix(800)==after.mix(800));
+        split.mix(800,true);
         assert(before.bgm_loops==after.bgm_loops && before.bgm_position==after.bgm_position);
-        assert(before.playing(ref)==after.playing(now));
+        assert(before.bgm_loops==split.bgm_loops && before.bgm_position==split.bgm_position);
+        assert(before.playing(ref)==after.playing(now) && before.playing(ref)==split.playing(far));
+        // What tools/probe_web_audio.hpp decodes for the audio thread: up to 1,600 frames more a
+        // tick, two seconds past the play position.
+        if(!far->complete && !split.voices().empty())
+            Mixer::stream_until(*far,std::min(far->pcm.size()/2+1600,split.voices()[0].position+96000));
         if(frame%90<60)after.read_ahead();
         if(now->pcm.size()>ref->pcm.size())ahead=true;
     }

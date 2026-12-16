@@ -39,6 +39,9 @@
 #include "probe_ripple.hpp"
 #include "probe_canvas.hpp"
 #include "probe_audio.hpp"
+#ifdef __EMSCRIPTEN__
+#include "probe_web_audio.hpp"
+#endif
 #endif
 
 #include "probe_save.hpp"
@@ -55,13 +58,15 @@ EM_JS(int,asset_size,(uint32_t key),{
     const data=Module['th175Assets']?.get(key>>>0);
     return data ? data.byteLength : -1;
 });
-EM_JS(void,copy_asset,(uint32_t key,void *dst),{
-    HEAPU8.set(Module['th175Assets'].get(key>>>0),dst>>>0);
+EM_JS(void,copy_asset,(uint32_t key,void *dst,uint32_t length),{
+    const data=Module['th175Assets'].get(key>>>0);
+    HEAPU8.set(length>=data.byteLength?data:data.subarray(0,length),dst>>>0);
 });
 #endif
 // Mounted entries are regular, immutable files. Read them in one block instead of
 // repeatedly growing a vector and extracting individual bytes through libc++.
-static bool read_mounted(const std::string &path,std::vector<char> &bytes){
+// `limit` keeps only the start of a package entry (other files are read whole).
+static bool read_mounted(const std::string &path,std::vector<char> &bytes,size_t limit=SIZE_MAX){
 #ifdef __EMSCRIPTEN__
     // Package entries are immutable. Copy the bytes owned by the mount in
     // one step, avoiding a libc open/seek/close for each small resource.
@@ -79,8 +84,9 @@ static bool read_mounted(const std::string &path,std::vector<char> &bytes){
         }
         int size=valid?asset_size(key):-1;
         if(size>=0 && (size_t)size<=bytes.max_size()){
-            bytes.resize(size);
-            if(size)copy_asset(key,bytes.data());
+            const size_t length=std::min((size_t)size,limit);
+            bytes.resize(length);
+            if(length)copy_asset(key,bytes.data(),(uint32_t)length);
             return true;
         }
     }
@@ -372,7 +378,7 @@ static std::shared_ptr<ProbeSDL::Image> plang_image(Host &h,const std::string &n
     auto file=h.files.find(hash_path(path));if(file==h.files.end()){h.plang_images[path]=nullptr;return nullptr;}
     std::vector<char> bytes;
     if(!read_mounted(file->second,bytes))throw std::runtime_error("cannot read plang image");
-    std::shared_ptr<ProbeSDL::Image> image(h.sdl->image(bytes).release());
+    std::shared_ptr<ProbeSDL::Image> image(h.sdl->image(bytes,true,file->first).release());
     return h.plang_images[path]=image;
 }
 static PlangText &plang_text(Host &h,probe_plang::Balloon &b){
@@ -987,9 +993,16 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     // The VM supplies null; menu_frame intentionally requests an absent caption.
     if(found==host(v).files.end()){if(probe_verbose())printf("RESOURCE missing %s native_null=true\n",path.c_str());return 0;}
     RenderMetadata *obj=new RenderMetadata;obj->kind="resource";obj->path=path;
-    if(!read_mounted(found->second,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
-    const unsigned resource_bytes=(unsigned)obj->bytes.size();
     bool gif=path.size()>4 && strcasecmp(path.c_str()+path.size()-4,".gif")==0;
+#if defined(__EMSCRIPTEN__) && defined(TH175_SDL)
+    // A texture already there for this file (kept from an earlier load, or made between frames)
+    // needs only the size in the PNG header.
+    const bool header_only=!gif && host(v).sdl && host(v).sdl->has_texture(found->first);
+#else
+    const bool header_only=false;
+#endif
+    if(!read_mounted(found->second,obj->bytes,header_only?33:SIZE_MAX)){delete obj;return sq_throwerror(v,"cannot read resource");}
+    const unsigned resource_bytes=(unsigned)obj->bytes.size();
     // AnimationSet_GIF: keyframe parameters from "<gif>.timeline", else "<gif>.ini",
     // then one keyframe per GIF frame.
     if(gif)try{
@@ -1020,7 +1033,11 @@ static SQInteger create_resource(HSQUIRRELVM v) {
     if(host(v).sdl) {
         try {
 #ifdef __EMSCRIPTEN__
-            if(!gif && (path.rfind("data/event/pic/",0)==0 || path.rfind("data/sprite/",0)==0 || path=="data/resource/fog.png"))
+            if(header_only){
+                obj->image=host(v).sdl->ready_image(found->first,obj->bytes);
+                if(!obj->image && !read_mounted(found->second,obj->bytes)){delete obj;return sq_throwerror(v,"cannot read resource");}
+            }
+            if(!obj->image && !gif && (path.rfind("data/event/pic/",0)==0 || path.rfind("data/sprite/",0)==0 || path=="data/resource/fog.png"))
                 obj->image=host(v).sdl->stage_png(obj->bytes,found->first);
 #endif
             if(!obj->image)obj->image=host(v).sdl->image(obj->bytes,host(v).frameset_combine,found->first);
@@ -2474,11 +2491,12 @@ EM_JS(void,browser_report,(unsigned frames,int vmstate,unsigned attempts,unsigne
 });
 EM_JS(void,browser_error,(const char *message),{
     Module['th175Status']={...(Module['th175Status']||{}),phase:'failed',error:UTF8ToString(message)};
+    if(Module['th175Audio'])Module['th175Audio'].hold(1);
 });
 struct BrowserSession {
     unsigned overloaded=0;
     double recent_tick_ms=0;
-    std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0;
+    std::unique_ptr<Host> host;HSQUIRRELVM vm;unsigned frames=0,limit;bool startup,script_only;double last=0,remaining=0,interval=0;
     FILE *frame_hashes;   // --frame-hashes, numbered as the desktop loop numbers them
     std::vector<std::array<unsigned,3>> capture_ranges;std::string capture_dir;   // --capture-frames, --capture-dir
     BrowserSession(std::unique_ptr<Host> owner,HSQUIRRELVM v,unsigned count,bool from_startup,bool trace_scripts,FILE *hashes)
@@ -2489,22 +2507,29 @@ struct BrowserSession {
 static bool browser_paused=false;
 static probe_audio::Mixer *browser_audio=nullptr;
 static bool browser_bgm_muted=false;
-extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;}
+extern "C" EMSCRIPTEN_KEEPALIVE void th175_pause(int on){browser_paused=on!=0;probe_web_audio::hold(browser_paused);}
 extern "C" EMSCRIPTEN_KEEPALIVE void th175_mute_bgm(int on){browser_bgm_muted=on!=0;if(browser_audio)browser_audio->bgm_muted=browser_bgm_muted;}
 // Where the browser loop's time goes, for development: Module._th175_perf(reset) publishes it
 // as Module.th175Perf. A tick is one 60 Hz game frame, timed in four parts: script (input and
 // the Squirrel frame), draw (the canvas queues to WebGL), audio (mix and queue) and present.
 // "mips" counts the mip chains built in that time (ProbeGL::mip_stats, part of draw).
+// Presents are timed twice: "presentsLate" when SDL_RenderPresent returns (the callback's start
+// delay and the draw time included), "shownLate" by the display frame the present belongs to.
 struct BrowserPerf {
     static constexpr int parts=4;
-    unsigned calls=0,ticks=0,capped=0,per_call[5]={},long_ticks[4]={},late_presents[4]={};
-    double capped_ms=0,last_call=0,call_gap_max=0,last_present=0,present_gap_max=0,sum[parts]={},max[parts]={};
+    unsigned calls=0,ticks=0,capped=0,per_call[5]={},long_ticks[4]={},late_presents[4]={},late_shown[2]={};
+    double capped_ms=0,last_call=0,call_gap_max=0,last_present=0,present_gap_max=0,last_shown=0,shown_gap_max=0,sum[parts]={},max[parts]={};
+    unsigned idle_calls=0;double idle_ms=0,idle_max=0;   // preloading textures and mip chains between frames
+    void idle(double ms){++idle_calls;idle_ms+=ms;idle_max=std::max(idle_max,ms);}
     struct Slow{unsigned frame;double part[parts];std::string scene;double total()const{return part[0]+part[1]+part[2]+part[3];}};
     std::vector<Slow> worst;   // the slowest ticks, slowest first
-    void present(double now){
+    void present(double now,double frame){
         if(last_present){const double gap=now-last_present;present_gap_max=std::max(present_gap_max,gap);
             const double limits[4]={20,34,50,100};for(int i=0;i<4;++i)if(gap>limits[i])++late_presents[i];}
         last_present=now;
+        if(last_shown){const double gap=frame-last_shown;shown_gap_max=std::max(shown_gap_max,gap);
+            if(gap>20)++late_shown[0];if(gap>34)++late_shown[1];}
+        last_shown=frame;
     }
     void tick(unsigned frame,const double (&part)[parts],HSQUIRRELVM v){
         ++ticks;double total=0;for(int i=0;i<parts;++i){sum[i]+=part[i];max[i]=std::max(max[i],part[i]);total+=part[i];}
@@ -2525,11 +2550,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE void th175_perf(int reset){
     add("{\"calls\":%u,\"ticks\":%u,\"perCall\":[%u,%u,%u,%u,%u],\"capped\":%u,\"cappedMs\":%.1f,\"callGapMax\":%.1f,",
         p.calls,p.ticks,p.per_call[0],p.per_call[1],p.per_call[2],p.per_call[3],p.per_call[4],p.capped,p.capped_ms,p.call_gap_max);
     add("\"presentGapMax\":%.1f,\"presentsLate\":{\"20\":%u,\"34\":%u,\"50\":%u,\"100\":%u},",p.present_gap_max,p.late_presents[0],p.late_presents[1],p.late_presents[2],p.late_presents[3]);
+    add("\"shownGapMax\":%.1f,\"shownLate\":{\"20\":%u,\"34\":%u},",p.shown_gap_max,p.late_shown[0],p.late_shown[1]);
     add("\"ticksOver\":{\"8\":%u,\"16.7\":%u,\"33\":%u,\"50\":%u},",p.long_ticks[0],p.long_ticks[1],p.long_ticks[2],p.long_ticks[3]);
     add("\"meanMs\":{\"script\":%.2f,\"draw\":%.2f,\"audio\":%.2f,\"present\":%.2f},",p.sum[0]/n,p.sum[1]/n,p.sum[2]/n,p.sum[3]/n);
     add("\"maxMs\":{\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f},",p.max[0],p.max[1],p.max[2],p.max[3]);
     const auto &mips=ProbeGL::mip_stats;
-    add("\"mips\":{\"count\":%u,\"ms\":%.1f,\"maxMs\":%.1f,\"maxSize\":[%d,%d]},\"worst\":[",mips.count,mips.ms,mips.max_ms,mips.max_w,mips.max_h);
+    add("\"mips\":{\"count\":%u,\"ms\":%.1f,\"maxMs\":%.1f,\"maxSize\":[%d,%d],",mips.count,mips.ms,mips.max_ms,mips.max_w,mips.max_h);
+    add("\"reused\":%u,\"ahead\":%u,\"aheadMs\":%.1f},",mips.reused,mips.ahead,mips.ahead_ms);
+    add("\"idle\":{\"calls\":%u,\"ms\":%.1f,\"maxMs\":%.1f},\"worst\":[",p.idle_calls,p.idle_ms,p.idle_max);
     for(size_t i=0;i<p.worst.size();++i){auto &s=p.worst[i];
         add("%s{\"frame\":%u,\"script\":%.1f,\"draw\":%.1f,\"audio\":%.1f,\"present\":%.1f,\"scene\":\"",i?",":"",s.frame,s.part[0],s.part[1],s.part[2],s.part[3]);
         for(char c:s.scene)if(c!='"' && c!='\\' && (unsigned char)c>=32)out+=c;
@@ -2549,9 +2577,18 @@ static void browser_frame(void *argument){
     // display two callbacks make 16.67 ms give or take timer jitter, and an exact test flips
     // between one and two callbacks per tick, presenting frames 8 and 25 ms apart.
     constexpr double slack=4.0;
-    const double step=1000.0/60.0,now=emscripten_get_now();
+    // Ticks are counted on the display frame's own time: the requestAnimationFrame timestamp,
+    // which document.timeline reports during the frame. Callbacks start 0.5–7 ms after it and
+    // that delay changes from frame to frame (in the pane at 120 Hz by 4.3 ms or more in 6% of
+    // frames), enough to move a tick by one refresh: frames shown 8 and 25 ms apart (notes/31).
+    // Work budgets inside this callback still count from its start.
+    const double step=1000.0/60.0,start=emscripten_get_now();
+    const double frame_time=EM_ASM_DOUBLE({const t=document.timeline&&document.timeline.currentTime;return typeof t==='number'?t:-1;});
+    const double now=frame_time>=0 && frame_time<=start && start-frame_time<50?frame_time:start;
     if(!session.last)session.last=now-step;
-    const double owed=session.remaining+std::max(0.0,now-session.last);session.last=now;
+    const double owed=session.remaining+std::max(0.0,now-session.last);
+    if(now-session.last>0 && now-session.last<100)session.interval=session.interval?session.interval*0.9+(now-session.last)*0.1:now-session.last;
+    session.last=now;
     if(browser_audio!=&h.audio){browser_audio=&h.audio;h.audio.bgm_muted=browser_bgm_muted;}
     if(browser_paused || EM_ASM_INT({return document.hidden?1:0;})){session.remaining=0;return;}
     session.remaining=std::min(max_ticks*step,owed);
@@ -2593,10 +2630,10 @@ static void browser_frame(void *argument){
                 char leaf[32];snprintf(leaf,sizeof leaf,"/frame-%06u.png",rendered);h.sdl->capture(session.capture_dir+leaf);break;}
         }
         lap(1);
-        h.sdl->queue_audio(h.audio.mix(800));
+        if(h.sdl->worklet())probe_web_audio::tick(h.audio);else h.sdl->queue_audio(h.audio.mix(800));
         lap(2);
         // Submit after the final draw, before the next script can resize the window.
-        if(drew && (session.remaining+slack<step || ticks+1==batch_limit)){h.sdl->present();drew=false;lap(3);perf.present(mark);}
+        if(drew && (session.remaining+slack<step || ticks+1==batch_limit)){h.sdl->present();drew=false;lap(3);perf.present(mark,now);}
         ++session.frames;
         const auto &trace = th175_trace::state();
         if(session.frames<session.limit) {
@@ -2614,20 +2651,32 @@ static void browser_frame(void *argument){
       }
       ++perf.per_call[ran];
       if(ran){
-          const double cost=std::min(2*step,(emscripten_get_now()-now)/ran);
+          const double cost=std::min(2*step,(emscripten_get_now()-start)/ran);
           session.recent_tick_ms+=(cost-session.recent_tick_ms)*0.125;
       }
       // An early stop may leave the final image waiting for submission.
-      if(drew){h.sdl->present();perf.present(emscripten_get_now());}
+      if(drew){h.sdl->present();perf.present(emscripten_get_now(),now);}
       // At most one upload between batches. A draw that gets there first
       // prepares its own strip, so no sprite has to wait for an idle frame.
       if(!stopped && ran==1 && !session.script_only && !h.sdl->pending_strips.empty() &&
-         emscripten_get_now()-now<step*0.4)h.sdl->warm_strip();
-      else if(!stopped && ran==1 && session.remaining<step && emscripten_get_now()-now<step*0.56)
+         emscripten_get_now()-start<step*0.4)h.sdl->warm_strip();
+      else if(!stopped && ran==1 && session.remaining<step && emscripten_get_now()-start<step*0.56)
           h.audio.read_ahead();
+      // Then, until a quarter of the display interval is left: textures for pixels the page
+      // decoded ahead, and the mip chains shaders will read later (notes/31).
+      if(!stopped && ran<=1 && session.remaining+slack<step && !session.script_only){
+          const double started=emscripten_get_now(),deadline=start+std::clamp(session.interval,4.0,step)*0.75;
+          if(started<deadline){
+              bool worked=h.sdl->preload(deadline);
+              const double left=deadline-emscripten_get_now();
+              if(left>0.25)worked|=ProbeGL::mip_idle(left);
+              if(worked)perf.idle(emscripten_get_now()-started);
+          }
+      }
       if(stopped){
           emscripten_cancel_main_loop();
           th175_trace::finish();
+          probe_web_audio::hold(true);
           EM_ASM({Module['th175Status'].phase='stopped';});
           close_vm(v);delete &session;
       }
@@ -2793,6 +2842,14 @@ int main(int argc,char **argv) {
                 h.fonts.add("_default",bytes);printf("FONT loaded mounted default bytes=%u\n",(unsigned)bytes.size());
             }
             if(!selftest_png.empty()){h.sdl->selftest(selftest_png,selftest_wav);close_vm(v);return 0;}
+#ifdef __EMSCRIPTEN__
+            // Images the stock shaders read with a mip chain long after loading them: the title
+            // logos, hundreds of frames later, and the noise loaded at startup and read on entering
+            // a stage. Their chains are worked out between frames (notes/31). Any other chain is
+            // kept per file once a shader has needed it.
+            for(const char *path:{"data/resource/title/logo_01.png","data/resource/title/logo_02.png","data/resource/noise_512x512.png"})
+                ProbeGL::mip_hints.insert(hash_path(path));
+#endif
         } catch(const std::exception &e){fprintf(stderr,"BACKEND_ERROR %s\n",e.what());close_vm(v);return 2;}
         reg(v,"_composition_create_pixelshader",create_pixelshader);reg(v,"_composition_set_shader",set_default_shader);
         reg(v,"_composition_set_font_shader",set_font_shader);reg(v,"_plang_set_pixelshader",set_balloon_shader);

@@ -45,9 +45,9 @@ async function run(){
   await context.route('**/*',r=>new URL(r.request().url()).origin===url.origin?r.continue():r.abort());
   const page=await context.newPage(),cdp=await context.newCDPSession(page);
   page.on('pageerror',err=>console.error(err.message));
-  // --audio-gaps: an AudioWorklet behind the game's ScriptProcessor (SDL's Web Audio output) records
-  // every run of exact silence of 4 render quanta (10.7 ms) or more in what it outputs. Silence while
-  // music plays is a dropout: the main thread did not fill the next buffer in time.
+  // --audio-gaps: an AudioWorklet behind the game's output (its own AudioWorklet, web/audio-worklet.mjs,
+  // or SDL's ScriptProcessor) records every run of exact silence of 4 render quanta (10.7 ms) or more
+  // in what it outputs. Silence while music plays is a dropout.
   if(o['audio-gaps'])await page.addInitScript(()=>{
     window.audioGaps={runs:[],ready:false,error:null};
     const code=`class R extends AudioWorkletProcessor{constructor(){super();this.run=0;this.start=0;}
@@ -57,18 +57,17 @@ async function run(){
         else if(this.run){if(this.run>=4)this.port.postMessage({start:this.start,ms:this.run*128/sampleRate*1000});this.run=0;}
         return true;}}registerProcessor('gap-recorder',R);`;
     const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    const Node=window.AudioWorkletNode;
+    const record=(ctx,node)=>ctx.audioWorklet.addModule(url).then(()=>{
+      const rec=new Node(ctx,'gap-recorder'),mute=ctx.createGain();mute.gain.value=0;
+      node.connect(rec);rec.connect(mute);mute.connect(ctx.destination);
+      rec.port.onmessage=e=>{const s=window.th175Module?.th175Status;
+        window.audioGaps.runs.push({ms:+e.data.ms.toFixed(1),frame:s?.frames,scene:s?.scene});};
+      window.audioGaps.ready=true;
+    }).catch(e=>{window.audioGaps.error=String(e);});
     const create=AudioContext.prototype.createScriptProcessor;
-    AudioContext.prototype.createScriptProcessor=function(...args){
-      const node=create.apply(this,args),ctx=this;
-      ctx.audioWorklet.addModule(url).then(()=>{
-        const rec=new AudioWorkletNode(ctx,'gap-recorder'),mute=ctx.createGain();mute.gain.value=0;
-        node.connect(rec);rec.connect(mute);mute.connect(ctx.destination);
-        rec.port.onmessage=e=>{const s=window.th175Module?.th175Status;
-          window.audioGaps.runs.push({ms:+e.data.ms.toFixed(1),frame:s?.frames,scene:s?.scene});};
-        window.audioGaps.ready=true;
-      }).catch(e=>{window.audioGaps.error=String(e);});
-      return node;
-    };
+    AudioContext.prototype.createScriptProcessor=function(...args){const node=create.apply(this,args);record(this,node);return node;};
+    window.AudioWorkletNode=class extends Node{constructor(ctx,name,options){super(ctx,name,options);if(name==='th175-output')record(ctx,this);}};
   });
   // Verification is a separate run. GPU readback must not affect the benchmark.
   if(o.verify){
@@ -159,7 +158,8 @@ async function run(){
   const begin=()=>page.evaluate(()=>{
     const m=window.th175Module;
     m._th175_perf(1);
-    window.sampleStart={t:performance.now(),frame:m.th175Status.frames,scene:m.th175Status.scene,gaps:window.audioGaps?.runs.length??0};
+    window.sampleStart={t:performance.now(),frame:m.th175Status.frames,scene:m.th175Status.scene,gaps:window.audioGaps?.runs.length??0,
+      output:m.th175Audio?{...m.th175Audio.stats}:null};
   });
   const end=async (name,slowdown)=>{
     const win=await page.evaluate(()=>{
@@ -170,12 +170,17 @@ async function run(){
       const presents=p.calls-p.perCall[0];
       return {from:start.frame,to:s.frames,scene:[start.scene,s.scene],seconds,logicFps:p.ticks/seconds,
         submitFps:presents/seconds,presents,heap:s.wasmHeapMiB,warmup:m.th175PngStats,performance:p,
-        audioGaps:window.audioGaps?{ready:window.audioGaps.ready,error:window.audioGaps.error,runs:window.audioGaps.runs.slice(start.gaps)}:undefined};
+        audioGaps:window.audioGaps?{ready:window.audioGaps.ready,error:window.audioGaps.error,runs:window.audioGaps.runs.slice(start.gaps)}:undefined,
+        // The worklet output (web/audio-worklet.mjs) over the window: quanta a BGM waited for a chunk,
+        // times the effects queue ran dry, effect frames dropped where it started again.
+        output:m.th175Audio&&start.output?Object.fromEntries(['starved','dry','trimmed','dropped','chunks']
+          .map(k=>[k,(m.th175Audio.stats[k]??0)-(start.output[k]??0)])):undefined};
     });
     report.windows.push({name,slowdown,...win});save();
     console.log(name,slowdown,win.from,win.to,win.scene,'logic',win.logicFps.toFixed(1),'submit',win.submitFps.toFixed(1),
       'max gap',win.performance.presentGapMax,'late',win.performance.presentsLate,'cost',win.performance.meanMs,
-      'mips',win.performance.mips,...(win.audioGaps?['silences',win.audioGaps.runs.map(r=>r.ms+'ms@'+r.frame)]:[]));
+      'mips',win.performance.mips,...(win.audioGaps?['silences',win.audioGaps.runs.map(r=>r.ms+'ms@'+r.frame)]:[]),
+      ...(win.output?['output',win.output]:[]));
   };
   const sample=async(name,index,from,to)=>{
     const r=rates[index]??rates[0];

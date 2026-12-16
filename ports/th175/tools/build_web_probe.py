@@ -163,7 +163,8 @@ def main():
     shader_check_command[-1]=str(output/'shader-checks.mjs')
     subprocess.run(shader_check_command,env=env,check=True)
     for name in ('index.html','shell.mjs','touch-pad.css','touch-pad.mjs','packages.mjs','package-worker.mjs',
-                 'shader-runtime.mjs','th175.html','eagler-shell.mjs','launcher-input.mjs','png-worker.mjs','png-warmup.mjs'):
+                 'shader-runtime.mjs','th175.html','eagler-shell.mjs','launcher-input.mjs','png-worker.mjs','png-warmup.mjs',
+                 'audio-output.mjs','audio-worklet.mjs'):
         shutil.copyfile(project/'web'/name,output/name)
     config=dict(localAssets=args.assets!='none')
     if config['localAssets']:
