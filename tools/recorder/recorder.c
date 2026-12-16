@@ -2191,6 +2191,9 @@ static void finish_impl(int take_lock) {
         logm("finish: DirectInput device %u calls: Acquire %u, Poll %u, GetDeviceState %u\n", d, di_calls[d][7], di_calls[d][25], di_calls[d][9]);
     if (liquid_frame_sync) logm("liquid frame sync: %u frame barriers, %u lifecycle or queue barriers\n",
                                 liquid_frame_barriers, liquid_extra_barriers, 0, 0);
+    if (liquid_frame_sync && liquid_ticks_per_us)
+        logm("liquid frame sync: waited %u ms at frame barriers, longest %u us, %u waits of 4 ms or more\n",
+             (unsigned)(liquid_wait_total_us >> 10) * 1024 / 1000, liquid_wait_max_us, liquid_wait_slow, 0);
     if (render_sync) logm("render sync: last presented frame %u, %u waits, %u timed out (%u before the first pass)\n",
                           presented_frame, render_sync_waits, render_sync_missed, render_sync_startup);
     if (render_sync) logm("render sync: %u frame hashes\n", hash_written, 0, 0, 0);

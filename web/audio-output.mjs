@@ -51,7 +51,8 @@ class AudioOutput {
     let t=this.tracks.get(serial);
     if(!t){
       t={at:-1,repeats,loopBegin,loopEnd,total:Infinity,volume,sent:new Set(),ticks:0};this.tracks.set(serial,t);
-      this.send({op:'play',serial,repeats,volume,loopBegin,loopEnd,total:Infinity});
+      // After resync() a voice starts where the game has it; otherwise at the start, as before.
+      this.send({op:'play',serial,repeats,volume,loopBegin,loopEnd,total:Infinity,...(this.resyncing?{pos:gamePos}:{})});
     }
     t.ticks=this.ticks;
     if(volume!==t.volume){t.volume=volume;this.send({op:'volume',serial,volume});}
@@ -78,12 +79,16 @@ class AudioOutput {
   }
   // Voices not reported this tick ended in the game: the audio thread plays what it has of them.
   end(){
+    this.resyncing=false;
     for(const [serial,t] of this.tracks)if(t.ticks!==this.ticks){this.tracks.delete(serial);this.send({op:'last',serial});}
     const ops=this.batch,transfers=this.transfers;this.batch=null;this.transfers=[];
     if(ops?.length)this.port.postMessage({op:'batch',ops},transfers);
   }
   gain(value){this.send({op:'gain',gain:value});}
   hold(on){this.port.postMessage({op:'hold',on:!!on});}
+  // After ticks the game ran without output (a replay seeking or at another speed): the audio
+  // thread drops what it plays, and the next tick starts each voice where the game has it.
+  resync(){this.tracks.clear();this.port.postMessage({op:'reset'});this.resyncing=true;}
   close(){
     this.port.postMessage({op:'reset'});
     try{this.node.disconnect();}catch{}

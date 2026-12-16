@@ -29,7 +29,7 @@ eagler-touhou 启动器里的版本是 `th175.html`（`web/eagler-shell.mjs`）�
 
 ## 录像 mod
 
-录制器同时是给玩家用的录像 mod：把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，运行就录制，把 `.rpy` 或旧版 `.th175r` 拖到 exe 上就回放，不需要 Python 和 Steam 客户端。录像带游戏版本、起始存档和同步哈希，2 分 30 秒约 9 KB；回放可暂停、加速。移植版宿主和网页都能直接播放同一份录像（[第 25 篇](notes/25-replay-mod.md)）。
+录制器同时是给玩家用的录像 mod：把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，运行就录制，把 `.rpy` 或旧版 `.th175r` 拖到 exe 上就回放，不需要 Python 和 Steam 客户端。录像带游戏版本、起始存档和同步哈希，2 分 30 秒约 9 KB；回放可暂停、加速。移植版宿主和网页都能直接播放同一份录像，eagler-touhou 启动器的录像工作区还能拖动进度条跳转（[第 25 篇](notes/25-replay-mod.md)）。
 
 ```bash
 python3 -I tools/build_recorder.py --dist

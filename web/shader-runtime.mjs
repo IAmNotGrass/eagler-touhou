@@ -12,9 +12,11 @@ export function adaptShader(path,source,digest){
   }
   return source;
 }
+// One compiler serves every instance of the game on the page (the launcher's replays run in their own).
+let compilerReady=null;
 export async function prepareShaderRuntime(core){
-  const {default:createCompiler}=await import('./shader-compiler.mjs');
-  const compiler=await createCompiler({print:console.log,printErr:console.error});
+  compilerReady??=import('./shader-compiler.mjs').then(({default:createCompiler})=>createCompiler({print:console.log,printErr:console.error}));
+  const compiler=await compilerReady.catch(error=>{compilerReady=null;throw error;});
   let retroDigest='';
   if(core.FS.analyzePath('/assets/44226b08').exists){
     const bytes=core.FS.readFile('/assets/44226b08');

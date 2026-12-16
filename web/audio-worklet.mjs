@@ -43,7 +43,7 @@ class Output extends AudioWorkletProcessor {
       else ++this.stats.dropped;
       break;
     case 'play':
-      this.voices.set(m.serial,{pos:0,repeats:m.repeats,volume:m.volume,loopBegin:m.loopBegin,loopEnd:m.loopEnd,
+      this.voices.set(m.serial,{pos:m.pos??0,repeats:m.repeats,volume:m.volume,loopBegin:m.loopBegin,loopEnd:m.loopEnd,
         total:m.total,last:false,chunks:new Map()});
       break;
     case 'stop':this.voices.delete(m.serial);break;

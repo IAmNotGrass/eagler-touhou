@@ -1,6 +1,6 @@
 # 25 · 录像 mod（玩家用的录制与回放）
 
-2026-11-26。原版没有录像。第 21 篇的录制器已经能让同样的输入得到逐条一致的脚本 trace，本篇把它做成玩家可以直接用的录像 mod：玩的时候自动录下一个很小的录像文件，把录像文件拖到启动器上就能回放。录像同时可以拿回来做对照：`rectrace.py replay-input` 把它转成输入脚本，在本地重跑原版就能得到完整 trace（PLAN.md E）。
+2026-11-26。原版没有录像。第 21 篇的录制器已经能让同样的输入得到逐条一致的脚本 trace，本篇把它做成玩家可以直接用的录像 mod：玩的时候自动录下一个很小的录像文件，把录像文件拖到启动器上就能回放。录像同时可以拿回来做对照：`rectrace.py replay-input` 把它转成输入脚本，在本地重跑原版就能得到完整 trace（PLAN.md E）。同一份录像也能在 touhouonline 启动器的录像工作区里用移植版播放，有进度条、倍速和跳转（见"touhouonline 启动器里播放"）。
 
 游戏本身不改。`th175rec.exe` 启动原版 `game.exe` 并注入 `th175rec.dll`，固定规则与第 21 篇相同。只有原版模式下录的录像能用来验证反编译；在 mod 新增模式里录的录像只能验证 mod 自己。
 
@@ -22,12 +22,12 @@
 玩家（Windows，不需要 Python，也不需要 Steam 在运行）：
 
 1. 把 `th175rec.exe` 和 `th175rec.dll` 放到游戏目录，和 `game.exe` 放在一起。
-2. **录制**：用 `th175rec.exe` 代替 `game.exe` 启动，正常游玩。关闭游戏后录像保存在 `replays\th175_<日期>_<时间>.rpy`。游戏运行中每 3,600 帧（约 1 分钟）重写一次录像，游戏崩溃时也能留下到最近一次的内容，文件标记为 partial。
+2. **录制**：用 `th175rec.exe` 代替 `game.exe` 启动，正常游玩。关闭游戏后录像保存在 `replays\th175_<日期>_<时间>.rpy`。录制默认开着液体固定调度（`INFO` 标志 `0x10`），水也能逐位重现，见"录制默认固定液体调度"。游戏运行中每 3,600 帧（约 1 分钟）重写一次录像，游戏崩溃时也能留下到最近一次的内容，文件标记为 partial。
 3. **回放**：把 `.rpy` 或旧版 `.th175r` 拖到 `th175rec.exe` 上，或者 `th175rec.exe 文件.rpy`。游戏按录像运行，到录像最后一帧自动关闭，然后弹窗报告结果。版本或存档不对时直接弹窗拒绝，不启动游戏。
 
 回放期间真实键盘和手柄不操作游戏，关窗口可以随时退出。游戏窗口在前台时，按 P 暂停/继续，按住 Tab 以 `--speed` 的 4 倍播放（最多 16 倍）；`--speed N` 让整段回放以 N 倍速进行。回放使用录像自带的存档副本，玩家自己的存档不会被读写。
 
-开发者选项（`th175rec.exe --help`）：`--trace 目录` 写完整 trace 和日志，`--record 文件`、`--no-record`、`--play 文件`、`--frames N`、`--speed N`、`--input 脚本`、`--pins 十六进制`、`--steam`、`--game-dir`、`--log-dir`、`--batch`（不弹窗）。回放时可以同时 `--record`，把回放重新录一遍，用来检查录制和回放是否互逆。
+开发者选项（`th175rec.exe --help`）：`--trace 目录` 写完整 trace 和日志，`--record 文件`、`--no-record`、`--play 文件`、`--frames N`、`--speed N`、`--input 脚本`、`--pins 十六进制`、`--steam`、`--game-dir`、`--log-dir`、`--batch`（不弹窗）、`--liquid-frame-sync`/`--no-liquid-frame-sync`（新录制默认开；回放按录像的标志）。回放时可以同时 `--record`，把回放重新录一遍，用来检查录制和回放是否互逆。
 
 Linux 用 `run_recorder.py`，Windows 用 `run_recorder_windows.py`。两者默认保存小型录像和日志。仅在需要脚本逐条对照时显式加 `--trace` 生成体积很大的 `trace.bin`。可以先录一份 `.rpy`，需要诊断时再用 `--play 文件.rpy --no-record --trace` 重放。
 
@@ -67,9 +67,9 @@ node tools/test_web_replay.mjs --game <游戏目录> --replay <录像.rpy> --com
 | `DINP` | DirectInput 游戏控制器（2026-12-01）。u32 版本 1、u32 设备数，每台 u32 长度 + `DIDEVICEINSTANCEA`（580 字节）；u32 条数，每条 u8 设备、u8 方法（`IDirectInputDevice8` 虚表序号）、var 调用序号与同一设备同一方法上一条之差、u32 HRESULT、var 长度、返回的字节。只记与同一方法上一次不同的结果。见下面"DirectInput 手柄" |
 | `END ` | u32 CRC-32 |
 
-标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）、`0x10` 在液体固定调度下录的（2026-12-06：液体结果不录，回放时自动打开固定调度）。
+标志：`0x1` 由 trace 转换、`0x2` 录制时 steam_api.avs 是真的（Steam Input 没有录下）、`0x4` 输入来自脚本或另一份录像、`0x8` 中途写的检查点（游戏没有正常退出）、`0x10` 在液体固定调度下录的（2026-12-06：液体结果不录，回放时自动打开固定调度）、`0x20` `VBND` 存的是绝对右、下边界（录制器版本 5，见"Windows 录像兼容"）。
 
-游戏版本用 `game.exe`、`data.cga`、`data.cgb` 的 SHA-256 表示。22 个 `.avs` 插件不在磁盘上，它们在 `game.exe` 的内嵌包里，`game.exe` 的哈希已经覆盖；脚本字节码在 `data.cga`。启动器每次启动都计算这三个哈希（共 3.6 亿字节，这台机器在 Wine 下约 2.4 秒）。
+游戏版本用 `game.exe`、`data.cga`、`data.cgb` 的 SHA-256 表示。22 个 `.avs` 插件不在磁盘上，它们在 `game.exe` 的内嵌包里，`game.exe` 的哈希已经覆盖；脚本字节码在 `data.cga`。启动器计算这三个哈希（共 3.6 亿字节，这台机器在 Wine 下约 2.4 秒），结果按文件大小和修改时间缓存（见"哈希缓存"）。
 
 体积：`human-3`（9,004 帧，2 分 30 秒，键盘）转换后 8,781 字节；同样内容的文本输入脚本是 129,973 字节，完整 trace 2.65 亿字节。多数空间是液体查询结果（5,043 个值）。`_system_is_fullscreen` 每帧一次，按段压缩后只占几个字节。
 
@@ -175,7 +175,7 @@ vspace 的实体构造函数（01324650）不写当前边界，新实体前两�
 - 不带参数且已经设置 `TH175REC_DIR` 时，启动器保持第 21 篇的环境变量接口：变量原样传给 DLL，游戏从当前目录启动，`TH175REC_TRACE` 未设置时写 trace。`run_recorder_windows.py` 这类按旧接口写的脚本不用改。在 Linux 下按这种方式重跑 600 帧，trace 与 `smoke-rec` 382,906 条一致。
 - 只用 kernel32 和 user32（`MessageBoxW`），不依赖 C 运行库。构建在 Linux 和 Windows 上相同：clang `--target=i686-pc-windows-msvc`、lld、llvm-dlltool（Windows 装 LLVM 即可）。`--dist` 生成玩家下载的 zip。
 
-Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启动器、同一份命令行在 Proton 下已验证，Windows 特有的部分是 ASLR 基址和没有 Steam 时的启动，代码已处理。
+Windows 本机已实测：另一台设备在 Windows 上录的村纱 Easy 通关在这里回放全部同步（见"实体边界"），本仓库构建的录制器在 Windows 原版副本上回放两份录像，同步检查全部通过（见"Windows 录像兼容"）。
 
 ## 验证结果
 
@@ -186,7 +186,8 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 | `smoke-rec` → `smoke-play-a`/`-b` | 标题空闲 600 帧，录制时也写 trace | 三份 trace **382,906 条脚本记录一致**；10/10 同步检查通过；回放时重录的录像与原录像内容相同；`replay-from-trace` 由 trace 生成的录像与 DLL 录的逐字节相同（2,198 字节），说明两边的捕获规则和同步哈希一致 |
 | `human-3` → `human-3-play-a`/`-b` | 第 21 篇的真人录像（9,004 帧，有水的关卡）由 trace 转成 8,781 字节录像，回放两次 | 两次回放都与原录像 **12,591,197 条一致**（`compare --until 9003`）；不加 `--until` 时一致到 12,591,198 条，剩下的是录制时关窗中断的第 9,004 帧，回放在这一帧开始时结束。150/150 同步检查通过；液体结果全部送回（3,587 + 629 + 827）；两次重录的录像相同 |
 | `notrace-rec` → `notrace-play-a`/`-b` | story-mash 输入进教程 4,600 帧，**录制时不写 trace** | 两次带 trace 的回放 **3,906,105 条一致**，76/76 个同步哈希与无 trace 的录制一致；与旧录制器的 `mash-sync` trace 也 3,906,105 条一致，说明新增的固定项（光标、DirectInput）和结果流没有改变脚本行为；由回放 trace 转换的录像与无 trace 录制的录像内容相同 |
-| `player-rec` → `player-play` | `--player`：只有 `--batch --frames 900`，真实键盘 | 录像写到 `work/oracle/game/replays/th175_<日期>_<时间>.rpy`（标志 0）；回放 15/15 同步检查通过，回放默认不重录 |
+| `player-rec` → `player-play` | `--player`：只有 `--batch --frames 900`，真实键盘 | 录像写到 `work/oracle/game/replays/th175_<日期>_<时间>.rpy`（当时标志 0）；回放 15/15 同步检查通过，回放默认不重录 |
+| `lsync-rec` → `lsync-play` | 2026-12-16，同上，液体固定调度成为默认之后 | 2,279 字节，标志 `0x30`；回放自动打开固定调度，900/900 帧、15/15 同步检查通过 |
 | `desync-test` | `notrace-rec` 去掉第 500 帧的 Z | 日志报告第 480–539 帧开始不同步，启动器提示"went out of sync at frame 480"。之后有的区间又碰巧相同，所以只以第一处为准 |
 | `refuse-*` | 损坏的文件；`data.cga` 哈希不同；内嵌存档被改；只有存档哈希且与本地不同 | 都在启动游戏前拒绝，并给出原因 |
 
@@ -194,7 +195,7 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 
 `replay-input` 把 human-3 录像转回输入脚本，按键行（726）和第 21 篇的流行（5,043）与 `rectrace.py input` 原来的输出相同，另多出 9,010 行环境流（几乎都是 `_system_is_fullscreen`）。
 
-构建可复现（lld `/Brepro`）：两次构建的 exe 和 dll 逐字节相同，玩家下载可以和自己构建的结果对照。exe 29,184 字节，dll 107,520 字节，zip 67,848 字节。
+构建可复现（lld `/Brepro`）：两次构建的 exe 和 dll 逐字节相同，玩家下载可以和自己构建的结果对照。2026-12-16 的构建：exe 33,792 字节，dll 196,096 字节，zip 109,398 字节。
 
 ## 在移植版上直接播放（2026-12-04）
 
@@ -202,11 +203,11 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 
 ## 边界与下一步
 
-- **Steam Input 不录。** 键盘、XInput 和 DirectInput 手柄都录（DirectInput 见下）；`--steam` 录的录像会标记出来。
+- **Steam Input 不录。** 键盘、XInput 和 DirectInput 手柄都录（DirectInput 见上）；`--steam` 录的录像会标记出来。
 - **端口宿主模拟 XInput 和 DirectInput 手柄**（2026-12-02，第 22 篇第二十轮）：手柄录的录像也能在移植版上回放对照；XInput 录像、DirectInput 按键设置录像和 DirectInput 轴的录像都与原版逐条一致。震动（XInputSetState）不录也不模拟，脚本没有用到。
 - **整段录制。** 录像从启动游戏开始，到关闭游戏结束。按关卡切分需要在关卡开头重建完整游戏状态，原版做不到，暂不做。
-- **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；目前只在这一台机器上验证过。
-- **回放控制。** 有暂停和快进（上面），没有跳转：回放只能从头往后看。
+- **跨机器浮点。** 原版 MSVC CRT 的数学函数可能按 CPU 特性走不同代码（例如 FMA），不同 CPU 上同一录像可能不同步。同步哈希会报告是否发生、从哪里开始；Windows 设备上录的录像在这里回放、这里构建的录制器在 Windows 上回放，都全部同步，更多 CPU 还没试过。
+- **回放控制。** 原版回放有暂停和快进（上面），没有跳转：只能从头往后看。touhouonline 启动器在移植版上播放，可以跳转（见"touhouonline 启动器里播放"）。
 - 文字输入（keybuffer、IME）的结果流已经录，但实际流程里还没有遇到调用，未实测。
 - **跨机器回放要用 `.rpy` 或 `.th175r`。** 文本输入脚本（`rectrace.py input`）没有机器状态流，回放时用的是本机的真实结果：显示器尺寸不是 3120×2080 的电脑上，第 0 帧的 `_system_get_systemmetrics` 就会与这里录的 trace 不同。`.th175r` 送回录制时的值。
 - 格式 1 的录像（2026-11-29 之前录的）没有实体边界，回放仍依赖进程的堆内容；同步哈希会报告分开的位置。
@@ -219,3 +220,46 @@ Windows 本机运行尚未实测（这台机器只有 Proton）；同一个启�
 历史 Windows 与主分支的 VBND 都使用格式 2、编码版本 1。旧 Windows 版在差分前把右、下改成宽、高，且块位于 SYNC 之前。主分支存绝对右、下，块位于 SYNC 之后。读取器据原写入顺序兼容两类文件。新录制器版本 5 用 INFO 标志 0x20 明确标识绝对边界。Windows 原版回放、Python 和宿主读取器都能读取未压缩（方法 0）和 LZ4（方法 1）两种数据。
 
 用本次构建的录制器在独立 Windows 原版副本回放，未写 trace。灵梦 Hard 第一关（版本 5）8,821 帧、147 个同步检查全部通过，恢复 1,214 个实体边界。仓库中的旧尤魔样本 `share/autoplay-stop-20261130/models/toutetu/checkpoints/phase2-prefix.rpy`（版本 4）12,790 帧、213 个同步检查全部通过，恢复 6,988 个实体边界。两份都是分段录像。
+
+## 录制默认固定液体调度（2026-12-16）
+
+`th175rec.exe` 新录制默认开液体固定调度（`launcher.c` 的 `LIQUID_SYNC_DEFAULT`，`--no-liquid-frame-sync` 关掉）。原来玩家只能用 `run_recorder.py --liquid-frame-sync` 打开，玩家录的都是异步调度的录像：液体结果按结果流录下送回，回放时脚本照样跟着录制走，但水本身每次都不一样（第 21 篇），录像也就不能直接当对照基准（第 27 篇"录制时固定调度"）。开着录的录像不带液体结果流，回放时 DLL 按 `INFO` 的 `0x10` 自动打开固定调度，水也逐位重现，录像更小。
+
+- 回放不看这个默认：按录像的标志来。给异步录像强加 `--liquid-frame-sync` 会去掉它的液体结果流，有水之后就分开（`marisa-liquid-unforced.rpy` 从第 7,380 帧起，250 个同步检查里 90 个不同），只用于开发者对照。
+- `--input` 脚本不带选项时仍然异步，原有的输入脚本基准不变。`run_recorder.py --liquid-frame-sync` 自己设置 `TH175REC_LIQUID_FRAME_SYNC`，命令行没有给选项时启动器不覆盖它；`run_recorder.py` 不带这个选项的普通录制现在也按默认开着录。`run_recorder_windows.py` 走环境变量接口，不受影响。
+- 代价：逻辑线程每帧在 barrier 处等液体线程。`recorder.log` 现在记下等待的总时间、最长一次和超过 4 ms 的次数。这台机器（Proton）上芙兰 Hard 第一关 16,201 帧平均每帧等 1.09 ms（共 17.6 秒），最长 6.3 ms，超过 4 ms 9 次；标题画面 900 帧平均 1.08 ms，最长 1.2 ms。都在 16.7 ms 的帧预算里，游戏照常 60 帧。
+- 验证：`lsync-rec`（`--player --frames 900`，新默认）写出标志 `0x30` 的录像，`lsync-play` 900/900 帧、15/15 同步检查通过；芙兰 Hard 第一关（标志 `0x34`）回放 270/270 通过。
+
+## touhouonline 启动器里播放（2026-12-16）
+
+eagler-touhou 的启动器有一个各作共用的录像工作区：录像列表、进度条、播放/暂停、倍速（0.5、1、2、4、8 倍和全速）和拖动跳转。界面在启动器（`ReplayWorkspace.tsx`、`ReplayTransport.tsx`、`ReplaySeekBar.tsx`），它通过 `playback` 命令（`inspect`、`open`、`pause`、`play`、`seek`、`rate`）指挥运行时 iframe，iframe 里由 `common/browser/local-replay.mjs` 管调度：播放节奏、倍速、跳转时快进、进度上报。th075 是第一个接入的。th175 的 `web/eagler-shell.mjs` 在 `options.replayViewer` 打开时不启动游戏，只导入原版文件，然后把录像交给 `createLocalReplay`：
+
+- **导入**：录像放在存档同一个 IndexedDB 的 `replay/` 下。写入时检查魔数、格式版本和 CRC，最大 64 MB。启动器在工作区打开期间把文件写进正在运行的运行时，所以 `replay/` 下的写入和删除在这时也允许，存档照旧要先退出游戏。正在播放的录像被改名或移动时，启动器发 `relocate`，播放不中断；往前跳重开时，文件已经不在原处就用内存里的那份。启动器只认 `.rpy`；旧的 `.th175r` 内容格式相同，改名为 `.rpy` 就能导入。
+- **列表信息**：`inspect` 只读录像头。启动器的元数据要求每份录像分关卡，th175 的录像是整段，所以只报一段"全程 m:ss"，帧数取 `INFO`，日期是开始录制的本地时间。角色和难度不知道，报 −1。
+- **检查**：打开前要求录像带内嵌存档、`GAME` 三个文件的大小和 SHA-256 与导入的原版文件相同，否则拒绝并说明原因，和 th175rec.exe 一样。原版文件的哈希由 package worker 算，第一次打开时约 7 秒，之后缓存。宿主不算同步哈希，网页上回放分开了看不出来。
+- **一次打开一个宿主实例**：每次打开、每次往回跳，都在新的 canvas 上新建一个宿主（新的 Wasm 内存），从游戏开头按录像跑（`--play /replay.rpy`，存档用录像内嵌的，写在实例自己的内存文件系统里，不碰玩家的存档）。Wasm 编译结果、着色器编译器和导入的原版文件各实例共用。开始播放约 3 秒。
+- **宿主接口**（`entry_probe.cpp`）：`th175_replay_hold` 停掉宿主自己的主循环，之后由 `local-replay.mjs` 调 `th175_replay_step(render, audio)` 一帧一帧地走，顺序与 `browser_frame` 相同；另有 `th175_replay_frame`、`th175_replay_total`、`th175_replay_ended` 和 `th175_replay_close`。
+- **跳转**：往后跳是不画画面地快进：脚本照常执行，每帧的画布命令直接清掉，不画。第 22 篇已经验证过，不画画面的运行 trace 与画画面的逐字节相同。快进约 0.7 ms/帧，5,000 帧约 3.6 秒。往前跳，或者播完后再跳，是新实例从头快进。暂停时跳转停在目标帧上。全速播放（画画面）约每秒 500～600 帧。
+- **声音**：只在 1 倍播放时出声。暂停、跳转、其他倍速和页面隐藏时停住 BGM 和音效，回到 1 倍时 AudioWorklet 清空正在播的曲目，按游戏当前的位置接上（`audio-output.mjs` 的 `resync`）。
+- **内存**：SDL3 的 Emscripten 鼠标代码在 `document` 上加了三个监听，`SDL_Quit` 不移除。它们会让每个结束的实例连同整个 Wasm 内存留着，每往回跳一次多占约 270 MB。shell 记下每个实例在 `window` 和 `document` 上加的监听，关闭实例时一起移除，之后旧实例都能回收。
+- **构建**：`tools/build-eagler.mjs` 在 monorepo 里把 `common/browser/local-replay.mjs` 复制进运行时，启动器的产品目录在 th175 的 `runtimeAssets` 里登记了它。
+
+验证用 `tools/test_eagler_replay.mjs`：它扮演启动器的父页面，导入录像，打开、跳转、暂停、倍速，比较宿主状态（帧号、VM 状态、加载次数、活着的画布和资源数、场景）。四份录像都通过：human-3（格式 1，由 trace 转换）、神奈子 Hard 第一章、芙兰 Hard 第一关（格式 2，固定调度）、新默认录的 `lsync-rec`。检查的内容：
+
+- 往后跳到第 N 帧，再往前跳（重开），再往后跳回第 N 帧，状态相同；
+- 画着画面全速播到结尾，与直接跳到结尾的状态相同；
+- 暂停后帧号不动；
+- 1 倍每 2 秒 115～119 帧；
+- 连续重开后，被替换的实例全部回收。
+
+```bash
+python3 -I tools/build_web_probe.py --assets none --work work/web-replay
+cp ../eagler-touhou-th175/common/browser/local-replay.mjs work/web-replay/
+python3 -I tools/serve_web_probe.py --work work/web-replay --port 8191
+node tools/test_eagler_replay.mjs --url http://127.0.0.1:8191/ --game <游戏目录> --replay <录像.rpy> [--replay …] \
+  --playwright <playwright-core/index.mjs> --browser <chrome-headless-shell>
+```
+
+真实启动器里也走了一遍（eagler-touhou `feat/th175`，`launcher/scripts/serve.mjs`，Playwright 操作页面）：导入原版文件 → 游戏设置 → 录像"管理" → 导入神奈子 Hard 第一章 → 列表显示 60.9 KiB、录制日期和"全程 2:29" → 播放 → 暂停后点进度条 60% 处，4.4 秒到第 5,365 帧 → 点 25% 处，4.3 秒回到第 2,235 帧 → 4 倍速 2 秒 463 帧 → 重播回到第 0 帧。
+
+还没有的：网页上录 `.rpy`（移植版宿主只播放，不录）；同步检查（见上）；按关卡分段（录像是整段的）。

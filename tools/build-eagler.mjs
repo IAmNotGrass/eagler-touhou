@@ -3,7 +3,8 @@
 // --game=th175, which runs this from ports/th175 with EMSDK set). Builds the browser host
 // with tools/build_web_probe.py (no game files) and assembles the directory Runtime in
 // build-eagler/: th175.html, the launcher shell, the host, the shader compiler, the package
-// reader, the audio output (AudioWorklet), licences, manifest.json and runtime-files.json.
+// reader, the audio output (AudioWorklet), licences, manifest.json and runtime-files.json, and
+// inside the eagler-touhou tree its replay player (common/browser/local-replay.mjs).
 // Inside the eagler-touhou tree it also runs the launcher's own Runtime checks; on its own it
 // only builds.
 //
@@ -48,6 +49,8 @@ if (run.status !== 0) throw Error('TH175 web build failed: ' + run.status);
 rmSync(output, {recursive: true, force: true});
 mkdirSync(resolve(output, 'licenses'), {recursive: true});
 for (const name of runtimeFiles) copyFileSync(resolve(web, name), resolve(output, name));
+// The launcher's replay player, which web/eagler-shell.mjs drives in the replay workspace.
+if (inMonorepo) copyFileSync(resolve(root, '../../common/browser/local-replay.mjs'), resolve(output, 'local-replay.mjs'));
 // Licences of the host, shader compiler and worker decoder.
 const vendors = resolve(process.env.TH175_VENDOR || resolve(root, 'work/vendor'));
 const ports = resolve(sdk, 'upstream/emscripten/cache/ports');
