@@ -8,6 +8,11 @@ const menu=[
   ...['bg_sample','bg_pattern2','bg_grad','menu_bgmask','bg_pattern','menu_caption_font',
     'menu_bg_01','frame_bg_mini','frame_bg_mini_g1','frame_bg_mini_g2'].map(name=>'menu_frame/'+name),
   'char_select/bg2','burn_noise1','burn_noise2','fog','noise_512x512',
+  // The rest of what the character select opens in one frame (notes/31).
+  ...['bar','cs_dot','cs_new',...['char_name','char_comment'].flatMap(name=>[1,2,3,4,5,6,7,'_secret'].map(n=>name+n)),
+    ...[1,2,3,4,5,6,7].map(n=>'font_alias_name'+n)].map(name=>'char_select/'+name),
+  ...['cursor','menu_caption_ball','menu_caption_ball_edge'].map(name=>'menu_frame/'+name),
+  'title/wallpaper256','title/wallpaper256g','pause/bg_grad','grad_bar_1px','dot',
 ].map(path=>'data/resource/'+path+'.png');
 const keyOf=path=>parseInt(pathHash(path),16);
 const faces=new Map(roles.map(name=>[keyOf('data/resource/face_15per/'+name+'/neutral.png'),name]));
@@ -16,7 +21,7 @@ const maxReady=28*1024*1024;
 export function warmPngs(core){
   if(typeof Worker==='undefined')return;
   const cache=new Map(), seen=new Set();
-  const stats=core.th175PngStats={hits:0,gifHits:0,bytes:0,peak:0,decoded:0};
+  const stats=core.th175PngStats={hits:0,gifHits:0,gpuHits:0,uploaded:0,bytes:0,peak:0,decoded:0};
   let worker, active, selected=false, closed=false, timer;
   let queue=menu.slice();
   function stop(){
@@ -60,7 +65,7 @@ export function warmPngs(core){
             const frames=data instanceof Uint8Array?data.length/(job.width*job.height*4):0;
             if(!seen.has(job.key) && Number.isInteger(frames) && frames>0 &&
                (job.gif || frames===1) && data.length<=job.capacity){
-              cache.set(job.key,{...job,height:job.height*frames,data});
+              cache.set(job.key,{...job,height:job.height*frames,data,size:data.length});
               stats.decoded++;stats.bytes+=data.length;
               stats.peak=Math.max(stats.peak,stats.bytes);
             }
@@ -113,6 +118,9 @@ export function warmPngs(core){
     }
     pump();
   }
+  // The host may also copy decoded pixels into a texture between frames
+  // (next, rows, uploaded). That texture still counts here until the
+  // script opens the file or the cache closes (release).
   core.th175Png={
     ready(key){
       seen.add(key);
@@ -120,16 +128,42 @@ export function warmPngs(core){
         selected=true;
         queueMicrotask(()=>story(faces.get(key)));
       }
-      return cache.has(key);
+      return cache.has(key) && !!cache.get(key).data;
     },
     take(key,width,height,ptr,heap){
       const job=cache.get(key);
-      if(!job || job.width!==width || job.height!==height)return false;
+      if(!job || !job.data || job.width!==width || job.height!==height)return false;
       heap.set(job.data,ptr);
       cache.delete(key);
       if(job.gif)stats.gifHits++;
-      stats.bytes-=job.data.length;stats.hits++;
+      stats.bytes-=job.size;stats.hits++;
       return true;
+    },
+    next(){
+      for(const job of cache.values())if(!job.claimed && job.data && !seen.has(job.key)){
+        job.claimed=true;
+        return job;
+      }
+      return null;
+    },
+    rows(key,y,count,ptr,heap){
+      const job=cache.get(key), row=job?.width*4;
+      if(!job?.data || y<0 || count<1 || y+count>job.height)return false;
+      heap.set(job.data.subarray(y*row,(y+count)*row),ptr);
+      return true;
+    },
+    uploaded(key){
+      const job=cache.get(key);
+      if(!job?.data)return false;
+      job.data=null;stats.uploaded++;
+      return true;
+    },
+    release(key,used){
+      const job=cache.get(key);
+      if(!job)return;
+      cache.delete(key);
+      stats.bytes-=job.size;
+      if(used){stats.hits++;stats.gpuHits++;if(job.gif)stats.gifHits++;}
     },
   };
   timer=setTimeout(stop,120000);

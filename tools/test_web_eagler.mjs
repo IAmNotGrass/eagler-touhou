@@ -4,7 +4,8 @@
 // data.cgb as original-file resources, launches, forwards touch and keyboard input, reads
 // and writes saves, and exits. Checks the order ready → configure → launch → first-frame, that
 // forwarded keys reach the game (title → story mode), that a wrong-epoch command is ignored
-// and a bad save path refused, and that exit saves and reports.
+// and a bad save path refused, and that exit saves and reports. Sound goes out through the
+// AudioWorklet (web/audio-output.mjs): pagehide and exit hold the music the audio thread plays.
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -114,6 +115,10 @@ try {
     const paused=frame();
     await new Promise(done=>setTimeout(done,250));
     if(frame()!==paused||window.touchEvents.at(-1).join()!=='keyup,KeyC')throw Error('pagehide did not release and pause');
+    const audio=child.th175Module.th175Audio;if(!audio)throw Error('no AudioWorklet output');
+    const heard=()=>[...audio.tracks.values()].map(t=>t.at).join(),held=heard();
+    await new Promise(done=>setTimeout(done,150));
+    if(heard()!==held)throw Error('pagehide did not hold the music');
     child.dispatchEvent(new child.PageTransitionEvent('pageshow',{persisted:true}));
     return {edges:events.length,paused};
   });
@@ -146,6 +151,12 @@ try {
   results.exit = await send('exit');
   await waitEvent('exit');
   results.exitEvent = await page.evaluate(() => window.events.find(e => e.event === 'exit'));
+  results.exitAudio = await page.evaluate(async () => {
+    const audio = document.querySelector('#runtime').contentWindow.th175Module.th175Audio, wait = ms => new Promise(done => setTimeout(done, ms));
+    const heard = () => [...audio.tracks.values()].map(t => t.at).join();
+    await wait(100); const before = heard(); await wait(200);
+    return {tracks: audio.tracks.size, held: heard() === before};
+  });
   results.events = await events();
   results.errors = log.filter(line => /WEB_FRAME_ERROR|WEB_SHADER_ERROR|TH175 runtime failure/.test(line));
 
@@ -158,6 +169,8 @@ try {
   if (order.some(i => i < 0) || order[0] > order[1] || order[1] > order[2]) problems.push('event order ' + results.order.join(','));
   if (results.afterKeys.scene === 'title' || results.afterKeys.phase !== 'running') problems.push('forwarded keys did not leave the title: ' + JSON.stringify(results.afterKeys));
   if (!results.health.frame || !results.health.audio) problems.push('no health events');
+  else if (results.health.audio.backend !== 'worklet') problems.push('audio backend ' + results.health.audio.backend);
+  if (!results.exitAudio.held) problems.push('music went on after exit');
   if (results.writeWhileRunning.ok !== false) problems.push('a save was overwritten while running');
   if (!results.exit.ok || results.exitEvent?.status !== 'success') problems.push('exit');
   if (results.errors.length) problems.push('errors: ' + results.errors.join(' | '));

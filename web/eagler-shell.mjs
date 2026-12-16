@@ -4,6 +4,7 @@
 // standalone page (shell.mjs): the packages are decrypted in a worker into /assets.
 import createTh175 from './th175.mjs';
 import {warmPngs} from './png-warmup.mjs';
+import {prepareAudio} from './audio-output.mjs';
 import {prepareShaderRuntime} from './shader-runtime.mjs';
 import {launcherInput} from './launcher-input.mjs';
 
@@ -100,7 +101,7 @@ function watch(){
     const now=performance.now(),seconds=(now-last)/1000;
     emit('frame-health',{fps:(state.frames-frames)/seconds,simulationFps:(state.frames-frames)/seconds,maxGapMs:gap});
     const audio=core.SDL3?.audioContext;
-    emit('audio-health',{backend:'SDL3',ready:!!audio,suspended:audio?.state!=='running',musicEnabled:music!=='none',outputLatencyMs:audio?.outputLatency!=null?audio.outputLatency*1000:undefined});
+    emit('audio-health',{backend:core.th175Audio?'worklet':'script',minQueuedMs:core.th175Audio?.takeLowQueuedMs()??undefined,ready:!!audio,suspended:audio?.state!=='running',musicEnabled:music!=='none',outputLatencyMs:audio?.outputLatency!=null?audio.outputLatency*1000:undefined});
     frames=state.frames;last=now;gap=0;
     if(core.th175SaveDirty){core.th175SaveDirty=false;void sync(false).catch(error=>{core.th175SaveDirty=true;console.error('SAVE_SYNC_ERROR',error);});}
   },1000);
@@ -193,7 +194,7 @@ window.addEventListener('message',event=>{
   }).catch(fatal);
 });
 window.addEventListener('blur',input.clear);
-window.addEventListener('pagehide',()=>{suspended=true;input.clear();try{core?._th175_pause(1);}catch{}if(core)void sync(false).catch(()=>{});});
+window.addEventListener('pagehide',event=>{if(!event.persisted)core?.th175Audio?.close();suspended=true;input.clear();try{core?._th175_pause(1);}catch{}if(core)void sync(false).catch(()=>{});});
 window.addEventListener('pageshow',event=>{
   if(!event.persisted||!suspended)return;
   suspended=false;
@@ -207,7 +208,7 @@ const initialized=(async()=>{
   const audioContext=parent.__touhouAudioContext??new AudioContext({sampleRate:48000});
   core=await createTh175({canvas,noInitialRun:true,SDL3:{audioContext},print:line=>console.log(line),printErr:line=>console.error(line),
     onAbort:message=>{if(core)core.th175Status={...(core.th175Status||{}),phase:'failed',error:String(message)};}});
-  window.th175Module=core;
+  window.th175Module=core;core.th175Audio=await prepareAudio(audioContext);
   core.FS.mkdirTree(saveRoot);core.FS.mount(core.IDBFS,{},saveRoot);await sync(true);
   emit('ready',{saveRoot});
 })().catch(e=>{fatal(e);return false;});

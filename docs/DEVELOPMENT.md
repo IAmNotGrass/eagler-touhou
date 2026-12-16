@@ -58,7 +58,7 @@ python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 - **启动**：`ready`（存档目录已挂载）→ `configure` → `launch` → `runtime-info` → `first-frame`（宿主画完第 1 帧）。之后每秒报告 `frame-health`、`audio-health`。
 - **输入**：页面获得焦点时 SDL 直接读键盘；启动器持有焦点时转发的 `keyboard` 命令作为同样的键盘事件交给 SDL。
 - **触摸**支持 th075 的格斗按键位图、摇杆和旧式按钮快照。独立页面使用自己的触屏控件，嵌入启动器时只使用父页面控件。详见[输入映射和接入说明](../notes/30-launcher-gate.md#启动器触摸输入2026-12-12)。
-- **声音**：`ogg` 照常播放原版 BGM；`none` 只把 BGM 从输出里去掉，脚本看到的播放状态不变（`th175_mute_bgm`）。
+- **声音**：输出在音频线程上（AudioWorklet，`audio-health` 的后端报 `worklet`），浏览器没有 AudioWorklet 或采样率不是 48 kHz 时退回 SDL 的输出（`script`）。`ogg` 照常播放原版 BGM；`none` 只把 BGM 从输出里去掉，脚本看到的播放状态不变（`th175_mute_bgm`）。
 - **存档**：`/savesth175` 下的 `save.dat`、`system.dat`，IndexedDB 持久化；`list`、`read`、`write`、`remove`、`sync` 只访问这两个文件。
 - **退出**：`exit` 命令或游戏自己退出时暂停帧循环（`th175_pause`），写回存档，报告 `exit`。
 
@@ -68,16 +68,17 @@ python3 -I tools/serve_web_probe.py --work work/web-standalone --port 8176
 
 宿主的帧循环在 `tools/entry_probe.cpp`（浏览器是 `browser_frame`，顺序相同）：
 
-1. **逻辑帧**：每个逻辑帧唤醒一次脚本主协程，即原版一次 `avs_pre_interactive`…`avs_post_interactive`。逻辑固定 60 Hz，与显示刷新率无关；脚本看到的时间是 1000000 + 帧号 × 1000 / 60。
+1. **逻辑帧**：每个逻辑帧唤醒一次脚本主协程，即原版一次 `avs_pre_interactive`…`avs_post_interactive`。逻辑固定 60 Hz，与显示刷新率无关；脚本看到的时间是 1000000 + 帧号 × 1000 / 60。浏览器里每次刷新跑几个逻辑帧，按显示帧本身的时间（`requestAnimationFrame` 的时间戳）决定，不按回调开始的时间。
 2. **输入**：唤醒之前采样 SDL 键盘与手柄（XInput、DirectInput 按原版 input.avs 的规则）；回放时读录像。
 3. **呈现**：`composition.flush` 画上一逻辑帧排下的命令，然后提交。
-4. **音频**：每帧混 800 个采样（48 kHz 立体声 float）交给 SDL 音频流。
+4. **音频**：每帧推进所有声音并混 800 个采样（48 kHz 立体声 float）。桌面交给 SDL 音频流；网页有 AudioWorklet 时只把音效交给音频线程排队，BGM 由音频线程按自己的位置读主线程预先解码好的 PCM（`tools/probe_web_audio.hpp`、`web/audio-output.mjs`、`web/audio-worklet.mjs`，第 31 篇"声音输出移到 AudioWorklet"）。
 5. **文件**：资源经挂载表读解密后的文件；存档在 `--user-data` 目录。
 
 ## 检查
 
 ```bash
 node --test tools/test_launcher_input.mjs
+node tools/test_audio_worklet.mjs
 node tools/test_web_eagler.mjs --game /path/to/th175
 node tools/test_web_touch.mjs --game /path/to/th175
 node tools/test_web_probe.mjs --url http://127.0.0.1:8176/ --import-dir /path/to/th175 --story --tutorial
@@ -85,4 +86,4 @@ node tools/test_web_replay.mjs --game /path/to/th175 --replay 录像.rpy --compl
 node tools/test_web_original_shaders.mjs --game /path/to/th175
 ```
 
-除第一项外，浏览器测试需要 `serve_web_probe.py` 在 8176 端口提供 `work/web-standalone`，以及 Playwright 和 Chromium（`--playwright`、`--browser`）。与原版逐帧对照的方法见 [PLAN.md](../PLAN.md) 和[第 30 篇](../notes/30-launcher-gate.md)。
+前两项在 Node 里运行。其余浏览器测试需要 `serve_web_probe.py` 在 8176 端口提供 `work/web-standalone`，以及 Playwright 和 Chromium（`--playwright`、`--browser`）。与原版逐帧对照的方法见 [PLAN.md](../PLAN.md) 和[第 30 篇](../notes/30-launcher-gate.md)。

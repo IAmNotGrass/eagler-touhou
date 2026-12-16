@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 class ProbeSDL {
@@ -23,6 +24,9 @@ class ProbeSDL {
     bool quit_=false;
     SDL_Renderer *renderer_=nullptr;
     SDL_AudioStream *audio_=nullptr;
+    // Web: with Module.th175Audio (web/audio-output.mjs) the sound goes out through an AudioWorklet
+    // (tools/probe_web_audio.hpp) and SDL opens no audio device; the master volume is its gain.
+    bool worklet_=false;float gain_=1;
     std::unique_ptr<ProbeGL> gl_;
     std::string error(const char *operation) {return std::string(operation)+": "+SDL_GetError();}
 public:
@@ -46,7 +50,7 @@ public:
         static std::set<const Image*> &live(){static std::set<const Image*> images;return images;}
         Image(){live().insert(this);}
         Image(const Image&)=delete;Image &operator=(const Image&)=delete;
-        ~Image(){live().erase(this);for(SDL_Texture *texture:frames)SDL_DestroyTexture(texture);if(strip)SDL_DestroyTexture(strip);}
+        ~Image(){live().erase(this);for(SDL_Texture *texture:frames)release_texture(texture);if(strip)SDL_DestroyTexture(strip);}
     };
     std::unique_ptr<Image> rgba(int width,int height,const std::vector<unsigned char> &pixels) {
         if(width<=0 || height<=0 || width>8192 || height>8192 || pixels.size()!=(size_t)width*height*4)
@@ -86,22 +90,29 @@ public:
         return result;
     }
     void prepare_strip(Image &target){
-        if(target.pending_gif_key && EM_ASM_INT({
-            const cache=Module['th175Png'];
-            return cache && cache.ready($0>>>0)?1:0;
-        },target.pending_gif_key)){
+        if(target.pending_gif_key){
+            const bool ready=EM_ASM_INT({
+                const cache=Module['th175Png'];
+                return cache && cache.ready($0>>>0)?1:0;
+            },target.pending_gif_key);
             // Width, height and frame count come from the original file.
             // Only the pixel decode is speculative. Never change the timeline.
             const int w=target.width,h=target.height*(int)target.frame_count();
-            std::vector<unsigned char> pixels((size_t)w*h*4);
-            if(EM_ASM_INT({
-                return Module['th175Png'].take($0>>>0,$1,$2,$3,HEAPU8)?1:0;
-            },target.pending_gif_key,w,h,pixels.data())){
-                auto surface=SDL_CreateSurfaceFrom(w,h,SDL_PIXELFORMAT_RGBA32,pixels.data(),w*4);
-                if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom GIF"));
-                SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);
-                SDL_DestroySurface(surface);
-                if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface GIF"));
+            SDL_Texture *texture=take_preload(target.pending_gif_key,w,h,nullptr);
+            std::vector<unsigned char> pixels;
+            if(!texture && ready){
+                pixels.resize((size_t)w*h*4);
+                if(EM_ASM_INT({
+                    return Module['th175Png'].take($0>>>0,$1,$2,$3,HEAPU8)?1:0;
+                },target.pending_gif_key,w,h,pixels.data())){
+                    auto surface=SDL_CreateSurfaceFrom(w,h,SDL_PIXELFORMAT_RGBA32,pixels.data(),w*4);
+                    if(!surface)throw std::runtime_error(error("SDL_CreateSurfaceFrom GIF"));
+                    texture=SDL_CreateTextureFromSurface(renderer_,surface);
+                    SDL_DestroySurface(surface);
+                    if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface GIF"));
+                }
+            }
+            if(texture){
                 if(target.combined)target.strip=texture;
                 else target.frames.push_back(texture);
                 std::vector<char>().swap(target.pending_strip);
@@ -121,6 +132,119 @@ public:
             if(next && !next->pending_strip.empty()){prepare_strip(*next);break;}
         }
     }
+    // Pixels the page decoded ahead (web/png-warmup.mjs) become textures between frames,
+    // a few rows at a time, so the scene that opens the file only takes the texture. The
+    // script still reads, checks and counts the file where it did. A texture is made as
+    // the file's own would be (RGBA32, static); one nobody opens goes with the page's cache.
+    struct Preload{uint32_t key=0;SDL_Texture *texture=nullptr;int width=0,height=0,row=0;std::vector<unsigned char> level0;bool keep=false;};
+    Preload loading_;
+    std::unordered_map<uint32_t,Preload> preloaded_;
+    std::vector<unsigned char> rows_;
+    double preload_ms_per_texel_=3e-5;
+    void release_preload(uint32_t key,bool used){
+        EM_ASM({const cache=Module['th175Png'];if(cache)cache.release($0>>>0,!!$1);},key,used?1:0);
+    }
+    // At most 1 MiB of rows per call: the staging buffer stays that size.
+    int preload_chunk(const Preload &p)const{return std::max(1,std::min(p.height-p.row,(1<<20)/(p.width*4)));}
+    bool preload_rows(Preload &p,int count){
+        const size_t row=(size_t)p.width*4;rows_.resize(row*count);
+        if(!EM_ASM_INT({
+            const cache=Module['th175Png'];
+            return cache && cache.rows($0>>>0,$1,$2,$3,HEAPU8)?1:0;
+        },p.key,p.row,count,rows_.data()))return false;
+        const SDL_Rect rect{0,p.row,p.width,count};
+        if(!SDL_UpdateTexture(p.texture,&rect,rows_.data(),p.width*4))return false;
+        if(p.keep)p.level0.insert(p.level0.end(),rows_.begin(),rows_.end());
+        p.row+=count;return true;
+    }
+    void drop_preload(Preload &p){if(p.texture)SDL_DestroyTexture(p.texture);release_preload(p.key,false);p=Preload();}
+    // The decoded file as a texture, if one was made for it; its level 0 too when asked and kept.
+    SDL_Texture *take_preload(uint32_t key,int w,int h,std::vector<unsigned char> *level0){
+        Preload p;
+        if(auto found=preloaded_.find(key);found!=preloaded_.end()){p=std::move(found->second);preloaded_.erase(found);}
+        else if(loading_.texture && loading_.key==key){
+            while(loading_.row<loading_.height)
+                if(!preload_rows(loading_,preload_chunk(loading_))){drop_preload(loading_);return nullptr;}
+            EM_ASM({const cache=Module['th175Png'];if(cache)cache.uploaded($0>>>0);},key);
+            p=std::move(loading_);loading_=Preload();
+        }else return nullptr;
+        if(p.width!=w || p.height!=h){drop_preload(p);return nullptr;}
+        release_preload(key,true);
+        if(level0 && p.keep)*level0=std::move(p.level0);
+        return p.texture;
+    }
+    // Textures of image files the script let go of, oldest first, up to 16 MiB: opening the same
+    // file again (the startup's noise and wallpaper at the character select) takes the texture
+    // back instead of decoding the file again. Same file, same pixels; a mip chain made for it stays.
+    struct Released{uint32_t key;SDL_Texture *texture;size_t bytes;};
+    static inline ProbeSDL *live_sdl_=nullptr;
+    std::deque<Released> released_;size_t released_bytes_=0;
+    static void release_texture(SDL_Texture *texture){
+        if(!live_sdl_ || !live_sdl_->keep_released(texture))SDL_DestroyTexture(texture);
+    }
+    bool keep_released(SDL_Texture *texture){
+        SDL_PropertiesID props=SDL_GetTextureProperties(texture);
+        const uint32_t key=(uint32_t)SDL_GetNumberProperty(props,"th175.key",0);
+        float w=0,h=0;
+        if(!key || !SDL_GetBooleanProperty(props,"th175.mip_chain",false) || !SDL_GetTextureSize(texture,&w,&h))return false;
+        const size_t bytes=(size_t)w*(size_t)h*4;
+        if(bytes>(4u<<20))return false;
+        for(auto &r:released_)if(r.key==key)return false;
+        released_.push_back({key,texture,bytes});released_bytes_+=bytes;
+        while(released_bytes_>(16u<<20)){SDL_DestroyTexture(released_.front().texture);released_bytes_-=released_.front().bytes;released_.pop_front();}
+        return true;
+    }
+    SDL_Texture *take_released(uint32_t key,int w,int h){
+        for(auto r=released_.begin();r!=released_.end();++r)if(r->key==key){
+            SDL_Texture *texture=r->texture;released_bytes_-=r->bytes;released_.erase(r);
+            float tw=0,th=0;
+            if(SDL_GetTextureSize(texture,&tw,&th) && (int)tw==w && (int)th==h)return texture;
+            SDL_DestroyTexture(texture);return nullptr;
+        }
+        return nullptr;
+    }
+    // Make textures until `deadline` (emscripten_get_now). False when there is nothing to do.
+    bool preload(double deadline){
+        if(!EM_ASM_INT({return Module['th175Png']?1:0;})){
+            // The page dropped its cache: nothing more is coming, and nothing waits for these.
+            if(loading_.texture)drop_preload(loading_);
+            for(auto &p:preloaded_)if(p.second.texture)SDL_DestroyTexture(p.second.texture);
+            preloaded_.clear();return false;
+        }
+        bool worked=false;
+        while(emscripten_get_now()<deadline){
+            if(!loading_.texture){
+                uint32_t info[3]={};
+                if(!EM_ASM_INT({
+                    const cache=Module['th175Png'];const job=cache && cache.next();
+                    if(!job)return 0;
+                    HEAPU32[$0>>2]=job.key>>>0;HEAPU32[($0>>2)+1]=job.width;HEAPU32[($0>>2)+2]=job.height;
+                    return 1;
+                },info))return worked;
+                worked=true;
+                Preload p;p.key=info[0];p.width=(int)info[1];p.height=(int)info[2];
+                p.texture=p.width>0 && p.height>0?SDL_CreateTexture(renderer_,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STATIC,p.width,p.height):nullptr;
+                if(!p.texture){release_preload(p.key,false);continue;}
+                p.keep=ProbeGL::wants_level0(p.key);if(p.keep)p.level0.reserve((size_t)p.width*p.height*4);
+                loading_=std::move(p);continue;
+            }
+            const double left=deadline-emscripten_get_now();
+            const int count=std::min(preload_chunk(loading_),(int)(left/(preload_ms_per_texel_*loading_.width)));
+            if(count<1)break;
+            worked=true;
+            const double started=emscripten_get_now();
+            if(!preload_rows(loading_,count)){drop_preload(loading_);continue;}
+            const double ms=emscripten_get_now()-started;
+            if((size_t)count*loading_.width>=4096)preload_ms_per_texel_=std::max(1e-6,preload_ms_per_texel_*0.75+0.25*ms/((double)count*loading_.width));
+            if(loading_.row==loading_.height){
+                EM_ASM({const cache=Module['th175Png'];if(cache)cache.uploaded($0>>>0);},loading_.key);
+                const uint32_t key=loading_.key;preloaded_[key]=std::move(loading_);loading_=Preload();
+            }
+        }
+        return worked;
+    }
+#else
+    static void release_texture(SDL_Texture *texture){SDL_DestroyTexture(texture);}
 #endif
     std::unique_ptr<Image> image(const std::vector<char> &bytes,bool combine=true,uint32_t key=0,bool strip_only=false) {
         std::unique_ptr<Image> image(new Image);
@@ -177,6 +301,12 @@ public:
     ProbeSDL()=default;
     ProbeSDL(const ProbeSDL&)=delete;
     ~ProbeSDL() {
+#ifdef __EMSCRIPTEN__
+        if(live_sdl_==this)live_sdl_=nullptr;
+        for(auto &r:released_)SDL_DestroyTexture(r.texture);
+        for(auto &p:preloaded_)SDL_DestroyTexture(p.second.texture);
+        if(loading_.texture)SDL_DestroyTexture(loading_.texture);
+#endif
         gl_.reset();
         if(audio_)SDL_DestroyAudioStream(audio_);
         if(renderer_)SDL_DestroyRenderer(renderer_);
@@ -187,6 +317,7 @@ public:
 #ifdef __EMSCRIPTEN__
         // Our exported main owns the RAF loop instead of SDL_main's wrapper.
         emscripten_log(EM_LOG_CONSOLE,"WEB_INIT SDL");SDL_SetMainReady();
+        live_sdl_=this;
 #endif
         if(!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO))throw std::runtime_error(error("SDL_Init"));
         // SDL's GLES 2 renderer on a GLES 3 context (probe_gl.hpp): WebGL 2 in the browser,
@@ -214,18 +345,27 @@ public:
 #ifdef __EMSCRIPTEN__
         emscripten_log(EM_LOG_CONSOLE,"WEB_INIT audio");
 #endif
-        SDL_AudioSpec spec={SDL_AUDIO_F32,2,48000};
-        audio_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
-        if(!audio_)throw std::runtime_error(error("SDL_OpenAudioDeviceStream"));
-        if(!SDL_ResumeAudioStreamDevice(audio_))throw std::runtime_error(error("SDL_ResumeAudioStreamDevice"));
+#ifdef __EMSCRIPTEN__
+        worklet_=EM_ASM_INT({return Module['th175Audio']?1:0;})!=0;
+#endif
+        if(!worklet_){
+            SDL_AudioSpec spec={SDL_AUDIO_F32,2,48000};
+            audio_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
+            if(!audio_)throw std::runtime_error(error("SDL_OpenAudioDeviceStream"));
+            if(!SDL_ResumeAudioStreamDevice(audio_))throw std::runtime_error(error("SDL_ResumeAudioStreamDevice"));
+        }
         clear(0,0,0,255);present();
-        printf("SDL video=%s audio=%s renderer=%s\n",SDL_GetCurrentVideoDriver(),SDL_GetCurrentAudioDriver(),SDL_GetRendererName(renderer_));
+        printf("SDL video=%s audio=%s renderer=%s\n",SDL_GetCurrentVideoDriver(),worklet_?"audioworklet":SDL_GetCurrentAudioDriver(),SDL_GetRendererName(renderer_));
     }
+    bool worklet()const{return worklet_;}
     void volume(float value) {
+#ifdef __EMSCRIPTEN__
+        if(worklet_){gain_=value;EM_ASM({Module['th175Audio'].gain($0);},value);printf("SDL master_volume=%g verified=%g\n",value,gain_);return;}
+#endif
         if(!SDL_SetAudioStreamGain(audio_,value))throw std::runtime_error(error("SDL_SetAudioStreamGain"));
         printf("SDL master_volume=%g verified=%g\n",value,SDL_GetAudioStreamGain(audio_));
     }
-    float volume() {return SDL_GetAudioStreamGain(audio_);}
+    float volume() {return worklet_?gain_:SDL_GetAudioStreamGain(audio_);}
     bool is_fullscreen() {return (SDL_GetWindowFlags(window_)&SDL_WINDOW_FULLSCREEN)!=0;}
     int screen_metric(int index) {
         const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
@@ -279,21 +419,67 @@ public:
     // replays) or a display above 60 Hz otherwise queued audio without bound
     // (about 4 KB per frame) and played it later and later.
     void queue_audio(const std::vector<float> &pcm){if(pcm.empty())return;
+#ifdef __EMSCRIPTEN__
+        // Outside the browser session's loop the whole mix goes out as effects.
+        if(worklet_){EM_ASM({Module['th175Audio'].effects(HEAPF32,$0,$1,0);},pcm.data(),(int)(pcm.size()/2));return;}
+#endif
         if(SDL_GetAudioStreamQueued(audio_)>(int)(48000*2*sizeof(float)/5))return;
         if(!SDL_PutAudioStreamData(audio_,pcm.data(),pcm.size()*sizeof(float)))throw std::runtime_error(error("SDL_PutAudioStreamData"));}
     void present() {
         if(!SDL_RenderPresent(renderer_))throw std::runtime_error(error("SDL_RenderPresent"));
 
     }
+#ifdef __EMSCRIPTEN__
+    // Tells the page's cache the script opened this file (also a hint for what comes next).
+    bool cache_ready(uint32_t key){
+        return EM_ASM_INT({
+            const cache=Module['th175Png'];
+            return cache && cache.ready($0>>>0) ? 1 : 0;
+        },key);
+    }
+    // The texture for a file that needs no decoding: kept from an earlier load or made between frames.
+    SDL_Texture *ready_texture(uint32_t key,uint32_t w,uint32_t h){
+        if(!w || !h || w>2048 || h>2048)return nullptr;
+        if(SDL_Texture *texture=take_released(key,(int)w,(int)h))return texture;
+        std::vector<unsigned char> level0;
+        SDL_Texture *texture=take_preload(key,(int)w,(int)h,&level0);
+        if(texture){
+            ProbeGL::schedule_mips(key,std::move(level0),(int)w,(int)h);
+            SDL_SetNumberProperty(SDL_GetTextureProperties(texture),"th175.key",key);
+        }
+        return texture;
+    }
+    bool has_texture(uint32_t key)const{
+        if(!key)return false;
+        for(auto &r:released_)if(r.key==key)return true;
+        return preloaded_.count(key) || (loading_.texture && loading_.key==key);
+    }
+    // A PNG file's image from its header alone, when its texture is ready; empty otherwise.
+    std::unique_ptr<Image> ready_image(uint32_t key,const std::vector<char> &header){
+        if(!key || header.size()<24 || std::memcmp(header.data(),"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",16))return {};
+        cache_ready(key);
+        const auto *p=(const unsigned char*)header.data();
+        const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
+        SDL_Texture *texture=ready_texture(key,be32(p+16),be32(p+20));
+        if(!texture)return {};
+        std::unique_ptr<Image> image(new Image);image->frames.push_back(texture);image->delays.push_back(0);
+        SDL_SetBooleanProperty(SDL_GetTextureProperties(texture),"th175.mip_chain",true);
+        image->width=(int)be32(p+16);image->height=(int)be32(p+20);
+        return image;
+    }
+#endif
     SDL_Texture *png(const std::vector<char> &bytes,uint32_t key=0) {
         SDL_Surface *surface=nullptr;
 #ifdef __EMSCRIPTEN__
-        // Only immutable mounted PNGs can seed this cache. Texture creation,
-        // mipmaps and all resource handles stay on the ordinary loading path.
-        if(key && bytes.size()>=24 && EM_ASM_INT({
-            const cache=Module['th175Png'];
-            return cache && cache.ready($0>>>0) ? 1 : 0;
-        },key)){
+        // Only immutable mounted PNGs can seed this cache. All resource handles
+        // stay on the ordinary loading path.
+        const bool ready=key && bytes.size()>=24 && cache_ready(key);
+        if(key && bytes.size()>=24){
+            const auto *p=(const unsigned char*)bytes.data();
+            const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
+            if(SDL_Texture *texture=ready_texture(key,be32(p+16),be32(p+20)))return texture;
+        }
+        if(ready){
             const auto *p=(const unsigned char*)bytes.data();
             const auto be32=[](const unsigned char *s){return (uint32_t(s[0])<<24)|(s[1]<<16)|(s[2]<<8)|s[3];};
             const uint32_t w=be32(p+16),h=be32(p+20);
@@ -317,9 +503,17 @@ public:
             if(!rgba)throw std::runtime_error(error("SDL_ConvertSurface"));
             surface=rgba;
         }
+#ifdef __EMSCRIPTEN__
+        // A chain the shaders will want is worked out between frames from this copy.
+        if(ProbeGL::wants_level0(key) && surface->pitch==surface->w*4){
+            const auto *pixels=(const unsigned char*)surface->pixels;
+            ProbeGL::schedule_mips(key,std::vector<unsigned char>(pixels,pixels+(size_t)surface->w*surface->h*4),surface->w,surface->h);
+        }
+#endif
         SDL_Texture *texture=SDL_CreateTextureFromSurface(renderer_,surface);
         SDL_DestroySurface(surface);
         if(!texture)throw std::runtime_error(error("SDL_CreateTextureFromSurface"));
+        if(key)SDL_SetNumberProperty(SDL_GetTextureProperties(texture),"th175.key",key);
         return texture;
     }
     SDL_Texture *dot() {
@@ -396,6 +590,7 @@ public:
     }
     int queued() {return SDL_GetAudioStreamQueued(audio_);}
     void selftest(const std::string &png_path,const std::string &wav_path) {
+        if(worklet_)throw std::runtime_error("the backend test plays through SDL audio");
         volume(0.25f);fullscreen(false);clear(20,30,40,255);
         SDL_Texture *texture=dot();SDL_SetTextureColorMod(texture,210,60,40);
         draw(texture,20,30,80,50);SDL_DestroyTexture(texture);
